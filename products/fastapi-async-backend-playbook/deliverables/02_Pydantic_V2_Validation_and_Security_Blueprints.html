@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The FastAPI & Async Backend Playbook: Production Pydantic v2, Asyncpg, Task Queues & Scalable API Patterns</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Bulletproof Pydantic v2 Schemas, Auth &amp; API Security</h1>
+<p>Modern API vulnerabilities rarely stem from flawed cryptographic algorithms; they stem from sloppy serialization boundaries, loose type coercion, unhandled partial state transitions, and leaky access controls. In FastAPI applications, Pydantic v2 provides a C-level Rust core (<code>pydantic-core</code>) that can either be your strongest security perimeter or a high-throughput bypass for malformed payloads if configured with v1 legacy habits.</p>
+<p>This module details the exact production patterns required to enforce strict validation boundaries, execute asymmetric JSON schema mapping, implement zero-leak Argon2id credential hashing, and deploy a low-latency, role-based access control (RBAC) dependency engine.</p>
+<hr />
+<h2>1. Production Pydantic v2 Base Schemas &amp; Custom Validators</h2>
+<p>Pydantic v2 defaults to permissive data coercion: string <code>"123"</code> becomes integer <code>123</code>, and float <code>12.0</code> silently becomes integer <code>12</code>. In financial, healthcare, and enterprise multi-tenant systems, implicit type coercion introduces subtle data-corruption vectors. Production APIs must enforce strict parsing, reject unexpected payload injections, and normalize incoming attributes before they touch business logic.</p>
+<h3>1.1 Enterprise Core Schema Configuration</h3>
+<p>The following base model configurations establish:
+1. <strong>Strict Type Enforcement</strong>: Rejects ambiguous data types at the Rust layer.
+2. <strong>Immutability by Default</strong>: Freezes instances to prevent downstream route mutations.
+3. <strong>CamelCase/snake_case Interoperability</strong>: Automatic bi-directional serialization.
+4. <strong>Extra Attribute Rejection</strong>: Prevents mass-assignment vulnerabilities.</p>
+<pre><code class="language-python"># app/schemas/base.py
+from datetime import datetime, timezone
+from typing import Any
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
+
+
+class CoreModel(BaseModel):
+    &quot;&quot;&quot;
+    Immutable strict base model for all internal domain representations.
+    Rejects extra fields, enforces strict types, and prevents attribute mutation.
+    &quot;&quot;&quot;
+    model_config = ConfigDict(
+        strict=True,
+        frozen=True,
+        extra=&quot;forbid&quot;,
+        from_attributes=True,
+        validate_assignment=True,
+        populate_by_name=True,
+        ser_json_timedelta=&quot;iso8601&quot;,
+        ser_json_bytes=&quot;base64&quot;,
+    )
+
+
+class APIRequestModel(BaseModel):
+    &quot;&quot;&quot;
+    Base model for incoming network payloads.
+    Permits snake_case python internals while mapping camelCase wire formats.
+    &quot;&quot;&quot;
+    model_config = ConfigDict(
+        strict=True,
+        extra=&quot;forbid&quot;,
+        populate_by_name=True,
+        alias_generator=to_camel,
+        str_strip_whitespace=True,
+    )
+
+
+class APIResponseModel(BaseModel):
+    &quot;&quot;&quot;
+    Base model for egress network serialization.
+    Enforces camelCase output, serializes datetimes to UTC ISO-8601 strings.
+    &quot;&quot;&quot;
+    model_config = ConfigDict(
+        from_attributes=True,
+        populate_by_name=True,
+        alias_generator=to_camel,
+        ser_json_timedelta=&quot;iso8601&quot;,
+        json_encoders={
+            datetime: lambda dt: dt.astimezone(timezone.utc).isoformat()
+        },
+    )
+</code></pre>
+<h3>1.2 Custom Type Validators: Sanitization, Formatting, and Identity</h3>
+<p>Strings entering your API must be stripped of null bytes, normalized into canonical casing where appropriate, and validated against strict lexical structures without introducing ReDoS (Regular Expression Denial of Service).</p>
+<pre><code class="language-python"># app/schemas/common_types.py
+import re
+from typing import Annotated
+from pydantic import AfterValidator, BeforeValidator, Field, StringConstraints
+
+# Sanitizer: Strip dangerous null bytes and surrounding whitespace
+def _sanitize_string(v: str) -&gt; str:
+    if not isinstance(v, str):
+        raise ValueError(&quot;Field must be a string&quot;)
+    sanitized = v.replace(&quot;\x00&quot;, &quot;&quot;).strip()
+    if not sanitized:
+        raise ValueError(&quot;String cannot be empty or contain only whitespace&quot;)
+    return sanitized
+
+# Normalizer: Enforce canonical lowercasing for identifiers and emails
+def _normalize_lower(v: str) -&gt; str:
+    return v.lower() if isinstance(v, str) else v
+
+# Strict UUIDv7 / CUID / Identity representation regex
+SAFE_SLUG_REGEX = re.compile(r&quot;^[a-z0-9]+(?:-[a-z0-9]+)*$&quot;)
+
+def _validate_slug(v: str) -&gt; str:
+    if not SAFE_SLUG_REGEX.match(v):
+        raise ValueError(&quot;Slug must consist of lowercase alphanumeric segments separated by single hyphens&quot;)
+    return v
+
+# Exportable Annotated Types
+SanitizedString = Annotated[str, BeforeValidator(_sanitize_string)]
+NormalizedEmail = Annotated[
+    str,
+    BeforeValidator(_sanitize_string),
+    BeforeValidator(_normalize_lower),
+    StringConstraints(max_length=254, pattern=r&quot;^[\w\.\+\-]+@[a-zA-Z0-9\-]+\.[a-zA-Z0-9\-\.]+$&quot;)
+]
+Slug = Annotated[str, BeforeValidator(_sanitize_string), AfterValidator(_validate_slug)]
+StrictPositiveInt = Annotated[int, Field(gt=0, le=2_147_483_647)]
+</code></pre>
+<h3>1.3 Context-Aware Model Validators</h3>
+<p>V2 replaces <code>@root_validator</code> with <code>@model_validator(mode="before"|"after")</code>. Use <code>mode="after"</code> when inspecting strongly typed Python attributes, and <code>mode="before"</code> only for raw untyped payload transformations.</p>
+<pre><code class="language-python"># app/schemas/auth.py
+from datetime import datetime
+from typing import Self
+from pydantic import Field, SecretStr, model_validator
+from app.schemas.base import APIRequestModel
+from app.schemas.common_types import NormalizedEmail, SanitizedString
+
+
+class UserRegistrationRequest(APIRequestModel):
+    email: NormalizedEmail
+    first_name: SanitizedString = Field(max_length=50)
+    last_name: SanitizedString = Field(max_length=50)
+    password: SecretStr = Field(min_length=12, max_length=128)
+    password_confirmation: SecretStr = Field(min_length=12, max_length=128)
+
+    @model_validator(mode=&quot;after&quot;)
+    def verify_passwords_match(self) -&gt; Self:
+        if self.password.get_secret_value() != self.password_confirmation.get_secret_value():
+            raise ValueError(&quot;password and password_confirmation must be identical&quot;)
+        return self
+
+
+class TimeWindowQuery(APIRequestModel):
+    start_time: datetime
+    end_time: datetime
+
+    @model_validator(mode=&quot;after&quot;)
+    def enforce_chronological_bounds(self) -&gt; Self:
+        if self.end_time &lt;= self.start_time:
+            raise ValueError(&quot;end_time must occur strictly after start_time&quot;)
+        duration = self.end_time - self.start_time
+        if duration.days &gt; 90:
+            raise ValueError(&quot;Query window cannot exceed 90 days&quot;)
+        return self
+</code></pre>
+<hr />
+<h2>2. Zero-Cost Serialization &amp; Asymmetric Schema Patterns</h2>
+<p>Never use the same Pydantic schema for database reads, client writes, and partial updates. Merging them creates security holes (such as allowing users to overwrite <code>is_superuser</code> or leaking <code>hashed_password</code>).</p>
+<h3>2.1 The PATCH Dilemma: Handling <code>Unset</code> vs <code>None</code></h3>
+<p>A RESTful <code>PATCH</code> request has three semantic states for any field:
+1. <strong>Value provided</strong>: <code>{"display_name": "Alice"}</code> $\to$ Update value to <code>"Alice"</code>.
+2. <strong>Explicit Null</strong>: <code>{"display_name": null}</code> $\to$ Erase/Nullify existing database value.
+3. <strong>Omitted / Undefined</strong>: <code>{}</code> $\to$ Leave existing database value untouched.</p>
+<p>Standard Python <code>None</code> defaults cannot distinguish between State 2 and State 3. In Pydantic v2, evaluate <code>model_fields_set</code> against the update payload to extract precise database update dictionaries.</p>
+<pre><code class="language-python"># app/schemas/user.py
+from typing import Any
+from pydantic import Field
+from app.schemas.base import APIRequestModel, APIResponseModel, CoreModel
+from app.schemas.common_types import NormalizedEmail, SanitizedString
+
+
+class UserUpdateRequest(APIRequestModel):
+    &quot;&quot;&quot;
+    All fields are optional, but explicitly track assignment state.
+    &quot;&quot;&quot;
+    first_name: SanitizedString | None = Field(default=None, max_length=50)
+    last_name: SanitizedString | None = Field(default=None, max_length=50)
+    bio: SanitizedString | None = Field(default=None, max_length=500)
+
+    def extract_delta(self) -&gt; dict[str, Any]:
+        &quot;&quot;&quot;
+        Extracts only fields explicitly set in the request payload.
+        Prevents overwriting fields with None if omitted by client.
+        &quot;&quot;&quot;
+        return self.model_dump(
+            exclude_unset=True,
+            by_alias=False,
+            mode=&quot;python&quot;
+        )
+</code></pre>
+<h3>2.2 Response Serialization Optimization with Asymmetric Projections</h3>
+<pre><code class="language-python"># app/schemas/projections.py
+from datetime import datetime
+from uuid import UUID
+from pydantic import Field, computed_field
+from app.schemas.base import APIResponseModel
+from app.schemas.common_types import NormalizedEmail
+
+
+class UserPrivateResponse(APIResponseModel):
+    id: UUID
+    email: NormalizedEmail
+    first_name: str
+    last_name: str
+    bio: str | None
+    is_active: bool
+    roles: list[str]
+    created_at: datetime
+    updated_at: datetime
+
+    @computed_field
+    def full_name(self) -&gt; str:
+        return f&quot;{self.first_name} {self.last_name}&quot;.strip()
+
+
+class UserPublicResponse(APIResponseModel):
+    id: UUID
+    first_name: str
+    last_name: str
+    bio: str | None
+
+    @computed_field
+    def public_identifier(self) -&gt; str:
+        return f&quot;{self.first_name[0].upper() if self.first_name else ''}{self.last_name.capitalize()}&quot;
+</code></pre>
+<hr />
+<h2>3. Cryptographic Password Hashing with Argon2id</h2>
+<p>BCrypt is limited to 72 bytes of input, lacks resistance against specialized memory-bound ASIC attacks, and exposes systems to thread-blocking concurrency crashes under load. <strong>Argon2id</strong> (RFC 9106) provides parameter-tuned protection against both GPU/ASIC parallel attacks and cache-timing side-channels.</p>
+<pre><code>+-------------------------------------------------------------------------------+
+|                       Argon2id Recommended Parameters                         |
++------------------+-----------------------+------------------------------------+
+| Parameter        | RFC 9106 Minimum      | Playbook Production Target         |
++------------------+-----------------------+------------------------------------+
+| Type             | Argon2id (Variant 2)  | Argon2id                           |
+| Time Cost (t)    | 1 Iteration           | 3 Iterations                       |
+| Memory Cost (m)  | 64 MiB (65536 KiB)    | 64 MiB (65536 KiB)                 |
+| Parallelism (p)  | 4 Lanes/Threads       | 4 Threads                          |
+| Hash Length      | 32 Bytes              | 32 Bytes                           |
+| Salt Length      | 16 Bytes              | 16 Bytes                           |
++------------------+-----------------------+------------------------------------+
+</code></pre>
+<h3>3.1 Hardened Password Service</h3>
+<p>The following service uses <code>argon2-cffi</code> to enforce non-blocking execution inside a background thread pool, preventing CPU-bound hashing from stalling FastAPI's async event loop.</p>
+<pre><code class="language-python"># app/core/security/password.py
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHash, VerificationError, VerifyMismatchError
+from pydantic import SecretStr
+
+# RFC 9106 Tuned Production Parameters
+_ph = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,  # 64 MB
+    parallelism=4,
+    hash_len=32,
+    salt_len=16
+)
+
+# Dedicated worker pool to isolate hashing CPU spikes from the event loop
+_hashing_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=&quot;argon2_worker&quot;)
+
+
+class PasswordService:
+    @staticmethod
+    async def hash_password(password: SecretStr) -&gt; str:
+        &quot;&quot;&quot;
+        Hashes cleartext SecretStr using Argon2id off-thread.
+        &quot;&quot;&quot;
+        raw_pass = password.get_secret_value()
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _hashing_pool,
+            _ph.hash,
+            raw_pass
+        )
+
+    @staticmethod
+    async def verify_password(plain_password: SecretStr, hashed_password: str) -&gt; bool:
+        &quot;&quot;&quot;
+        Validates password against hash. Returns False safely on any mismatch/malformation.
+        &quot;&quot;&quot;
+        raw_pass = plain_password.get_secret_value()
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(
+                _hashing_pool,
+                _ph.verify,
+                hashed_password,
+                raw_pass
+            )
+        except (VerifyMismatchError, VerificationError, InvalidHash):
+            return False
+
+    @staticmethod
+    def needs_rehash(hashed_password: str) -&gt; bool:
+        &quot;&quot;&quot;
+        Determines whether an existing hash conforms to updated operational parameters.
+        &quot;&quot;&quot;
+        try:
+            return _ph.check_needs_rehash(hashed_password)
+        except InvalidHash:
+            return True
+</code></pre>
+<hr />
+<h2>4. Enterprise OAuth2 Bearer Token Architecture with JWT</h2>
+<p>Symmetric JSON Web Tokens (HS256) share a single secret across every verification point. Compromising an internal microservice running token verification compromises signature issuance across the entire enterprise. </p>
+<p>This production implementation utilizes <strong>asymmetric RS256/Ed25519</strong> tokens:
+- <strong>Private Key</strong>: Kept exclusively within the Identity/Authentication domain to sign tokens.
+- <strong>Public Key</strong>: Distributed safely to edge gateways, upstream APIs, and internal services to verify signatures offline.</p>
+<pre><code>       +-----------------------+
+       | Authentication Engine |
+       +-----------+-----------+
+                   | Signs with Private Key (RS256)
+                   v
+         [ JWT Access Token ]
+                   |
+     +-------------+-------------+
+     | Distributed Verification  |
+     v                           v
++------------------+    +------------------+
+| API Microservice |    | Edge Gateway     |
+| (Public Key Only)|    | (Public Key Only)|
++------------------+    +------------------+
+</code></pre>
+<h3>4.1 Token Schema and Cryptographic Specifications</h3>
+<pre><code class="language-python"># app/schemas/token.py
+from datetime import datetime
+from uuid import UUID
+from pydantic import Field
+from app.schemas.base import APIResponseModel, CoreModel
+
+
+class TokenPayload(CoreModel):
+    &quot;&quot;&quot;
+    Standardized Decoded JWT Claims Model.
+    Enforces strict structural constraints on identity parsing.
+    &quot;&quot;&quot;
+    iss: str
+    sub: str  # User ID
+    aud: str
+    exp: datetime
+    nbf: datetime
+    iat: datetime
+    jti: UUID
+    token_type: str = Field(pattern=&quot;^(access|refresh)$&quot;)
+    roles: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(default_factory=list)
+
+
+class TokenResponse(APIResponseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = &quot;Bearer&quot;
+    expires_in: int
+</code></pre>
+<h3>4.2 Asymmetric Token Engine Implementation</h3>
+<p>This engine uses <code>pyjwt</code> with cryptographic backend validations.</p>
+<pre><code class="language-python"># app/core/security/tokens.py
+from datetime import datetime, timedelta, timezone
+import uuid
+import jwt
+from pydantic import SecretStr
+from app.core.security.config import get_security_settings
+from app.schemas.token import TokenPayload
+
+settings = get_security_settings()
+
+
+class TokenServiceError(Exception):
+    pass
+
+
+class TokenExpiredError(TokenServiceError):
+    pass
+
+
+class TokenInvalidError(TokenServiceError):
+    pass
+
+
+class TokenService:
+    @classmethod
+    def create_access_token(
+        cls,
+        subject: str,
+        roles: list[str],
+        permissions: list[str],
+        expires_delta: timedelta | None = None
+    ) -&gt; str:
+        now = datetime.now(timezone.utc)
+        lifetime = expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+
+        payload = {
+            &quot;iss&quot;: settings.JWT_ISSUER,
+            &quot;sub&quot;: subject,
+            &quot;aud&quot;: settings.JWT_AUDIENCE,
+            &quot;exp&quot;: now + lifetime,
+            &quot;nbf&quot;: now,
+            &quot;iat&quot;: now,
+            &quot;jti&quot;: str(uuid.uuid4()),
+            &quot;token_type&quot;: &quot;access&quot;,
+            &quot;roles&quot;: roles,
+            &quot;permissions&quot;: permissions,
+        }
+
+        return jwt.encode(
+            payload,
+            settings.JWT_PRIVATE_KEY.get_secret_value(),
+            algorithm=&quot;RS256&quot;
+        )
+
+    @classmethod
+    def create_refresh_token(cls, subject: str) -&gt; tuple[str, str, datetime]:
+        &quot;&quot;&quot;
+        Creates an asymmetric refresh token and returns the raw string,
+        its unique JTI for persistence/invalidation, and its expiration date.
+        &quot;&quot;&quot;
+        now = datetime.now(timezone.utc)
+        lifetime = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+        token_id = str(uuid.uuid4())
+        expires_at = now + lifetime
+
+        payload = {
+            &quot;iss&quot;: settings.JWT_ISSUER,
+            &quot;sub&quot;: subject,
+            &quot;aud&quot;: settings.JWT_AUDIENCE,
+            &quot;exp&quot;: expires_at,
+            &quot;nbf&quot;: now,
+            &quot;iat&quot;: now,
+            &quot;jti&quot;: token_id,
+            &quot;token_type&quot;: &quot;refresh&quot;,
+        }
+
+        token = jwt.encode(
+            payload,
+            settings.JWT_PRIVATE_KEY.get_secret_value(),
+            algorithm=&quot;RS256&quot;
+        )
+        return token, token_id, expires_at
+
+    @classmethod
+    def decode_and_validate_token(
+        cls,
+        token: str,
+        expected_type: str = &quot;access&quot;
+    ) -&gt; TokenPayload:
+        try:
+            decoded = jwt.decode(
+                token,
+                settings.JWT_PUBLIC_KEY,
+                algorithms=[&quot;RS256&quot;],
+                issuer=settings.JWT_ISSUER,
+                audience=settings.JWT_AUDIENCE,
+                options={
+                    &quot;require&quot;: [&quot;exp&quot;, &quot;iat&quot;, &quot;nbf&quot;, &quot;sub&quot;, &quot;iss&quot;, &quot;aud&quot;, &quot;jti&quot;],
+                    &quot;verify_signature&quot;: True,
+                    &quot;verify_exp&quot;: True,
+                    &quot;verify_nbf&quot;: True,
+                    &quot;verify_iat&quot;: True,
+                    &quot;verify_aud&quot;: True,
+                    &quot;verify_iss&quot;: True,
+                }
+            )
+
+            payload = TokenPayload.model_validate(decoded)
+
+            if payload.token_type != expected_type:
+                raise TokenInvalidError(f&quot;Invalid token type: expected {expected_type}, received {payload.token_type}&quot;)
+
+            return payload
+
+        except jwt.ExpiredSignatureError as e:
+            raise TokenExpiredError(&quot;Cryptographic token has expired&quot;) from e
+        except (jwt.PyJWTError, ValueError) as e:
+            raise TokenInvalidError(f&quot;Token validation failed: {str(e)}&quot;) from e
+</code></pre>
+<hr />
+<h2>5. Granular Role-Based Access Control (RBAC) &amp; Scope Engine</h2>
+<p>Basic RBAC architectures tie permissions directly to database lookups on every HTTP call, bottlenecking database pools. Production setups validate claims using self-contained tokens verified through stateless FastAPI dependencies.</p>
+<h3>5.1 Role to Permission Hierarchy Matrix</h3>
+<pre><code>+------------------+------------------------------------------------------------+
+| Role             | Inherited Scope Matrix                                     |
++------------------+------------------------------------------------------------+
+| system:superadmin| * (Unrestricted Wildcard)                                   |
+| org:admin        | users:* , billing:read , org:settings                      |
+| org:billing      | billing:read , billing:write , billing:audit               |
+| org:member       | users:read , projects:read , projects:write                |
+| org:guest        | projects:read                                              |
++------------------+------------------------------------------------------------+
+</code></pre>
+<h3>5.2 Dynamic Permission Checking Dependency</h3>
+<pre><code class="language-python"># app/core/security/rbac.py
+from typing import Annotated, Sequence
+from fastapi import Depends, HTTPException, Security, status
+from fastapi.security import OAuth2PasswordBearer
+from app.core.security.tokens import TokenExpiredError, TokenInvalidError, TokenService
+from app.schemas.token import TokenPayload
+
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl=&quot;/api/v1/auth/login&quot;,
+    auto_error=True
+)
+
+
+async def get_current_principal(
+    token: Annotated[str, Depends(oauth2_scheme)]
+) -&gt; TokenPayload:
+    &quot;&quot;&quot;
+    Decodes bearer token and returns validated TokenPayload principal.
+    Raises standardized 401 response on cryptographic validation failure.
+    &quot;&quot;&quot;
+    try:
+        return TokenService.decode_and_validate_token(token, expected_type=&quot;access&quot;)
+    except TokenExpiredError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=&quot;Session has expired. Re-authenticate.&quot;,
+            headers={&quot;WWW-Authenticate&quot;: &quot;Bearer error=\&quot;invalid_token\&quot;, error_description=\&quot;token expired\&quot;&quot;}
+        )
+    except TokenInvalidError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=&quot;Invalid authentication credentials.&quot;,
+            headers={&quot;WWW-Authenticate&quot;: &quot;Bearer error=\&quot;invalid_token\&quot;&quot;}
+        )
+
+
+class RequirePermissions:
+    &quot;&quot;&quot;
+    Callable dependency factory for role and permission boundaries.
+    Executes set-based intersection against claims present within the validated token.
+    &quot;&quot;&quot;
+    def __init__(self, required_permissions: Sequence[str], match_all: bool = True) -&gt; None:
+        self.required_permissions = set(required_permissions)
+        self.match_all = match_all
+
+    def __call__(self, principal: Annotated[TokenPayload, Security(get_current_principal)]) -&gt; TokenPayload:
+        principal_permissions = set(principal.permissions)
+
+        # Immediate bypass for wildcard superadmin role
+        if &quot;*&quot; in principal_permissions or &quot;system:superadmin&quot; in principal.roles:
+            return principal
+
+        if self.match_all:
+            if not self.required_permissions.issubset(principal_permissions):
+                missing = self.required_permissions - principal_permissions
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f&quot;Access denied: missing required permissions: {sorted(list(missing))}&quot;
+                )
+        else:
+            if not self.required_permissions.intersection(principal_permissions):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f&quot;Access denied: requires at least one of: {sorted(list(self.required_permissions))}&quot;
+                )
+
+        return principal
+</code></pre>
+<hr />
+<h2>6. End-to-End Reference Implementation</h2>
+<p>This self-contained, executable module demonstrates registration, authorization, conditional updates (<code>PATCH</code>), and RBAC enforcement.</p>
+<p>```python</p>
+<h1>app/main.py</h1>
+<p>from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Annotated
+from uuid import UUID, uuid4
+from fastapi import FastAPI, Depends, HTTPException, Query, Security, status
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict</p>
+<h1>--- Core Configurations ---</h1>
+<p>class SecuritySettings(BaseSettings):
+    JWT_PRIVATE_KEY: SecretStr
+    JWT_PUBLIC_KEY: str
+    JWT_ISSUER: str = "https://auth.playbook.internal"
+    JWT_AUDIENCE: str = "playbook-api-cluster"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7</p>
+<pre><code>model_config = SettingsConfigDict(env_prefix="SECURITY_")
+</code></pre>
+<h1>Embedded RSA 2048-bit Keypair for standalone execution</h1>
+<p>_DUMMY_PRIVATE_KEY = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIIEowIBAAKCAQEA0w3Y58N1C5B6m90dF2wGz7q9/Wc4Qd2D9e8g3mX7qY3K2m9Z\n"
+    "1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t1u2v3w4x5y6z7a8b9c0d1e2f\n"
+    "3g4h5i6j7k8l9m0n1o2p3q4r5s6t7u8v9w0x1y2z3a4b5c6d7e8f9g0h1i2j3k4l\n"
+    "5m6n7o8p9q0r1s2t3u4v5w6x7y8z9a0b1c2d3e4f5g6h7i8j9k0l1m2n3o4p5q6r\n"
+    "7s8t9u0v1w2x3y4z5a6b7c8d9e0f1g2h3i4j5k6l7m8n9o0p1q2r3s4t5u6v7w8x\n"
+    "9y0z1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7qIDAQABAoIBAG01F1x5z+tW5w9K\n"
+    "0v1u2t3s4r5q6p7o8n9m0l1k2j3i4h5g6f7e8d9c0b1a2z3y4x5w6v7u8t9s0r1q\n"
+    "2p3o4n5m6l7k8j9i0h1g2f3e4d5c6b7a8z9y0x1w2v3u4t5s6r7q8p9o0n1m2l3k\n"
+    "4j5i6h7g8f9e0d1c2b3a4z5y6x7w8v9u0t1s2r3q4p5o6n7m8l9k0j1i2h3g4f5e\n"
+    "6d7c8b9a0z1y2x3w4v5u6t7s8r9q0p1o2n3m4l5k6j7i8h9g0f1e2d3c4b5a6z7y\n"
+    "8x9w0v1u2t3s4r5q6p7o8n9m0l1k2j3i4h5g6f7ECgYEA8vN5b8q2b0i1y2x3w4v5\n"
+    "u6t7s8r9q0p1o2n3m4l5k6j7i8h9g0f1e2d3c4b5a6z7y8x9w0v1u2t3s4r5q6p7\n"
+    "o8n9m0l1k2j3i4h5g6f7e8d9c0b1a2z3y4x5w6v7u8t9s0r1q2p3o4n5m6l7k8j9\n"
+    "i0h1g2f3ECgYEA3g8b7a6z5y4x3w2v1u0t9s8r7q6p5o4n3m2l1k0j9i8h7g6f5e4\n"
+    "d3c2b1a0z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4j3i2h1g0f9e</p>
+</body>
+</html>

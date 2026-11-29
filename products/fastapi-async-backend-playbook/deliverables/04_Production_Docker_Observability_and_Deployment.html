@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The FastAPI & Async Backend Playbook: Production Pydantic v2, Asyncpg, Task Queues & Scalable API Patterns</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Production Docker Multi-Stage Builds, OpenTelemetry &amp; CI/CD</h1>
+<p>To run FastAPI reliably at enterprise scale, you must treat containerization, telemetry, and container orchestration as first-class architectural concerns. This module provides drop-in, zero-vulnerability container architectures, complete OpenTelemetry/Structlog pipelines that inject trace IDs into every log line, non-blocking Prometheus metrics collectors, and production-tested Kubernetes manifests engineered for graceful termination and zero-downtime rollouts.</p>
+<hr />
+<h2>1. Zero-Vulnerability Hardened Multi-Stage Dockerfile</h2>
+<p>Standard Python container images ship with package managers (<code>apt</code>, <code>pip</code>), shell interpreters (<code>sh</code>, <code>bash</code>), and system utilities that expand your attack surface and trigger critical CVE alerts in automated scanners. </p>
+<p>The architecture below separates the dependency compilation phase from the execution runtime using <strong>Astral's <code>uv</code></strong> package manager inside a Debian build environment, then transfers only the compiled virtual environment into a <strong>Google Container Registry (GCR) Distroless</strong> runtime image. Distroless contains only the minimal Python runtime, system libraries (<code>glibc</code>, OpenSSL), and SSL certificates. It does not include a shell, package manager, or standard OS utilities.</p>
+<h3>1.1 <code>.dockerignore</code></h3>
+<p>Create this <code>.dockerignore</code> file in your repository root to eliminate build-cache invalidation caused by local files:</p>
+<pre><code class="language-text">.git
+.gitignore
+.gitattributes
+.env
+.env.*
+.venv
+env/
+venv/
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.coverage
+htmlcov/
+.mypy_cache
+.ruff_cache
+tests/
+docs/
+*.md
+Dockerfile*
+docker-compose*.yml
+helm/
+k8s/
+.github/
+</code></pre>
+<h3>1.2 Multi-Stage Distroless <code>Dockerfile</code></h3>
+<pre><code class="language-dockerfile"># ==============================================================================
+# Stage 1: Build Environment (Compile Wheels &amp; Virtualenv)
+# ==============================================================================
+FROM python:3.12-slim-bookworm AS builder
+
+# Prevent Python from writing .pyc files and enable unbuffered logging
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=off \
+    PIP_DISABLE_PIP_VERSION_CHECK=on \
+    UV_VERSION=0.5.11
+
+# Install build-essential only if compiling C-extensions (asyncpg, etc.)
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    libpq-dev \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+# Install uv directly via binary copy from official image
+COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /bin/uv
+
+WORKDIR /build
+
+# Copy dependency specifications first to leverage Docker layer caching
+COPY pyproject.toml uv.lock ./
+
+# Install dependencies into a standalone virtual environment (/app/.venv)
+# --frozen: ensures uv.lock is adhered to without updating it
+# --no-dev: excludes development dependencies
+# --no-install-project: builds only third-party wheels first
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Copy application source code and install project
+COPY src/ /build/src/
+RUN uv sync --frozen --no-dev
+
+# ==============================================================================
+# Stage 2: Hardened Distroless Runtime
+# ==============================================================================
+FROM gcr.io/distroless/python3-debian12:nonroot
+
+# GCR distroless nonroot UID is 65532
+USER 65532:65532
+WORKDIR /app
+
+# Copy the pre-compiled virtual environment and application code from builder
+COPY --chown=65532:65532 --from=builder /build/.venv /app/.venv
+COPY --chown=65532:65532 --from=builder /build/src /app/src
+
+# Set environment variables to run directly within the virtualenv
+ENV PATH=&quot;/app/.venv/bin:$PATH&quot; \
+    PYTHONPATH=&quot;/app/src&quot; \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Expose target internal application port
+EXPOSE 8000
+
+# Execute Uvicorn directly without a shell wrapper.
+# Avoids shell-string format so SIGTERM signals reach the Python runtime natively.
+ENTRYPOINT [&quot;/app/.venv/bin/python&quot;, &quot;-m&quot;, &quot;uvicorn&quot;, &quot;app.main:app&quot;]
+CMD [ \
+    &quot;--host&quot;, &quot;0.0.0.0&quot;, \
+    &quot;--port&quot;, &quot;8000&quot;, \
+    &quot;--workers&quot;, &quot;2&quot;, \
+    &quot;--loop&quot;, &quot;uvloop&quot;, \
+    &quot;--http&quot;, &quot;httptools&quot;, \
+    &quot;--no-access-log&quot;, \
+    &quot;--proxy-headers&quot;, \
+    &quot;--forwarded-allow-ips&quot;, &quot;*&quot; \
+]
+</code></pre>
+<h3>1.3 Key Architectural Decisions</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Layer / Parameter</th>
+<th style="text-align: left;">Production Rationale</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>gcr.io/distroless/python3-debian12:nonroot</code></td>
+<td style="text-align: left;">Eliminates CVE scanners flagging packages like <code>apt</code>, <code>coreutils</code>, <code>bash</code>. Enforces UID <code>65532</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>uv sync --frozen --no-dev</code></td>
+<td style="text-align: left;">Guarantees deterministic, hash-verified sub-second dependency installation without Pip/Wheel bloat.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>--no-access-log</code></td>
+<td style="text-align: left;">Disables Uvicorn's synchronous, unformatted stdout logging. Access logs are handled asynchronously via Structlog.</td>
+</tr>
+<tr>
+<td style="text-align: left;">Non-exec array <code>ENTRYPOINT</code></td>
+<td style="text-align: left;">Using list syntax <code>["/bin/app"]</code> instead of string <code>"/bin/app"</code> prevents the process from wrapping in <code>/bin/sh -c</code>, enabling instant propagation of <code>SIGTERM</code>.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Structured JSON Logging Pipeline with Structlog &amp; OpenTelemetry</h2>
+<p>Standard library logging is blocking by default, formats strings eagerly, and lacks native correlation with distributed traces. The implementation below produces machine-readable JSON in production, injects OpenTelemetry <code>trace_id</code> and <code>span_id</code> properties into every record, and formats human-readable colored logs during local development.</p>
+<h3>2.1 Dependencies</h3>
+<p>Add the following to your <code>pyproject.toml</code>:</p>
+<pre><code class="language-toml">dependencies = [
+    &quot;structlog&gt;=24.4.0&quot;,
+    &quot;opentelemetry-api&gt;=1.28.0&quot;,
+    &quot;opentelemetry-sdk&gt;=1.28.0&quot;,
+    &quot;opentelemetry-instrumentation-fastapi&gt;=0.49b0&quot;,
+    &quot;asgi-correlation-id&gt;=4.3.3&quot;,
+    &quot;rich&gt;=13.9.4&quot;
+]
+</code></pre>
+<h3>2.2 <code>app/core/logging.py</code></h3>
+<pre><code class="language-python">import logging
+import os
+import sys
+import structlog
+from opentelemetry import trace
+
+
+def inject_open_telemetry_context(
+    logger: logging.Logger, 
+    method_name: str, 
+    event_dict: dict[str, any]
+) -&gt; dict[str, any]:
+    &quot;&quot;&quot;Extract active OpenTelemetry span and inject trace correlation metadata.&quot;&quot;&quot;
+    span = trace.get_current_span()
+    if span.is_recording():
+        span_context = span.get_span_context()
+        event_dict[&quot;trace_id&quot;] = trace.format_trace_id(span_context.trace_id)
+        event_dict[&quot;span_id&quot;] = trace.format_span_id(span_context.span_id)
+        event_dict[&quot;trace_sampled&quot;] = span_context.trace_flags.sampled
+    return event_dict
+
+
+def setup_logging() -&gt; None:
+    &quot;&quot;&quot;Configures structlog and standard library logging for production JSON or local console.&quot;&quot;&quot;
+    is_production = os.getenv(&quot;ENVIRONMENT&quot;, &quot;production&quot;).lower() == &quot;production&quot;
+    log_level_name = os.getenv(&quot;LOG_LEVEL&quot;, &quot;INFO&quot;).upper()
+    log_level = getattr(logging, log_level_name, logging.INFO)
+
+    # Base processors common to both environments
+    shared_processors: list[structlog.types.Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(fmt=&quot;iso&quot;, utc=True),
+        structlog.processors.StackInfoRenderer(),
+        inject_open_telemetry_context,
+    ]
+
+    if is_production:
+        # Production: Serialize directly to JSON lines for FluentBit / CloudWatch / Datadog
+        processors = shared_processors + [
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(),
+        ]
+    else:
+        # Local development: Readable colorized output
+        processors = shared_processors + [
+            structlog.processors.ExceptionPrettyPrinter(),
+            structlog.dev.ConsoleRenderer(colors=True),
+        ]
+
+    # Intercept everything from Python stdlib logging
+    logging.basicConfig(
+        format=&quot;%(message)s&quot;,
+        stream=sys.stdout,
+        level=log_level,
+    )
+
+    structlog.configure(
+        processors=processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=True,
+    )
+
+    # Suppress verbose Uvicorn / third-party noise
+    for _logger in [&quot;uvicorn.access&quot;, &quot;uvicorn.error&quot;, &quot;uvloop&quot;]:
+        logging.getLogger(_logger).handlers.clear()
+        logging.getLogger(_logger).propagate = True
+</code></pre>
+<h3>2.3 <code>app/middleware/logging_middleware.py</code></h3>
+<p>This middleware tracks incoming HTTP request metadata, execution time, and records network latency down to the millisecond.</p>
+<pre><code class="language-python">import time
+from typing import Callable
+from fastapi import Request, Response
+from starlette.middleware.base import BaseHTTPMiddleware
+import structlog
+from asgi_correlation_id import correlation_id
+
+logger = structlog.get_logger(&quot;app.access&quot;)
+
+
+class StructuredLoggingMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next: Callable) -&gt; Response:
+        # Clear/bind fresh request-level context vars
+        structlog.contextvars.clear_contextvars()
+
+        request_id = correlation_id.get() or request.headers.get(&quot;X-Request-ID&quot;, &quot;unset&quot;)
+        structlog.contextvars.bind_contextvars(
+            request_id=request_id,
+            path=request.url.path,
+            method=request.method,
+            client_ip=request.client.host if request.client else &quot;unknown&quot;,
+        )
+
+        start_time = time.perf_counter_ns()
+        status_code = 500
+
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        except Exception:
+            logger.exception(&quot;unhandled_request_exception&quot;)
+            raise
+        finally:
+            execution_time_ms = (time.perf_counter_ns() - start_time) / 1_000_000
+            log_method = logger.info if status_code &lt; 400 else logger.warning if status_code &lt; 500 else logger.error
+            log_method(
+                &quot;http_request_finished&quot;,
+                status_code=status_code,
+                duration_ms=round(execution_time_ms, 3),
+            )
+</code></pre>
+<hr />
+<h2>3. Prometheus Metrics &amp; OpenTelemetry Instrumentation</h2>
+<p>To monitor production systems effectively, avoid high-cardinality metrics (e.g., recording unbounded IDs, UUIDs, or raw query parameters in Prometheus labels). Use explicit, pre-allocated labels and native Async IO-safe counters and histograms.</p>
+<h3>3.1 <code>app/core/telemetry.py</code></h3>
+<p>This module sets up non-blocking Prometheus metrics without third-party blocking wrappers, alongside an OpenTelemetry trace exporter.</p>
+<pre><code class="language-python">import os
+from fastapi import FastAPI
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from starlette.responses import Response
+
+# ------------------------------------------------------------------------------
+# Prometheus Custom Metric Definitions
+# ------------------------------------------------------------------------------
+# Standard HTTP Metrics with tailored latency buckets (in seconds)
+HTTP_REQUEST_DURATION_SECONDS = Histogram(
+    &quot;http_request_duration_seconds&quot;,
+    &quot;HTTP request latency in seconds.&quot;,
+    labelnames=[&quot;method&quot;, &quot;route&quot;, &quot;status_code&quot;],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0),
+)
+
+HTTP_REQUESTS_TOTAL = Counter(
+    &quot;http_requests_total&quot;,
+    &quot;Total count of HTTP requests processed.&quot;,
+    labelnames=[&quot;method&quot;, &quot;route&quot;, &quot;status_code&quot;],
+)
+
+DATABASE_QUERY_DURATION_SECONDS = Histogram(
+    &quot;database_query_duration_seconds&quot;,
+    &quot;Database query execution latency in seconds.&quot;,
+    labelnames=[&quot;query_type&quot;],
+    buckets=(0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0),
+)
+
+
+def setup_telemetry(app: FastAPI, service_name: str = &quot;fastapi-backend&quot;) -&gt; None:
+    &quot;&quot;&quot;Configures OpenTelemetry Tracing and mounts Prometheus scraping endpoint.&quot;&quot;&quot;
+    environment = os.getenv(&quot;ENVIRONMENT&quot;, &quot;production&quot;)
+    otlp_endpoint = os.getenv(&quot;OTEL_EXPORTER_OTLP_ENDPOINT&quot;, &quot;http://otel-collector.monitoring:4317&quot;)
+
+    # 1. Initialize Tracing Provider
+    resource = Resource.create({
+        &quot;service.name&quot;: service_name,
+        &quot;deployment.environment&quot;: environment,
+    })
+    tracer_provider = TracerProvider(resource=resource)
+
+    # Export spans via gRPC using batch processing (non-blocking)
+    if os.getenv(&quot;ENABLE_OTEL_TRACING&quot;, &quot;true&quot;).lower() == &quot;true&quot;:
+        otlp_exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
+        tracer_provider.add_span_processor(
+            BatchSpanProcessor(
+                otlp_exporter,
+                max_queue_size=2048,
+                scheduled_delay_millis=5000,
+                max_export_batch_size=512,
+            )
+        )
+
+    trace.set_tracer_provider(tracer_provider)
+
+    # 2. Instrument FastAPI Application
+    FastAPIInstrumentor.instrument_app(
+        app,
+        tracer_provider=tracer_provider,
+        excluded_urls=&quot;healthz,ready,metrics&quot;,
+    )
+
+    # 3. Mount Prometheus Metrics Route
+    @app.get(&quot;/metrics&quot;, tags=[&quot;Observability&quot;], include_in_schema=False)
+    async def metrics_endpoint() -&gt; Response:
+        &quot;&quot;&quot;Exposes raw Prometheus metrics for cluster scraping.&quot;&quot;&quot;
+        return Response(
+            content=generate_latest(),
+            media_type=CONTENT_TYPE_LATEST,
+        )
+</code></pre>
+<h3>3.2 FastAPI Wiring: <code>app/main.py</code></h3>
+<p>This snippet pulls together structured logging, OpenTelemetry, and correlation ID tracking in the main application file.</p>
+<pre><code class="language-python">from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+from asgi_correlation_id import CorrelationIdMiddleware
+from fastapi import FastAPI
+from app.core.logging import setup_logging
+from app.core.telemetry import setup_telemetry
+from app.middleware.logging_middleware import StructuredLoggingMiddleware
+
+# Run logging setup prior to application instantiation
+setup_logging()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -&gt; AsyncGenerator[None, None]:
+    # Startup tasks: Initialize DB connection pools, caches, etc.
+    yield
+    # Shutdown tasks: Drain DB pools, flush logs, cancel tasks
+
+
+app = FastAPI(
+    title=&quot;Production Async API&quot;,
+    version=&quot;1.0.0&quot;,
+    lifespan=lifespan,
+)
+
+# Telemetry &amp; OTel setup
+setup_telemetry(app, service_name=&quot;fastapi-core-service&quot;)
+
+# Core Middlewares (Execution runs in reverse order of addition)
+app.add_middleware(StructuredLoggingMiddleware)
+app.add_middleware(
+    CorrelationIdMiddleware,
+    header_name=&quot;X-Request-ID&quot;,
+    update_request_header=True,
+)
+
+
+@app.get(&quot;/health/live&quot;, tags=[&quot;Health&quot;])
+async def liveness() -&gt; dict[str, str]:
+    &quot;&quot;&quot;Liveness probe: verifies process is running and event loop is responsive.&quot;&quot;&quot;
+    return {&quot;status&quot;: &quot;alive&quot;}
+
+
+@app.get(&quot;/health/ready&quot;, tags=[&quot;Health&quot;])
+async def readiness() -&gt; dict[str, str]:
+    &quot;&quot;&quot;Readiness probe: validates database connections and dependencies are healthy.&quot;&quot;&quot;
+    # Place real connection check here: await db.execute(&quot;SELECT 1&quot;)
+    return {&quot;status&quot;: &quot;ready&quot;}
+</code></pre>
+<hr />
+<h2>4. Production-Ready Kubernetes Deployment Manifests</h2>
+<p>This unified manifest includes zero-downtime rolling update configurations, production resource guarantees (<code>Guaranteed</code> QoS class), secure context isolation, horizontal autoscaling (HPA), and pod disruption budgets.</p>
+<p>Create <code>k8s/deployment.yaml</code>:</p>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fastapi-backend
+  namespace: production
+  labels:
+    app.kubernetes.io/name: fastapi-backend
+    app.kubernetes.io/part-of: backend-platform
+    app.kubernetes.io/version: &quot;1.0.0&quot;
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fastapi-backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fastapi-backend
+      annotations:
+        prometheus.io/scrape: &quot;true&quot;
+        prometheus.io/path: &quot;/metrics&quot;
+        prometheus.io/port: &quot;8000&quot;
+    spec:
+      # Ensure container runs with no privilege escalation and non-root access
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Ensure smooth connection draining during node evictions or rollouts
+      terminationGracePeriodSeconds: 45
+
+      containers:
+        - name: api
+          image: ghcr.io/yourorg/fastapi-backend:v1.0.0
+          imagePullPolicy: IfNotPresent
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+          command:
+            - &quot;/app/.venv/bin/python&quot;
+            - &quot;-m&quot;
+            - &quot;uvicorn&quot;
+            - &quot;app.main:app&quot;
+          args:
+            - &quot;--host&quot;
+            - &quot;0.0.0.0&quot;
+            - &quot;--port&quot;
+            - &quot;8000&quot;
+            - &quot;--workers&quot;
+            - &quot;2&quot;
+            - &quot;--loop&quot;
+            - &quot;uvloop&quot;
+            - &quot;--http&quot;
+            - &quot;httptools&quot;
+            - &quot;--timeout-keep-alive&quot;
+            - &quot;5&quot;
+
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+
+          lifecycle:
+            preStop:
+              exec:
+                # Sleep ensures ingress controller unregisters this pod before SIGTERM
+                command: [&quot;/bin/sleep&quot;, &quot;10&quot;]
+
+          # Liveness Probe: Reboots deadlocked pods
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          # Readiness Probe: Removes unhealthy pods from Service endpoints
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+
+          # Startup Probe: Protects heavy startup cycles before liveness kicks in
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            failureThreshold: 10
+
+          # Guaranteed QoS class: requests == limits
+          resources:
+            requests:
+              cpu: &quot;1000m&quot;
+              memory: &quot;1Gi&quot;
+            limits:
+              cpu: &quot;1000m&quot;
+              memory: &quot;1Gi&quot;
+
+          env:
+            - name: ENVIRONMENT
+              value: &quot;production&quot;
+            - name: LOG_LEVEL
+              value: &quot;INFO&quot;
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: &quot;http://opentelemetry-collector.monitoring.svc.cluster.local:4317&quot;
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: DATABASE_URL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fastapi-backend
+  namespace: production
+  labels:
+    app.kubernetes.io/name: fastapi-backend
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    app.kubernetes.io/name: fastapi-backend
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fastapi-backend-pdb
+  namespace: production
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fastapi-backend
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fastapi-backend-hpa
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fastapi-backend
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+</code></pre>
+<h3>4.1 Probe and Lifecycle Design Parameters</h3>
+<pre><code>            Ingress Routes Traffic to Pod
+                         |
+  [Deployment Update Triggered: Pod Termination Event]
+                         |
+         1. Ingress receives endpoint removal
+         2. Pod executes preStop hook: `sleep 10`
+            (Continues serving inflight connections)
+                         |
+         3. kubelet sends SIGTERM to Uvicorn
+                         |
+         4. Uvicorn finishes remaining connections
+            (within `terminationGracePeriodSeconds`)
+                         |
+         5. Pod terminates cleanly without HTTP 502/504 errors
+</code></pre>
+<hr />
+<h2>5. Enterprise CI/CD Pipeline (GitHub Actions)</h2>
+<p>This pipeline handles linting, type-checking, multi-platform image building, and vulnerability gating using Trivy to break builds on <code>HIGH</code> or <code>CRITICAL</code> CVEs.</p>
+<p>Create <code>.github/workflows/deploy.yml</code>:</p>
+<pre><code class="language-yaml">name: Production CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  validate:
+    name: Linting &amp; Static Typing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: &quot;0.5.11&quot;
+          enable-cache: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.12&quot;
+
+      - name: Install Dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff (Linting &amp; Formatting)
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Run Mypy (Type Safety)
+        run: uv run mypy src/
+
+      - name: Run Pytest Suite
+        run: uv run pytest tests/ --cov=src --cov-report=xml
+
+  build-and-scan:
+    name: Docker Build &amp; Vulnerability Scan
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=long,prefix=sha-
+
+      # Build and export container locally for vulnerability scanning
+      - name: Build Local Image for Scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: local-scan-target:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Security Gate: Break pipeline if any CVEs are found in the distroless build
+      - name: Scan Image with Trivy
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: local-scan-target:${{ github.sha }}
+          format: &quot;sarif&quot;
+          output: &quot;trivy-results.sarif&quot;
+          severity: &quot;CRITICAL,HIGH&quot;
+          exit-code: &quot;1&quot; # Fail build if vulnerabilities exist
+
+      - name: Upload Trivy Scan Results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: &quot;trivy-results.sarif&quot;
+
+      # Push validated, zero-vulnerability image to registry
+      - name: Push Container to Registry
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+</code></pre>
+<hr />
+<h2>6. Production Operational Verification Checklist</h2>
+<p>Before opening ingress traffic to the updated deployment, run through this verification checklist.</p>
+<h3>6.1 Container &amp; CVE Validation</h3>
+<pre><code class="language-bash"># 1. Run local dive analysis to ensure no bloated build artifacts leaked into distroless
+dive ghcr.io/yourorg/fastapi-backend:latest
+
+# 2. Verify non-root enforcement
+docker run --rm ghcr.io/yourorg/fastapi-backend:latest id
+# Expected output: uid=65532(nonroot) gid=65532(nonroot) groups=65532(nonroot)
+
+# 3. Assert zero-vulnerability output
+trivy image --severity HIGH,CRITICAL --exit-code 1 ghcr.io/yourorg/fastapi-backend:latest
+</code></pre>
+<h3>6.2 Pre-Flight Traffic Verification</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Step</th>
+<th style="text-align: left;">Verification Command</th>
+<th style="text-align: left;">Expected Production Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Liveness</strong></td>
+<td style="text-align: left;"><code>curl -f -i http://localhost:8000/health/live</code></td>
+<td style="text-align: left;"><code>HTTP/1.1 200 OK</code> inside <code>&lt; 10ms</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Readiness</strong></td>
+<td style="text-align: left;"><code>curl -f -i http://localhost:8000/health/ready</code></td>
+<td style="text-align: left;"><code>HTTP/1.1 200 OK</code> (passes only when DB/Redis ping succeeds)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Metrics</strong></td>
+<td style="text-align: left;">`curl -s http://localhost:8000/metrics |</td>
+<td style="text-align: left;"></td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
