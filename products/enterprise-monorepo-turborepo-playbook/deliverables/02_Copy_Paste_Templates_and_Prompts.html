@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Enterprise Monorepo Playbook: Turborepo, pnpm Workspaces, Shared Packages & CI Caching Architecture</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<p>This module delivers drop-in, zero-placeholder configurations for high-velocity enterprise monorepos. Every file below is configured for strict dependency boundary enforcement, optimal Turborepo remote caching, deterministic pnpm workspace resolution, and production containerization.</p>
+<hr />
+<h2>1. Root Orchestration &amp; Workspace Configuration</h2>
+<h3>1.1 <code>pnpm-workspace.yaml</code></h3>
+<p>Controls boundary resolution across applications, internal infrastructure packages, shared UI components, and microservices.</p>
+<pre><code class="language-yaml">packages:
+  # User-facing applications
+  - 'apps/*'
+  # Shared runtime libraries, UI systems, and business domain engines
+  - 'packages/*'
+  # Tooling, configuration packages, and build plugins
+  - 'tooling/*'
+  # Backend services, background workers, and lambdas
+  - 'services/*'
+</code></pre>
+<h3>1.2 Production-Grade <code>.npmrc</code></h3>
+<p>Enforces dependency isolation, prevents phantom dependencies via strict symlinks, locks node engines, and eliminates peer dependency resolution ambiguity.</p>
+<pre><code class="language-ini"># Dependency Isolation &amp; Symlink Structure
+hoist=true
+hoist-pattern[]=*eslint*
+hoist-pattern[]=*prettier*
+hoist-pattern[]=@types*
+shamefully-hoist=false
+symlink=true
+enable-modules-dir=true
+
+# Peer Dependencies Handling
+auto-install-peers=true
+dedupe-peer-dependents=true
+strict-peer-dependencies=true
+
+# Engine &amp; Lockfile Enforcement
+engine-strict=true
+frozen-lockfile=true
+prefer-frozen-lockfile=true
+
+# Cache and Network Optimization
+fetch-retries=5
+fetch-retry-factor=2
+fetch-retry-mintimeout=10000
+fetch-retry-maxtimeout=60000
+network-concurrency=16
+child-concurrency=8
+
+# Resolution Guardrails
+resolution-mode=highest
+link-workspace-packages=deep
+save-workspace-protocol=rolling
+</code></pre>
+<h3>1.3 Root <code>package.json</code></h3>
+<p>Declares global development scripts, exact tool versions via Corepack, and strict workspace management boundaries.</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@enterprise/monorepo-root&quot;,
+  &quot;version&quot;: &quot;0.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;description&quot;: &quot;Enterprise monorepo workspace engine&quot;,
+  &quot;packageManager&quot;: &quot;pnpm@9.15.0&quot;,
+  &quot;engines&quot;: {
+    &quot;node&quot;: &quot;&gt;=20.18.0&quot;,
+    &quot;pnpm&quot;: &quot;&gt;=9.15.0&quot;
+  },
+  &quot;scripts&quot;: {
+    &quot;build&quot;: &quot;turbo run build&quot;,
+    &quot;dev&quot;: &quot;turbo run dev --parallel&quot;,
+    &quot;lint&quot;: &quot;turbo run lint&quot;,
+    &quot;lint:fix&quot;: &quot;turbo run lint:fix&quot;,
+    &quot;typecheck&quot;: &quot;turbo run typecheck&quot;,
+    &quot;test&quot;: &quot;turbo run test&quot;,
+    &quot;test:coverage&quot;: &quot;turbo run test:coverage -- --coverage&quot;,
+    &quot;clean&quot;: &quot;turbo run clean &amp;&amp; rimraf node_modules&quot;,
+    &quot;format&quot;: &quot;biome format --write .&quot;,
+    &quot;format:check&quot;: &quot;biome format .&quot;,
+    &quot;check&quot;: &quot;biome check --write .&quot;,
+    &quot;audit:deps&quot;: &quot;pnpm audit --audit-level high&quot;,
+    &quot;prepare&quot;: &quot;husky&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;@biomejs/biome&quot;: &quot;1.9.4&quot;,
+    &quot;husky&quot;: &quot;9.1.7&quot;,
+    &quot;lint-staged&quot;: &quot;15.2.11&quot;,
+    &quot;rimraf&quot;: &quot;6.0.1&quot;,
+    &quot;turbo&quot;: &quot;2.3.3&quot;,
+    &quot;typescript&quot;: &quot;5.7.2&quot;
+  }
+}
+</code></pre>
+<hr />
+<h2>2. Turborepo Task Topologies (<code>turbo.json</code>)</h2>
+<p>This pipeline architecture features explicit input hashing, environment variable boundary locks, cross-workspace output caching, and topological execution guarantees.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://turbo.build/schema.json&quot;,
+  &quot;ui&quot;: &quot;tui&quot;,
+  &quot;globalDependencies&quot;: [
+    &quot;**/.env.*local&quot;,
+    &quot;tsconfig.json&quot;,
+    &quot;biome.json&quot;
+  ],
+  &quot;globalEnv&quot;: [
+    &quot;NODE_ENV&quot;,
+    &quot;CI&quot;,
+    &quot;VERCEL&quot;,
+    &quot;PORT&quot;
+  ],
+  &quot;tasks&quot;: {
+    &quot;topo&quot;: {
+      &quot;dependsOn&quot;: [&quot;^topo&quot;]
+    },
+    &quot;build&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;],
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;.env.production&quot;,
+        &quot;.env.local&quot;
+      ],
+      &quot;outputs&quot;: [
+        &quot;.next/**&quot;,
+        &quot;!.next/cache/**&quot;,
+        &quot;dist/**&quot;,
+        &quot;build/**&quot;,
+        &quot;.output/**&quot;
+      ],
+      &quot;env&quot;: [
+        &quot;NEXT_PUBLIC_API_URL&quot;,
+        &quot;NEXT_PUBLIC_APP_ENV&quot;,
+        &quot;DATABASE_URL&quot;,
+        &quot;SESSION_SECRET&quot;
+      ]
+    },
+    &quot;dev&quot;: {
+      &quot;cache&quot;: false,
+      &quot;persistent&quot;: true
+    },
+    &quot;test&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;],
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;vitest.config.ts&quot;,
+        &quot;tests/**&quot;
+      ],
+      &quot;outputs&quot;: [
+        &quot;coverage/**&quot;
+      ]
+    },
+    &quot;test:coverage&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;],
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;vitest.config.ts&quot;,
+        &quot;tests/**&quot;
+      ],
+      &quot;outputs&quot;: [
+        &quot;coverage/**&quot;
+      ]
+    },
+    &quot;typecheck&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;],
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;tsconfig.json&quot;,
+        &quot;../../tooling/typescript-config/*.json&quot;
+      ],
+      &quot;outputs&quot;: []
+    },
+    &quot;lint&quot;: {
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;biome.json&quot;
+      ],
+      &quot;outputs&quot;: []
+    },
+    &quot;lint:fix&quot;: {
+      &quot;inputs&quot;: [
+        &quot;$TURBO_DEFAULT$&quot;,
+        &quot;biome.json&quot;
+      ],
+      &quot;outputs&quot;: [],
+      &quot;cache&quot;: false
+    },
+    &quot;db:generate&quot;: {
+      &quot;cache&quot;: false
+    },
+    &quot;db:migrate&quot;: {
+      &quot;cache&quot;: false,
+      &quot;inputs&quot;: [
+        &quot;prisma/schema.prisma&quot;,
+        &quot;migrations/**&quot;
+      ]
+    },
+    &quot;clean&quot;: {
+      &quot;cache&quot;: false
+    }
+  }
+}
+</code></pre>
+<hr />
+<h2>3. Strict TypeScript Configuration Matrix</h2>
+<p>Modern enterprise setups should avoid compiling internal code twice. The configurations below leverage TypeScript's modern features (<code>NodeNext</code>, Project References, declaration emitting, and <code>verbatimModuleSyntax</code>).</p>
+<h3>3.1 <code>tooling/typescript-config/package.json</code></h3>
+<p>Exposes configurations via standard subpath package exports.</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@enterprise/typescript-config&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;private&quot;: true,
+  &quot;files&quot;: [
+    &quot;base.json&quot;,
+    &quot;nextjs.json&quot;,
+    &quot;node.json&quot;,
+    &quot;react-library.json&quot;
+  ]
+}
+</code></pre>
+<h3>3.2 <code>tooling/typescript-config/base.json</code></h3>
+<p>Base configuration enforcing standard TypeScript safety and modern module syntax.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;strict&quot;: true,
+    &quot;target&quot;: &quot;ES2022&quot;,
+    &quot;module&quot;: &quot;NodeNext&quot;,
+    &quot;moduleResolution&quot;: &quot;NodeNext&quot;,
+    &quot;allowJs&quot;: false,
+    &quot;checkJs&quot;: false,
+    &quot;skipLibCheck&quot;: true,
+    &quot;declaration&quot;: true,
+    &quot;declarationMap&quot;: true,
+    &quot;sourceMap&quot;: true,
+    &quot;verbatimModuleSyntax&quot;: true,
+    &quot;isolatedModules&quot;: true,
+    &quot;esModuleInterop&quot;: false,
+    &quot;forceConsistentCasingInFileNames&quot;: true,
+    &quot;strictNullChecks&quot;: true,
+    &quot;noImplicitAny&quot;: true,
+    &quot;noImplicitReturns&quot;: true,
+    &quot;noFallthroughCasesInSwitch&quot;: true,
+    &quot;noUncheckedIndexedAccess&quot;: true,
+    &quot;noUnusedLocals&quot;: true,
+    &quot;noUnusedParameters&quot;: true,
+    &quot;useDefineForClassFields&quot;: true
+  }
+}
+</code></pre>
+<h3>3.3 <code>tooling/typescript-config/nextjs.json</code></h3>
+<p>Tailored for Next.js App Router applications with JSX compilation handled by the Next.js runtime compiler.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;extends&quot;: &quot;./base.json&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;target&quot;: &quot;ES2022&quot;,
+    &quot;module&quot;: &quot;Preserve&quot;,
+    &quot;moduleResolution&quot;: &quot;Bundler&quot;,
+    &quot;jsx&quot;: &quot;preserve&quot;,
+    &quot;lib&quot;: [&quot;DOM&quot;, &quot;DOM.Iterable&quot;, &quot;ES2022&quot;],
+    &quot;plugins&quot;: [
+      {
+        &quot;name&quot;: &quot;next&quot;
+      }
+    ],
+    &quot;incremental&quot;: true,
+    &quot;resolveJsonModule&quot;: true
+  },
+  &quot;exclude&quot;: [&quot;node_modules&quot;]
+}
+</code></pre>
+<h3>3.4 <code>tooling/typescript-config/node.json</code></h3>
+<p>Optimized for Node.js backend microservices, workers, or serverless execution contexts.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;extends&quot;: &quot;./base.json&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;target&quot;: &quot;ES2022&quot;,
+    &quot;module&quot;: &quot;NodeNext&quot;,
+    &quot;moduleResolution&quot;: &quot;NodeNext&quot;,
+    &quot;lib&quot;: [&quot;ES2022&quot;],
+    &quot;outDir&quot;: &quot;./dist&quot;,
+    &quot;rootDir&quot;: &quot;./src&quot;
+  },
+  &quot;include&quot;: [&quot;src/**/*&quot;],
+  &quot;exclude&quot;: [&quot;node_modules&quot;, &quot;dist&quot;, &quot;**/*.spec.ts&quot;, &quot;**/*.test.ts&quot;]
+}
+</code></pre>
+<h3>3.5 <code>tooling/typescript-config/react-library.json</code></h3>
+<p>Configures internal React design system libraries consumed directly by Next.js or Vite frontends.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;extends&quot;: &quot;./base.json&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;target&quot;: &quot;ES2022&quot;,
+    &quot;module&quot;: &quot;NodeNext&quot;,
+    &quot;moduleResolution&quot;: &quot;NodeNext&quot;,
+    &quot;jsx&quot;: &quot;react-jsx&quot;,
+    &quot;lib&quot;: [&quot;DOM&quot;, &quot;DOM.Iterable&quot;, &quot;ES2022&quot;],
+    &quot;outDir&quot;: &quot;./dist&quot;,
+    &quot;rootDir&quot;: &quot;./src&quot;
+  },
+  &quot;include&quot;: [&quot;src/**/*&quot;],
+  &quot;exclude&quot;: [&quot;node_modules&quot;, &quot;dist&quot;, &quot;**/*.spec.tsx&quot;, &quot;**/*.test.tsx&quot;]
+}
+</code></pre>
+<hr />
+<h2>4. Shared Tooling: Biome &amp; Tailwind CSS</h2>
+<h3>4.1 Root <code>biome.json</code></h3>
+<p>Replaces ESLint and Prettier across the entire monorepo with high-performance Rust linting and formatting.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://biomejs.dev/schemas/1.9.4/schema.json&quot;,
+  &quot;vcs&quot;: {
+    &quot;enabled&quot;: true,
+    &quot;clientKind&quot;: &quot;git&quot;,
+    &quot;useIgnoreFile&quot;: true
+  },
+  &quot;files&quot;: {
+    &quot;ignoreUnknown&quot;: false,
+    &quot;ignore&quot;: [
+      &quot;**/node_modules/**&quot;,
+      &quot;**/dist/**&quot;,
+      &quot;**/.next/**&quot;,
+      &quot;**/coverage/**&quot;,
+      &quot;**/build/**&quot;,
+      &quot;**/.turbo/**&quot;,
+      &quot;**/routeTree.gen.ts&quot;
+    ]
+  },
+  &quot;formatter&quot;: {
+    &quot;enabled&quot;: true,
+    &quot;formatWithErrors&quot;: false,
+    &quot;indentStyle&quot;: &quot;space&quot;,
+    &quot;indentWidth&quot;: 2,
+    &quot;lineEnding&quot;: &quot;lf&quot;,
+    &quot;lineWidth&quot;: 100,
+    &quot;attributePosition&quot;: &quot;auto&quot;
+  },
+  &quot;organizeImports&quot;: {
+    &quot;enabled&quot;: true
+  },
+  &quot;linter&quot;: {
+    &quot;enabled&quot;: true,
+    &quot;rules&quot;: {
+      &quot;recommended&quot;: true,
+      &quot;complexity&quot;: {
+        &quot;noExcessiveCognitiveComplexity&quot;: &quot;error&quot;,
+        &quot;noVoid&quot;: &quot;error&quot;
+      },
+      &quot;correctness&quot;: {
+        &quot;noUnusedVariables&quot;: &quot;error&quot;,
+        &quot;noUnusedImports&quot;: &quot;error&quot;,
+        &quot;useExhaustiveDependencies&quot;: &quot;warn&quot;
+      },
+      &quot;style&quot;: {
+        &quot;useConst&quot;: &quot;error&quot;,
+        &quot;useTemplate&quot;: &quot;error&quot;,
+        &quot;noNonNullAssertion&quot;: &quot;warn&quot;
+      },
+      &quot;suspicious&quot;: {
+        &quot;noExplicitAny&quot;: &quot;warn&quot;,
+        &quot;noDebugger&quot;: &quot;error&quot;,
+        &quot;noConsoleLog&quot;: &quot;warn&quot;
+      }
+    }
+  },
+  &quot;javascript&quot;: {
+    &quot;formatter&quot;: {
+      &quot;jsxQuoteStyle&quot;: &quot;double&quot;,
+      &quot;quoteProperties&quot;: &quot;asNeeded&quot;,
+      &quot;trailingCommas&quot;: &quot;all&quot;,
+      &quot;semicolons&quot;: &quot;always&quot;,
+      &quot;arrowParentheses&quot;: &quot;always&quot;,
+      &quot;bracketSpacing&quot;: true,
+      &quot;bracketSameLine&quot;: false,
+      &quot;quoteStyle&quot;: &quot;single&quot;
+    }
+  }
+}
+</code></pre>
+<h3>4.2 Shared Tailwind CSS Package</h3>
+<h4><code>packages/tailwind-config/package.json</code></h4>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@enterprise/tailwind-config&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;private&quot;: true,
+  &quot;main&quot;: &quot;./tailwind.config.ts&quot;,
+  &quot;types&quot;: &quot;./tailwind.config.ts&quot;,
+  &quot;dependencies&quot;: {
+    &quot;tailwindcss&quot;: &quot;3.4.16&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;@tailwindcss/typography&quot;: &quot;0.5.15&quot;,
+    &quot;autoprefixer&quot;: &quot;10.4.20&quot;,
+    &quot;postcss&quot;: &quot;8.4.49&quot;
+  }
+}
+</code></pre>
+<h4><code>packages/tailwind-config/tailwind.config.ts</code></h4>
+<pre><code class="language-typescript">import type { Config } from 'tailwindcss';
+
+const config: Omit&lt;Config, 'content'&gt; = {
+  darkMode: ['class', '[data-theme=&quot;dark&quot;]'],
+  theme: {
+    screens: {
+      sm: '640px',
+      md: '768px',
+      lg: '1024px',
+      xl: '1280px',
+      '2xl': '1536px',
+    },
+    extend: {
+      colors: {
+        brand: {
+          50: '#eff6ff',
+          100: '#dbeafe',
+          200: '#bfdbfe',
+          300: '#93c5fd',
+          400: '#60a5fa',
+          500: '#3b82f6',
+          600: '#2563eb',
+          700: '#1d4ed8',
+          800: '#1e40af',
+          900: '#1e3a8a',
+          950: '#172554',
+        },
+        surface: {
+          base: 'var(--surface-base)',
+          raised: 'var(--surface-raised)',
+          overlay: 'var(--surface-overlay)',
+        },
+      },
+      fontFamily: {
+        sans: ['var(--font-inter)', 'system-ui', 'sans-serif'],
+        mono: ['var(--font-jetbrains-mono)', 'monospace'],
+      },
+      borderRadius: {
+        lg: 'var(--radius)',
+        md: 'calc(var(--radius) - 2px)',
+        sm: 'calc(var(--radius) - 4px)',
+      },
+    },
+  },
+  plugins: [],
+};
+
+export default config;
+</code></pre>
+<h4>Consumer Integration Pattern (<code>apps/web/tailwind.config.ts</code>)</h4>
+<pre><code class="language-typescript">import sharedConfig from '@enterprise/tailwind-config';
+import type { Config } from 'tailwindcss';
+
+const config: Config = {
+  presets: [sharedConfig],
+  content: [
+    './src/**/*.{ts,tsx}',
+    '../../packages/ui/src/**/*.{ts,tsx}',
+    '../../node_modules/@enterprise/ui/src/**/*.{ts,tsx}',
+  ],
+};
+
+export default config;
+</code></pre>
+<hr />
+<h2>5. Multi-Stage Production Dockerfile (Next.js Standalone via <code>turbo prune</code>)</h2>
+<p>This Docker configuration isolates internal dependencies, compiles strictly scoped code using <code>turbo prune</code>, and builds a secure, minimal container image.</p>
+<h3>5.1 Root <code>.dockerignore</code></h3>
+<pre><code class="language-ignore">**/.git
+**/node_modules
+**/.next
+**/dist
+**/build
+**/.turbo
+**/.env.*local
+.DS_Store
+*.pem
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+</code></pre>
+<h3>5.2 Production Multi-Stage <code>Dockerfile</code></h3>
+<p>Deploy targets: Next.js app located at <code>apps/web</code>.</p>
+<pre><code class="language-dockerfile"># Stage 1: Base image setup
+FROM node:20.18.0-alpine AS base
+ENV PNPM_HOME=&quot;/pnpm&quot;
+ENV PATH=&quot;$PNPM_HOME:$PATH&quot;
+RUN corepack enable &amp;&amp; corepack prepare pnpm@9.15.0 --activate
+RUN apk add --no-cache libc6-compat
+WORKDIR /app
+
+# Stage 2: Prune the workspace to targeted application scope
+FROM base AS pruner
+ARG APP_NAME=&quot;@enterprise/web&quot;
+RUN pnpm add -g turbo@2.3.3
+COPY . .
+RUN turbo prune --scope=${APP_NAME} --docker
+
+# Stage 3: Resolve dependencies and build application
+FROM base AS builder
+WORKDIR /app
+
+# Copy lockfile and package structure from pruner
+COPY --from=pruner /app/out/json/ .
+COPY --from=pruner /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
+
+# Install dependencies strictly from lockfile
+RUN pnpm install --frozen-lockfile
+
+# Copy full application source for target scope
+COPY --from=pruner /app/out/full/ .
+
+# Inject build arguments
+ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_APP_ENV
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+ENV NEXT_PUBLIC_APP_ENV=${NEXT_PUBLIC_APP_ENV}
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+
+# Compile and generate standalone output
+RUN pnpm turbo run build --filter=@enterprise/web...
+
+# Stage 4: Minimal, unprivileged runtime container
+FROM node:20.18.0-alpine AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOSTNAME=&quot;0.0.0.0&quot;
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN addgroup --system --gid 1001 nodejs
+RUN adduser --system --uid 1001 nextjs
+
+# Set up runtime directories and copy public assets
+COPY --from=builder /app/apps/web/public ./apps/web/public
+
+# Standalone execution artifacts (Next.js automatically extracts needed workspace deps)
+COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/static ./apps/web/.next/static
+
+USER nextjs
+
+EXPOSE 3000
+
+CMD [&quot;node&quot;, &quot;apps/web/server.js&quot;]
+</code></pre>
+<hr />
+<h2>6. Monorepo LLM System Prompts &amp; Maintenance Workflows</h2>
+<p>Use these prompts with internal engineering copilots or team LLMs to enforce architecture invariants across the repository.</p>
+<h3>6.1 System Prompt: Scaffolding a New Internal Workspace Package</h3>
+<pre><code class="language-markdown">You are the Lead Systems Architect for the &quot;@enterprise&quot; TypeScript monorepo.
+Your task is to generate complete, fully functional, production-ready internal shared packages.
+
+### WORKSPACE ARCHITECTURE RULES:
+1. PACKAGE SCOPE: All packages must use the `@enterprise/` scope.
+2. PACKAGE MANAGER: pnpm with workspace protocol (`workspace:*`).
+3. PATH CONVENTIONS:
+   - Shared business packages: `packages/{package-name}`
+   - Infrastructure &amp; tool configs: `tooling/{package-name}`
+   - User-facing applications: `apps/{app-name}`
+4. BUILD PROCESS:
+   - Pure TypeScript libraries consumed internally MUST NOT run build steps.
+   - They must export TypeScript sources directly via `&quot;exports&quot;` conditions.
+   - Use `verbatimModuleSyntax: true`.
+5. STRICT TYPESCRIPT:
+   - Must extend `@enterprise/typescript-config/base.json`.
+   - Never import from relative root paths (e.g., `../../packages/other`). Always declare dependencies using `@enterprise/other: &quot;workspace:*&quot;`.
+
+### OUTPUT REQUIREMENT:
+Generate EVERY file completely with NO omissions:
+1. `packages/{package-name}/package.json`
+2. `packages/{package-name}/tsconfig.json`
+3. `packages/{package-name}/src/index.ts`
+4. Concrete tests using Vitest in `packages/{package-name}/tests/index.test.ts`
+
+### CONTRACT:
+- `package.json` must expose correct `main`, `types`, and subpath `exports`.
+- Mark `&quot;private&quot;: true` unless instructed otherwise.
+- Never use `any`. Use strict generic inference or `unknown`.
+</code></pre>
+<h3>6.2 System Prompt: Monorepo Boundary &amp; Dependency Flow Auditor</h3>
+<pre><code class="language-markdown">You are an automated CI code-review bot auditing a Pull Request for architectural boundary violations in an Enterprise Turborepo monorepo.
+
+### MONOREPO RULES TO ENFORCE:
+1. DEPENDENCY GRAPH DIRECTION:
+   - UI Packages (`packages/ui`) CANNOT import from Application layers (`apps/*`).
+   - Domain logic (`packages/core`) CANNOT import UI components or frameworks (`react`, `react-dom`).
+   - Tooling packages (`tooling/*`) CANNOT depend on internal business packages (`packages/*`).
+   - No Circular dependencies between packages under any circumstance.
+2. IMPORT PROTOCOL:
+   - Any dependency on another workspace package MUST be listed in the importing package's `package.json` under `dependencies` or `devDependencies` with version `&quot;workspace:*&quot;`.
+   - Wildcard deep imports into internal package structures are forbidden (e.g., `import { foo } from &quot;@enterprise/ui/src/button&quot;`). Imports must go through public entrypoints declared in `package.json` `exports`.
+3. HOISTING VIOLATIONS:
+   - Ensure no package imports a package that is not explicitly in its own `package.json`. Phantom dependencies are strictly rejected.
+
+### INPUT DATA FOR AUDIT:
+- A Git diff of the PR.
+- Modified `package.json` files.
+
+### OUTPUT FORMAT:
+Evaluate the diff against these rules. Output a structured report with:
+- `STATUS`: &quot;PASS&quot; | &quot;FAIL&quot;
+- `VIOLATIONS`: Array of objects containing:
+  - `file`: Path to offending code
+  - `violation_type`: &quot;CIRCULAR_DEPENDENCY&quot; | &quot;INVERTED_DEPENDENCY_FLOW&quot; | &quot;UNDECLARED_WORKSPACE_DEP&quot; | &quot;PRIVATE_EXPORT_LEAK&quot;
+  - `description`: Technical explanation
+  - `remediation`: Explicit code block or command to resolve the violation.
+</code></pre>
+<hr />
+<h2>7. Enterprise CI Caching Strategy Matrix</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Step</th>
+<th style="text-align: left;">Tool / Mechanism</th>
+<th style="text-align: left;">Primary Cache Key</th>
+<th style="text-align: left;">Fallback / Restore Keys</th>
+<th style="text-align: left;">Cache Invalidation Triggers</th>
+<th style="text-align: left;">Storage Backend</th>
+<th style="text-align: left;">Average Savings</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>pnpm Global Store</strong></td>
+<td style="text-align: left;"><code>actions/setup-node</code> / <code>actions/cache</code></td>
+<td style="text-align: left;"><code>pnpm-store-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml') }}</code></td>
+<td style="text-align: left;"><code>pnpm-store-${{ runner.os }}-</code></td>
+<td style="text-align: left;">Any change to <code>pnpm-lock.yaml</code> or added dependencies across any workspace.</td>
+<td style="text-align: left;">GitHub Actions Runner Cache</td>
+<td style="text-align: left;">60–90s per CI job</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Turborepo Remote Cache</strong></td>
+<td style="text-align: left;">Turborepo Engine (<code>Vercel / Self-Hosted Remote Cache</code>)</td>
+<td style="text-align: left;">Task Hash calculated over: Git commit sha + Task inputs (<code>turbo.json</code>) + Env vars + upstream package outputs</td>
+<td style="text-align: left;">Matches sub-hashes based on file AST and environment checksums</td>
+<td style="text-align: left;">Changing any file matching a task's <code>inputs</code> glob; mutating any variable declared in <code>env</code> or <code>globalEnv</code>.</td>
+<td style="text-align: left;">Vercel Cache / MinIO / AWS S3 via Remote Cache Server</td>
+<td style="text-align: left;">8–15m per CI workflow</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Next.js Standalone Build</strong></td>
+<td style="text-align: left;">Turborepo Outputs (<code>.next/**</code>, <code>!.next/cache/**</code>)</td>
+<td style="text-align: left;">Turborepo output manifest matching current application hash</td>
+<td style="text-align: left;">N/A (Handled deterministically by Turborepo hash)</td>
+<td style="text-align: left;">Source code edits in target app or transitively dependent internal packages.</td>
+<td style="text-align: left;">Turborepo Remote Caching API</td>
+<td style="text-align: left;">3–6m per App Deploy</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>TypeScript Typecheck</strong></td>
+<td style="text-align: left;">Turborepo Caching (<code>tsc --build</code>)</td>
+<td style="text-align: left;">Output tsconfig manifest + input <code>.ts</code> file content hash</td>
+<td style="text-align: left;">Turborepo task input signature</td>
+<td style="text-align: left;">Changes to <code>.ts</code>, <code>.tsx</code>, or <code>tsconfig.json</code> references.</td>
+<td style="text-align: left;">Turborepo Remote Cache</td>
+<td style="text-align: left;">45–120s per PR run</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Docker Multi-Stage Build</strong></td>
+<td style="text-align: left;">Buildx / BuildKit Caching (<code>type=gha</code> or <code>type=registry</code>)</td>
+<td style="text-align: left;"><code>docker-build-${{ runner.os }}-${{ hashFiles('apps/web/**', 'pnpm-lock.yaml') }}</code></td>
+<td style="text-align: left;"><code>docker-build-${{ runner.os }}-</code></td>
+<td style="text-align: left;">Base image upgrade, lockfile shift, or un-cached base layer modification.</td>
+<td style="text-align: left;">OCI Registry / GitHub Actions Engine</td>
+<td style="text-align: left;">4–8m per Container Generation</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>8. Implementation Verification Checklist</h2>
+<p>Follow this checklist when integrating these files into a new or migrated repository:</p>
+<ul>
+<li>[ ] <strong>Lockfile Engine</strong>: Run <code>pnpm --version</code> to ensure you are on <code>9.15.0</code> or higher. Corepack should be enabled via <code>corepack enable</code>.</li>
+<li>[ ] <strong>Workspace Layout</strong>: Run <code>pnpm -r exec pwd</code> to verify that all workspace directories (<code>apps/*</code>, <code>packages/*</code>, <code>tooling/*</code>) are correctly discovered by the workspace engine.</li>
+<li>[ ] <strong>Turborepo Topology</strong>: Run <code>pnpm turbo run build --dry=json</code> and verify that the topological dependency tree builds upstream packages before consumer applications.</li>
+<li>[ ] <strong>Isolated Symlinks</strong>: Run <code>pnpm install</code> and verify that node modules are organized strictly according to the explicit packages defined in each <code>package.json</code>. No undeclared root packages should be accessible in child packages.</li>
+<li>[ ] <strong>Lint and Typecheck</strong>: Run <code>pnpm biome check .</code> and <code>pnpm turbo run typecheck</code> to verify that there are no formatting anomalies or syntax conflicts with <code>verbatimModuleSyntax</code>.</li>
+<li>[ ] <strong>Container Compilation</strong>: Run <code>docker build -t enterprise-web:test -f apps/web/Dockerfile .</code> from the repository root to ensure the pruned workspace builds standalone assets cleanly.</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Enterprise Monorepo Playbook: Turborepo, pnpm Workspaces, Shared Packages & CI Caching Architecture</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<h2>1. Enterprise Monorepo Topology</h2>
+<p>Scaling full-stack TypeScript architectures across multi-team organizations requires explicit layer isolation. Uncontrolled inter-package imports lead to circular dependencies, leaky domain abstractions, and catastrophic cache invalidation cascades.</p>
+<p>The reference topology below organizes code into four tiers: <strong>Applications</strong> (<code>apps/</code>), <strong>Domain Packages</strong> (<code>packages/features/</code>), <strong>Platform Packages</strong> (<code>packages/platform/</code>), and <strong>Tooling Configurations</strong> (<code>tooling/</code>).</p>
+<pre><code>acme-monorepo/
+├── .github/
+│   └── workflows/
+│       ├── ci.yml
+│       └── release.yml
+├── apps/
+│   ├── api/                     # Fastify / Node.js backend runtime
+│   │   ├── src/
+│   │   │   ├── routes/
+│   │   │   └── server.ts
+│   │   ├── package.json
+│   │   ├── tsconfig.json
+│   │   └── Dockerfile
+│   ├── web/                     # Customer-facing Next.js application
+│   │   ├── app/
+│   │   ├── public/
+│   │   ├── next.config.mjs
+│   │   ├── package.json
+│   │   └── tsconfig.json
+│   └── admin/                   # Vite + React Operations Dashboard
+│       ├── src/
+│       ├── index.html
+│       ├── package.json
+│       ├── tsconfig.json
+│       └── vite.config.ts
+├── packages/
+│   ├── features/                # Domain-driven internal libraries
+│   │   ├── auth/                # Session validation, RBAC, OAuth adapters
+│   │   │   ├── src/
+│   │   │   │   ├── index.ts
+│   │   │   │   ├── middleware.ts
+│   │   │   │   └── rbac.ts
+│   │   │   ├── package.json
+│   │   │   └── tsconfig.json
+│   │   ├── billing/             # Stripe integrations and entitlement checks
+│   │   │   ├── src/
+│   │   │   │   ├── index.ts
+│   │   │   │   └── stripe.ts
+│   │   │   ├── package.json
+│   │   │   └── tsconfig.json
+│   │   └── notifications/       # Email (Resend) and SMS workflows
+│   │       ├── src/
+│   │       ├── package.json
+│   │       └── tsconfig.json
+│   └── platform/                # Low-level primitives (agnostic to business rules)
+│       ├── database/            # Prisma/Drizzle schema, migrations, client
+│       │   ├── prisma/
+│       │   │   └── schema.prisma
+│       │   ├── src/
+│       │   │   ├── client.ts
+│       │   │   └── index.ts
+│       │   ├── package.json
+│       │   └── tsconfig.json
+│       ├── ui/                  # Shared component system (Tailwind + Radix)
+│       │   ├── src/
+│       │   │   ├── components/
+│       │   │   │   ├── button.tsx
+│       │   │   │   └── dialog.tsx
+│       │   │   └── index.ts
+│       │   ├── package.json
+│       │   └── tsconfig.json
+│       ├── analytics/           # PostHog/Segment telemetry wrapper
+│       │   ├── src/
+│       │   │   └── index.ts
+│       │   ├── package.json
+│       │   └── tsconfig.json
+│       └── logger/              # Structured logging (Pino)
+│           ├── src/
+│           │   └── index.ts
+│           ├── package.json
+│           └── tsconfig.json
+├── tooling/
+│   ├── eslint-config/           # Custom boundary &amp; style rules
+│   │   ├── base.js
+│   │   ├── next.js
+│   │   ├── react.js
+│   │   └── package.json
+│   ├── tailwind-config/         # Shared design tokens &amp; plugin config
+│   │   ├── tailwind.config.ts
+│   │   └── package.json
+│   ├── typescript-config/       # Base tsconfig extensions
+│   │   ├── base.json
+│   │   ├── nextjs.json
+│   │   ├── react-library.json
+│   │   ├── node-library.json
+│   │   └── package.json
+│   └── vitest-config/           # Shared unit/integration test runner configs
+│       ├── base.ts
+│       └── package.json
+├── .editorconfig
+├── .gitignore
+├── .npmrc
+├── package.json
+├── pnpm-lock.yaml
+├── pnpm-workspace.yaml
+└── turbo.json
+</code></pre>
+<hr />
+<h2>2. Dependency Boundary Governance</h2>
+<p>Unconstrained workspace dependencies create cyclical graph topologies, bloat deployment binaries, and invalidate Turborepo cache targets prematurely. To enforce separation of concerns, workspace dependencies must follow strict unidirectional hierarchy:</p>
+<pre><code>[Applications (apps/*)]
+       │
+       ▼
+[Domain Packages (packages/features/*)]
+       │
+       ▼
+[Platform Packages (packages/platform/*)]
+       │
+       ▼
+[Tooling &amp; Configs (tooling/*)]
+</code></pre>
+<h3>2.1 Workspace Dependency Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Requiring Layer</th>
+<th style="text-align: left;">May Import From...</th>
+<th style="text-align: left;">Prohibited From Importing...</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong><code>apps/*</code></strong></td>
+<td style="text-align: left;"><code>packages/features/*</code>, <code>packages/platform/*</code>, <code>tooling/*</code></td>
+<td style="text-align: left;">Other apps (<code>apps/*</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>packages/features/*</code></strong></td>
+<td style="text-align: left;">Peer <code>features/*</code> (read-only interfaces), <code>packages/platform/*</code>, <code>tooling/*</code></td>
+<td style="text-align: left;"><code>apps/*</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>packages/platform/*</code></strong></td>
+<td style="text-align: left;">Peer <code>packages/platform/*</code> (utilities only), <code>tooling/*</code></td>
+<td style="text-align: left;"><code>apps/*</code>, <code>packages/features/*</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>tooling/*</code></strong></td>
+<td style="text-align: left;">External devDependencies only</td>
+<td style="text-align: left;"><code>apps/*</code>, <code>packages/features/*</code>, <code>packages/platform/*</code></td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 ESLint Boundary Enforcement</h3>
+<p>Install <code>eslint-plugin-import</code> and configure boundary restrictions inside <code>tooling/eslint-config/base.js</code> to block invalid import vectors at development and lint phases.</p>
+<pre><code class="language-javascript">// tooling/eslint-config/base.js
+module.exports = {
+  parser: &quot;@typescript-eslint/parser&quot;,
+  plugins: [&quot;@typescript-eslint&quot;, &quot;import&quot;],
+  extends: [
+    &quot;eslint:recommended&quot;,
+    &quot;plugin:@typescript-eslint/recommended&quot;,
+    &quot;turbo&quot;,
+    &quot;prettier&quot;
+  ],
+  rules: {
+    &quot;no-console&quot;: [&quot;warn&quot;, { allow: [&quot;warn&quot;, &quot;error&quot;] }],
+    &quot;@typescript-eslint/explicit-function-return-type&quot;: &quot;off&quot;,
+    &quot;@typescript-eslint/no-unused-vars&quot;: [
+      &quot;error&quot;,
+      { argsIgnorePattern: &quot;^_&quot;, varsIgnorePattern: &quot;^_&quot; }
+    ],
+    &quot;import/no-restricted-paths&quot;: [
+      &quot;error&quot;,
+      {
+        zones: [
+          // Platform packages cannot import from Features or Apps
+          {
+            target: &quot;./packages/platform/**/*&quot;,
+            from: &quot;./packages/features/**/*&quot;,
+            message: &quot;Boundary Violation: Platform modules cannot depend on Feature modules.&quot;
+          },
+          {
+            target: &quot;./packages/platform/**/*&quot;,
+            from: &quot;./apps/**/*&quot;,
+            message: &quot;Boundary Violation: Platform modules cannot depend on Applications.&quot;
+          },
+          // Feature packages cannot import from Apps
+          {
+            target: &quot;./packages/features/**/*&quot;,
+            from: &quot;./apps/**/*&quot;,
+            message: &quot;Boundary Violation: Feature modules cannot depend on Applications.&quot;
+          },
+          // Tooling cannot import from runtime code
+          {
+            target: &quot;./tooling/**/*&quot;,
+            from: &quot;./packages/**/*&quot;,
+            message: &quot;Boundary Violation: Tooling configurations cannot depend on runtime modules.&quot;
+          },
+          {
+            target: &quot;./tooling/**/*&quot;,
+            from: &quot;./apps/**/*&quot;,
+            message: &quot;Boundary Violation: Tooling configurations cannot depend on runtime modules.&quot;
+          }
+        ]
+      }
+    ]
+  }
+};
+</code></pre>
+<hr />
+<h2>3. Internal vs. External Packaging Strategy</h2>
+<p>To maximize CI velocity and eliminate compile overhead during local development, avoid bundling internal shared libraries ahead of time. Use <strong>Just-in-Time (JIT) Transpilation</strong> for internal packages and reserve <strong>Ahead-of-Time (AOT) Bundling</strong> strictly for deployable, standalone artifacts.</p>
+<h3>3.1 Architecture Trade-Offs</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attribute</th>
+<th style="text-align: left;">JIT (Direct Source Consumption)</th>
+<th style="text-align: left;">AOT (Pre-compiled via <code>tsup</code>/<code>esbuild</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Local Dev Experience</strong></td>
+<td style="text-align: left;">Instant updates via HMR; zero build watcher requirements.</td>
+<td style="text-align: left;">Requires background build watchers; prone to out-of-sync cache.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Pipeline Cache Footprint</strong></td>
+<td style="text-align: left;">Extremely light; caching is managed per application boundary.</td>
+<td style="text-align: left;">Heavy; intermediate artifacts (<code>dist/</code>) must be persisted and fetched.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Package Exports Target</strong></td>
+<td style="text-align: left;">Directly targets <code>src/index.ts</code>.</td>
+<td style="text-align: left;">Targets <code>dist/index.cjs</code>, <code>dist/index.mjs</code>, <code>dist/index.d.ts</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Standard Use Case</strong></td>
+<td style="text-align: left;">Monorepo-internal UI packages, validation schemas, utility libs.</td>
+<td style="text-align: left;">Public NPM packages, third-party distribution, CLI binaries.</td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 JIT Implementation: <code>@acme/ui</code></h3>
+<p>Internal React/TypeScript packages do not run a build step. The consuming app's bundler (Next.js SWC, Vite esbuild) compiles them directly from raw source.</p>
+<h4><code>packages/platform/ui/package.json</code></h4>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@acme/ui&quot;,
+  &quot;version&quot;: &quot;0.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;sideEffects&quot;: false,
+  &quot;exports&quot;: {
+    &quot;.&quot;: &quot;./src/index.ts&quot;,
+    &quot;./components/*&quot;: &quot;./src/components/*.tsx&quot;
+  },
+  &quot;scripts&quot;: {
+    &quot;lint&quot;: &quot;eslint . --max-warnings 0&quot;,
+    &quot;typecheck&quot;: &quot;tsc --noEmit&quot;
+  },
+  &quot;dependencies&quot;: {
+    &quot;@radix-ui/react-dialog&quot;: &quot;^1.0.5&quot;,
+    &quot;@radix-ui/react-slot&quot;: &quot;^1.0.2&quot;,
+    &quot;clsx&quot;: &quot;^2.1.0&quot;,
+    &quot;tailwind-merge&quot;: &quot;^2.2.1&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;@acme/eslint-config&quot;: &quot;workspace:*&quot;,
+    &quot;@acme/tailwind-config&quot;: &quot;workspace:*&quot;,
+    &quot;@acme/typescript-config&quot;: &quot;workspace:*&quot;,
+    &quot;@types/react&quot;: &quot;^18.2.65&quot;,
+    &quot;@types/react-dom&quot;: &quot;^18.2.22&quot;,
+    &quot;react&quot;: &quot;^18.2.0&quot;,
+    &quot;typescript&quot;: &quot;^5.4.2&quot;
+  },
+  &quot;peerDependencies&quot;: {
+    &quot;react&quot;: &quot;^18.2.0&quot;
+  }
+}
+</code></pre>
+<h4><code>packages/platform/ui/tsconfig.json</code></h4>
+<pre><code class="language-json">{
+  &quot;extends&quot;: &quot;@acme/typescript-config/react-library.json&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;rootDir&quot;: &quot;src&quot;,
+    &quot;outDir&quot;: &quot;dist&quot;
+  },
+  &quot;include&quot;: [&quot;src&quot;]
+}
+</code></pre>
+<h4>Next.js Consumer Integration (<code>apps/web/next.config.mjs</code>)</h4>
+<p>Consuming packages via raw source in Next.js requires enabling the <code>transpilePackages</code> directive to pass non-compiled dependencies through the SWC compilation pipeline:</p>
+<pre><code class="language-javascript">/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  transpilePackages: [
+    &quot;@acme/ui&quot;,
+    &quot;@acme/auth&quot;,
+    &quot;@acme/billing&quot;,
+    &quot;@acme/analytics&quot;,
+    &quot;@acme/logger&quot;
+  ],
+  experimental: {
+    typedRoutes: true
+  }
+};
+
+export default nextConfig;
+</code></pre>
+<h3>3.3 AOT Implementation: <code>@acme/database</code></h3>
+<p>For packages reliant on complex code generation (e.g., Prisma Engine, Native C bindings) or external tools outside the app bundler scope, employ AOT compilation using <code>tsup</code>.</p>
+<h4><code>packages/platform/database/package.json</code></h4>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@acme/database&quot;,
+  &quot;version&quot;: &quot;0.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;main&quot;: &quot;./dist/index.cjs&quot;,
+  &quot;module&quot;: &quot;./dist/index.mjs&quot;,
+  &quot;types&quot;: &quot;./dist/index.d.ts&quot;,
+  &quot;exports&quot;: {
+    &quot;.&quot;: {
+      &quot;types&quot;: &quot;./dist/index.d.ts&quot;,
+      &quot;import&quot;: &quot;./dist/index.mjs&quot;,
+      &quot;require&quot;: &quot;./dist/index.cjs&quot;
+    }
+  },
+  &quot;scripts&quot;: {
+    &quot;build&quot;: &quot;tsup src/index.ts --format cjs,esm --dts&quot;,
+    &quot;dev&quot;: &quot;tsup src/index.ts --format cjs,esm --dts --watch&quot;,
+    &quot;clean&quot;: &quot;rm -rf dist .turbo&quot;,
+    &quot;lint&quot;: &quot;eslint . --max-warnings 0&quot;,
+    &quot;typecheck&quot;: &quot;tsc --noEmit&quot;,
+    &quot;db:generate&quot;: &quot;prisma generate&quot;,
+    &quot;db:push&quot;: &quot;prisma db push&quot;
+  },
+  &quot;dependencies&quot;: {
+    &quot;@prisma/client&quot;: &quot;^5.11.0&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;@acme/eslint-config&quot;: &quot;workspace:*&quot;,
+    &quot;@acme/typescript-config&quot;: &quot;workspace:*&quot;,
+    &quot;prisma&quot;: &quot;^5.11.0&quot;,
+    &quot;tsup&quot;: &quot;^8.0.2&quot;,
+    &quot;typescript&quot;: &quot;^5.4.2&quot;
+  }
+}
+</code></pre>
+<hr />
+<h2>4. Root Configuration Manifests</h2>
+<p>The foundational layer guarantees package hoisting safety, engine immutability across operator systems, and workspace pathing.</p>
+<h3>4.1 <code>pnpm-workspace.yaml</code></h3>
+<pre><code class="language-yaml">packages:
+  - &quot;apps/*&quot;
+  - &quot;packages/features/*&quot;
+  - &quot;packages/platform/*&quot;
+  - &quot;tooling/*&quot;
+</code></pre>
+<h3>4.2 <code>.npmrc</code></h3>
+<pre><code class="language-ini"># Strict Dependency Isolation &amp; Determinism
+engine-strict=true
+auto-install-peers=true
+strict-peer-dependencies=false
+resolve-peers-from-workspace-root=true
+
+# Hoisting Mechanics
+# Prevents phantom imports by locking unresolved node_modules resolution
+shamefully-hoist=false
+hoist-pattern[]=*eslint*
+hoist-pattern[]=*prettier*
+hoist-pattern[]=@prisma/*
+
+# Network, Concurrency &amp; Cache Retries
+fetch-retries=5
+fetch-retry-factor=2
+fetch-retry-mintimeout=10000
+fetch-retry-maxtimeout=60000
+network-concurrency=16
+prefer-frozen-lockfile=true
+
+# Security Configuration
+audit=false
+fund=false
+</code></pre>
+<h3>4.3 Root <code>package.json</code></h3>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;acme-monorepo&quot;,
+  &quot;version&quot;: &quot;0.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;packageManager&quot;: &quot;pnpm@9.1.0&quot;,
+  &quot;engines&quot;: {
+    &quot;node&quot;: &quot;&gt;=20.10.0&quot;,
+    &quot;pnpm&quot;: &quot;&gt;=9.0.0&quot;
+  },
+  &quot;scripts&quot;: {
+    &quot;build&quot;: &quot;turbo run build&quot;,
+    &quot;dev&quot;: &quot;turbo run dev --parallel&quot;,
+    &quot;lint&quot;: &quot;turbo run lint&quot;,
+    &quot;typecheck&quot;: &quot;turbo run typecheck&quot;,
+    &quot;test&quot;: &quot;turbo run test&quot;,
+    &quot;test:coverage&quot;: &quot;turbo run test -- --coverage&quot;,
+    &quot;clean&quot;: &quot;turbo run clean &amp;&amp; rm -rf node_modules&quot;,
+    &quot;format&quot;: &quot;prettier --write \&quot;**/*.{ts,tsx,md,json}\&quot; --ignore-path .gitignore&quot;
+  },
+  &quot;devDependencies&quot;: {
+    &quot;@turbo/gen&quot;: &quot;^1.13.0&quot;,
+    &quot;prettier&quot;: &quot;^3.2.5&quot;,
+    &quot;turbo&quot;: &quot;^1.13.0&quot;,
+    &quot;typescript&quot;: &quot;^5.4.2&quot;
+  }
+}
+</code></pre>
+<hr />
+<h2>5. Shared Tooling Packages</h2>
+<p>Shared configs should live inside the workspace rather than being distributed via an external NPM registry.</p>
+<h3>5.1 Root Shared TypeScript Configuration</h3>
+<h4><code>tooling/typescript-config/package.json</code></h4>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;@acme/typescript-config&quot;,
+  &quot;version&quot;: &quot;0.0.0&quot;,
+  &quot;private&quot;: true,
+  &quot;files&quot;: [
+    &quot;base.json&quot;,
+    &quot;nextjs.json&quot;,
+    &quot;react-library.json&quot;,
+    &quot;node-library.json&quot;
+  ]
+}
+</code></pre>
+<h4><code>tooling/typescript-config/base.json</code></h4>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;display&quot;: &quot;Base&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;target&quot;: &quot;ES2022&quot;,
+    &quot;lib&quot;: [&quot;ES2022&quot;],
+    &quot;module&quot;: &quot;NodeNext&quot;,
+    &quot;moduleResolution&quot;: &quot;NodeNext&quot;,
+    &quot;resolveJsonModule&quot;: true,
+    &quot;strict&quot;: true,
+    &quot;strictNullChecks&quot;: true,
+    &quot;noImplicitAny&quot;: true,
+    &quot;strictBindCallApply&quot;: true,
+    &quot;forceConsistentCasingInFileNames&quot;: true,
+    &quot;noFallthroughCasesInSwitch&quot;: true,
+    &quot;noUncheckedIndexedAccess&quot;: true,
+    &quot;noUnusedLocals&quot;: true,
+    &quot;noUnusedParameters&quot;: true,
+    &quot;allowSyntheticDefaultImports&quot;: true,
+    &quot;esModuleInterop&quot;: true,
+    &quot;skipLibCheck&quot;: true
+  },
+  &quot;exclude&quot;: [&quot;node_modules&quot;, &quot;dist&quot;, &quot;.turbo&quot;]
+}
+</code></pre>
+<h4><code>tooling/typescript-config/react-library.json</code></h4>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json.schemastore.org/tsconfig&quot;,
+  &quot;display&quot;: &quot;React Library&quot;,
+  &quot;extends&quot;: &quot;./base.json&quot;,
+  &quot;compilerOptions&quot;: {
+    &quot;lib&quot;: [&quot;ES2022&quot;, &quot;DOM&quot;, &quot;DOM.Iterable&quot;],
+    &quot;module&quot;: &quot;ESNext&quot;,
+    &quot;moduleResolution&quot;: &quot;Bundler&quot;,
+    &quot;jsx&quot;: &quot;react-jsx&quot;
+  }
+}
+</code></pre>
+<hr />
+<h2>6. Turborepo Orchestration Engine (<code>turbo.json</code>)</h2>
+<p><code>turbo.json</code> coordinates package task execution, build graphs, and remote output caching. This configuration relies on the <strong>Schema v2</strong> specification.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://turbo.build/schema.json&quot;,
+  &quot;globalDependencies&quot;: [
+    &quot;**/.env.*local&quot;,
+    &quot;tsconfig.json&quot;,
+    &quot;tooling/typescript-config/**/*.json&quot;
+  ],
+  &quot;globalEnv&quot;: [
+    &quot;NODE_ENV&quot;,
+    &quot;CI&quot;,
+    &quot;VERCEL&quot;,
+    &quot;VERCEL_ENV&quot;,
+    &quot;PORT&quot;
+  ],
+  &quot;tasks&quot;: {
+    &quot;topo&quot;: {
+      &quot;dependsOn&quot;: [&quot;^topo&quot;]
+    },
+    &quot;db:generate&quot;: {
+      &quot;cache&quot;: true,
+      &quot;inputs&quot;: [&quot;prisma/schema.prisma&quot;],
+      &quot;outputs&quot;: [&quot;node_modules/.prisma/**&quot;, &quot;src/generated/**&quot;]
+    },
+    &quot;build&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;, &quot;^db:generate&quot;],
+      &quot;inputs&quot;: [
+        &quot;src/**&quot;,
+        &quot;app/**&quot;,
+        &quot;public/**&quot;,
+        &quot;package.json&quot;,
+        &quot;tsconfig.json&quot;,
+        &quot;next.config.*&quot;,
+        &quot;vite.config.*&quot;
+      ],
+      &quot;outputs&quot;: [
+        &quot;.next/**&quot;,
+        &quot;!.next/cache/**&quot;,
+        &quot;dist/**&quot;,
+        &quot;build/**&quot;
+      ],
+      &quot;env&quot;: [
+        &quot;NEXT_PUBLIC_APP_URL&quot;,
+        &quot;NEXT_PUBLIC_API_URL&quot;,
+        &quot;NEXT_PUBLIC_STRIPE_KEY&quot;,
+        &quot;DATABASE_URL&quot;
+      ]
+    },
+    &quot;dev&quot;: {
+      &quot;dependsOn&quot;: [&quot;^db:generate&quot;],
+      &quot;cache&quot;: false,
+      &quot;persistent&quot;: true
+    },
+    &quot;typecheck&quot;: {
+      &quot;dependsOn&quot;: [&quot;^db:generate&quot;],
+      &quot;inputs&quot;: [
+        &quot;**/*.ts&quot;,
+        &quot;**/*.tsx&quot;,
+        &quot;tsconfig.json&quot;,
+        &quot;package.json&quot;
+      ],
+      &quot;outputs&quot;: []
+    },
+    &quot;lint&quot;: {
+      &quot;dependsOn&quot;: [&quot;^topo&quot;],
+      &quot;inputs&quot;: [
+        &quot;**/*.ts&quot;,
+        &quot;**/*.tsx&quot;,
+        &quot;**/*.js&quot;,
+        &quot;**/*.mjs&quot;,
+        &quot;**/*.json&quot;,
+        &quot;.eslintrc*&quot;,
+        &quot;package.json&quot;
+      ],
+      &quot;outputs&quot;: []
+    },
+    &quot;test&quot;: {
+      &quot;dependsOn&quot;: [&quot;^build&quot;],
+      &quot;inputs&quot;: [
+        &quot;src/**&quot;,
+        &quot;test/**&quot;,
+        &quot;**/*.test.ts&quot;,
+        &quot;**/*.test.tsx&quot;,
+        &quot;vite.config.*&quot;
+      ],
+      &quot;outputs&quot;: [&quot;coverage/**&quot;],
+      &quot;env&quot;: [&quot;TEST_DATABASE_URL&quot;]
+    },
+    &quot;clean&quot;: {
+      &quot;cache&quot;: false
+    }
+  }
+}
+</code></pre>
+<h3>6.1 Critical Engine Mechanism Breakdown</h3>
+<ol>
+<li><strong><code>dependsOn: ["^build"]</code> (Topological Execution)</strong>: The carat (<code>^</code>) explicitly instructs Turborepo that the upstream dependencies in the workspace topological graph must resolve their <code>build</code> tasks <em>before</em> the dependent execution context begins.</li>
+<li><strong>Negative Output Exclusions (<code>!.next/cache/**</code>)</strong>: Next.js maintains internal incremental file caches in <code>.next/cache</code>. If Turborepo packages this entire directory, cache tarballs scale up into hundreds of megabytes, causing downstream network latency during remote artifact transport. Storing only compiled artifacts guarantees slim bundles.</li>
+<li><strong>Strict Boundary Scoping (<code>inputs</code>)</strong>: By default, Turborepo invalidates execution fingerprints if any file inside the workspace package root changes. Declaring precise arrays within <code>inputs</code> isolates cache keys to semantic changes—modifying a package's <code>README.md</code> will never invalidate a <code>build</code> or <code>test</code> cache target.</li>
+</ol>
+<hr />
+<h2>7. Operational Governance &amp; Day-2 Execution Playbook</h2>
+<h3>7.1 New Package Instantiation Protocol</h3>
+<p>When generating a new internal package, follow this operational sequence to prevent cache topology fragmentation:</p>
+<pre><code>[Create Directory Structure]
+       │
+       ▼
+[Inject Normalized package.json (Name scoped under @acme/)]
+       │
+       ▼
+[Extend Shared @acme/typescript-config]
+       │
+       ▼
+[Append Local tsconfig Reference to Monorepo Root]
+       │
+       ▼
+[Execute: pnpm install]
+       │
+       ▼
+[Execute Verification: pnpm turbo run typecheck lint]
+</code></pre>
+<h3>7.2 Cyclic Dependency Resolution Checklist</h3>
+<p>When Turborepo reports a cyclic dependency graph (<code>Circular dependency detected: pkgA -&gt; pkgB -&gt; pkgA</code>), apply this step-by-step resolution flow:</p>
+<pre><code class="language-markdown">### Cyclic Remediation Checklist
+
+- [ ] **Step 1: Identify Intersection Node**
+  Run `pnpm ls --depth 3 --filter &lt;package-name&gt;` to identify reciprocal inclusions.
+
+- [ ] **Step 2: Abstract Shared Contracts**
+  If `packages/features/auth` and `packages/platform/database` depend on each other's types, extract shared models into an intermediary library: `packages/platform/types`.
+
+- [ ] **Step 3: Invert Application Dependencies via Dynamic Injection**
+  Where shared libraries require dynamic initialization from an application context (e.g., passing a configured database client to an authentication service), decouple direct imports:
+
+  ```typescript
+  // DO NOT DO THIS (Tight Couplings across domains):
+  // packages/features/auth/src/session.ts
+  import { db } from &quot;@acme/database&quot;; // Leaks structural instance
+
+  // PREFERRED: Dependency Injection Pattern
+  // packages/features/auth/src/session.ts
+  export interface SessionClient {
+    findUser(id: string): Promise&lt;User | null&gt;;
+  }
+
+  export function createAuthManager(client: SessionClient) {
+    return {
+      validate: (id: string) =&gt; client.findUser(id)
+    };
+  }
+  ```
+
+- [ ] **Step 4: Update Workspace References**
+  Refactor consumer package dependencies to use the newly isolated boundary contract.
+
+- [ ] **Step 5: Validate Clean Graph Topology**
+  Execute the deterministic build graph validation:
+  ```bash
+  pnpm turbo run build --graph=graph.png
+  ```
+</code></pre>
+<hr />
+<h2>8. CI Pipeline Cache Strategy: Zero Build Drift</h2>
+<p>To achieve sub-60-second CI execution times across massive monorepos, use this hardened GitHub Actions workflow template. It combines Turborepo Remote Caching with aggressive pnpm store isolation.</p>
+<pre><code class="language-yaml"># .github/workflows/ci.yml
+name: Monorepo Continuous Integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+  TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+  NODE_VERSION: 20.11.0
+  PNPM_VERSION: 9.1.0
+
+jobs:
+  validate:
+    name: Typecheck, Lint &amp; Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code Pipeline
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Corepack Engine
+        run: |
+          corepack enable
+          corepack prepare pnpm@${{ env.PNPM_VERSION }} --activate
+
+      - name: Setup Node.js Runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Fetch pnpm Store Directory Path
+        id: pnpm-install-cache
+        shell: bash
+        run: |
+          echo &quot;STORE_PATH=$(pnpm store path --silent)&quot; &gt;&gt; $GITHUB_OUTPUT
+
+      - name: Initialize pnpm Cache Orchestration
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-install-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Deterministic Install Workspace Dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Turborepo Task Execution Pipeline
+        run: |
+          pnpm turbo run lint typecheck test --filter=...[origin/main]
+
+      - name: Build Deployable Artifacts
+        run: |
+          pnpm turbo run build --filter=...[origin/main]
+</code></pre>
+<p>This workflow ensures PR runs only execute work for changed packages and their dependents (<code>--filter=...[origin/main]</code>), pulling unchanged build artifacts directly from the Turborepo cache. Unchanged tasks execute in milliseconds.</p>
+</body>
+</html>
