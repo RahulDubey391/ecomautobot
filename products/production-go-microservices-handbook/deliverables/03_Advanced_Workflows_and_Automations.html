@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Production Go Microservices Handbook: High-Throughput REST, gRPC, Concurrency & Distributed Systems Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Resilient Distributed Patterns &amp; Event Pipelines</h1>
+<p>In distributed systems, transient network partitions, cascading downstream failures, split-brain consensus anomalies, and out-of-order message ingestion are structural guarantees, not edge cases. This module delivers zero-placeholder, production-hardened Go implementations for four critical distributed resilience patterns:</p>
+<ol>
+<li><strong>Transactional Outbox Engine</strong>: Guaranteed at-least-once domain event emission using PostgreSQL <code>SKIP LOCKED</code> concurrency primitives and Kafka publishing.</li>
+<li><strong>Distributed Quorum Locking (Redlock)</strong>: Multi-instance Redis locking with dynamic clock-drift estimation, cryptographic fencing tokens, and automatic background TTL lease extensions.</li>
+<li><strong>Adaptive Circuit Breaking &amp; Bulkheading</strong>: Upstream call isolation using <code>sony/gobreaker</code> unified with Prometheus state-transition instrumentation.</li>
+<li><strong>Zero-Loss Kafka Ingestion Pipeline</strong>: Decoupled reader-worker topologies with bounded channel pipelines, partition-aware commit management, and deterministic Dead-Letter Queue (DLQ) routing.</li>
+</ol>
+<hr />
+<h2>1. The Production Transactional Outbox Engine</h2>
+<p>Directly writing to an operational database and publishing to a message broker in an application handler without a distributed transaction protocol (2PC) creates dual-write vulnerabilities. The Transactional Outbox Pattern resolves this by persisting events into an outbox table within the local ACID transaction boundary, which are then decoupled and published via a specialized background poller.</p>
+<pre><code>┌─────────────────────────────────────────────────────────────┐
+│ Application Boundary                                        │
+│                                                             │
+│  ┌────────────────┐     BEGIN TX                            │
+│  │ Domain Command │ ──&gt; 1. INSERT INTO orders (...)         │
+│  └────────────────┘     2. INSERT INTO outbox_events (...)  │
+│                         COMMIT                              │
+└────────────────────────────────────┬────────────────────────┘
+                                     │
+┌────────────────────────────────────▼────────────────────────┐
+│ Poller Engine Boundary (Worker Pool)                        │
+│                                                             │
+│  ┌────────────────────────────────────────────────────────┐ │
+│  │ SELECT ... FOR UPDATE SKIP LOCKED                      │ │
+│  └──────────────────────────┬─────────────────────────────┘ │
+│                             │                               │
+│  ┌──────────────────────────▼─────────────────────────────┐ │
+│  │ Dispatch to Apache Kafka (At-Least-Once Delivery)      │ │
+│  └──────────────────────────┬─────────────────────────────┘ │
+│                             │                               │
+│  ┌──────────────────────────▼─────────────────────────────┐ │
+│  │ UPDATE outbox_events SET status = 'PUBLISHED'          │ │
+│  └────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>1.1 PostgreSQL Schema Definition</h3>
+<p>Execute this migration to establish the storage contract. The indices are tuned specifically for lock contention minimization and chronological batch drains.</p>
+<pre><code class="language-sql">CREATE TABLE IF NOT EXISTS orders (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    customer_id UUID NOT NULL,
+    total_cents BIGINT NOT NULL CHECK (total_cents &gt;= 0),
+    status VARCHAR(32) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TYPE outbox_status AS ENUM ('PENDING', 'PROCESSING', 'PUBLISHED', 'FAILED');
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    aggregate_type VARCHAR(64) NOT NULL,
+    aggregate_id VARCHAR(64) NOT NULL,
+    event_type VARCHAR(64) NOT NULL,
+    payload JSONB NOT NULL,
+    headers JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status outbox_status NOT NULL DEFAULT 'PENDING',
+    retry_count INT NOT NULL DEFAULT 0,
+    max_retries INT NOT NULL DEFAULT 5,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    processed_at TIMESTAMPTZ
+);
+
+-- Compound partial index for zero-cost skipping of published records
+CREATE INDEX idx_outbox_events_pending 
+ON outbox_events (created_at ASC) 
+WHERE status IN ('PENDING', 'PROCESSING');
+
+CREATE INDEX idx_outbox_events_aggregate 
+ON outbox_events (aggregate_type, aggregate_id);
+</code></pre>
+<h3>1.2 Atomic Transactional Write Implementation</h3>
+<p>The business transaction below writes to both the domain ledger (<code>orders</code>) and event log (<code>outbox_events</code>) using <code>jackc/pgx/v5</code>.</p>
+<pre><code class="language-go">package outbox
+
+import (
+    &quot;context&quot;
+    &quot;encoding/json&quot;
+    &quot;fmt&quot;
+    &quot;time&quot;
+
+    &quot;github.com/google/uuid&quot;
+    &quot;github.com/jackc/pgx/v5&quot;
+    &quot;github.com/jackc/pgx/v5/pgxpool&quot;
+)
+
+type Order struct {
+    ID         uuid.UUID `json:&quot;id&quot;`
+    CustomerID uuid.UUID `json:&quot;customer_id&quot;`
+    TotalCents int64     `json:&quot;total_cents&quot;`
+    Status     string    `json:&quot;status&quot;`
+}
+
+type OrderCreatedEvent struct {
+    OrderID    uuid.UUID `json:&quot;order_id&quot;`
+    CustomerID uuid.UUID `json:&quot;customer_id&quot;`
+    TotalCents int64     `json:&quot;total_cents&quot;`
+    OccurredAt time.Time `json:&quot;occurred_at&quot;`
+}
+
+type OrderRepository struct {
+    db *pgxpool.Pool
+}
+
+func NewOrderRepository(db *pgxpool.Pool) *OrderRepository {
+    return &amp;OrderRepository{db: db}
+}
+
+func (r *OrderRepository) CreateOrder(ctx context.Context, customerID uuid.UUID, totalCents int64) (*Order, error) {
+    tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+    if err != nil {
+        return nil, fmt.Errorf(&quot;failed to initialize transaction: %w&quot;, err)
+    }
+    defer tx.Rollback(ctx)
+
+    order := &amp;Order{
+        ID:         uuid.New(),
+        CustomerID: customerID,
+        TotalCents: totalCents,
+        Status:     &quot;PENDING_PAYMENT&quot;,
+    }
+
+    const insertOrderSQL = `
+        INSERT INTO orders (id, customer_id, total_cents, status, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, NOW(), NOW());
+    `
+    if _, err := tx.Exec(ctx, insertOrderSQL, order.ID, order.CustomerID, order.TotalCents, order.Status); err != nil {
+        return nil, fmt.Errorf(&quot;failed to persist domain entity: %w&quot;, err)
+    }
+
+    payload, err := json.Marshal(OrderCreatedEvent{
+        OrderID:    order.ID,
+        CustomerID: order.CustomerID,
+        TotalCents: order.TotalCents,
+        OccurredAt: time.Now().UTC(),
+    })
+    if err != nil {
+        return nil, fmt.Errorf(&quot;failed to serialize outbox payload: %w&quot;, err)
+    }
+
+    headers, err := json.Marshal(map[string]string{
+        &quot;traceparent&quot;: &quot;00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01&quot;,
+        &quot;source&quot;:      &quot;order-service&quot;,
+    })
+    if err != nil {
+        return nil, fmt.Errorf(&quot;failed to serialize headers: %w&quot;, err)
+    }
+
+    const insertOutboxSQL = `
+        INSERT INTO outbox_events (
+            id, aggregate_type, aggregate_id, event_type, payload, headers, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING');
+    `
+    outboxID := uuid.New()
+    if _, err := tx.Exec(ctx, insertOutboxSQL, outboxID, &quot;Order&quot;, order.ID.String(), &quot;OrderCreated&quot;, payload, headers); err != nil {
+        return nil, fmt.Errorf(&quot;failed to persist outbox event: %w&quot;, err)
+    }
+
+    if err := tx.Commit(ctx); err != nil {
+        return nil, fmt.Errorf(&quot;failed to commit outbox transaction: %w&quot;, err)
+    }
+
+    return order, nil
+}
+</code></pre>
+<h3>1.3 High-Throughput Outbox Poller Engine</h3>
+<p>This worker polls using <code>SELECT ... FOR UPDATE SKIP LOCKED</code>, dispatches payloads to Kafka, and marks successful dispatches within an asynchronous processing loop.</p>
+<pre><code class="language-go">package outbox
+
+import (
+    &quot;context&quot;
+    &quot;fmt&quot;
+    &quot;log/slog&quot;
+    &quot;sync&quot;
+    &quot;time&quot;
+
+    &quot;github.com/google/uuid&quot;
+    &quot;github.com/jackc/pgx/v5&quot;
+    &quot;github.com/jackc/pgx/v5/pgxpool&quot;
+)
+
+type EventPublisher interface {
+    Publish(ctx context.Context, topic string, key []byte, payload []byte, headers map[string]string) error
+}
+
+type OutboxRecord struct {
+    ID            uuid.UUID
+    AggregateType string
+    AggregateID   string
+    EventType     string
+    Payload       []byte
+    Headers       map[string]string
+    RetryCount    int
+    MaxRetries    int
+}
+
+type PollerConfig struct {
+    BatchSize     int
+    PollInterval  time.Duration
+    WorkerCount   int
+    CleanInterval time.Duration
+}
+
+type OutboxPoller struct {
+    db        *pgxpool.Pool
+    publisher EventPublisher
+    cfg       PollerConfig
+    logger    *slog.Logger
+    stopChan  chan struct{}
+    wg        sync.WaitGroup
+}
+
+func NewOutboxPoller(db *pgxpool.Pool, pub EventPublisher, cfg PollerConfig, logger *slog.Logger) *OutboxPoller {
+    return &amp;OutboxPoller{
+        db:        db,
+        publisher: pub,
+        cfg:       cfg,
+        logger:    logger,
+        stopChan:  make(chan struct{}),
+    }
+}
+
+func (p *OutboxPoller) Start(ctx context.Context) {
+    p.wg.Add(1)
+    go p.orchestrate(ctx)
+}
+
+func (p *OutboxPoller) Stop() {
+    close(p.stopChan)
+    p.wg.Wait()
+}
+
+func (p *OutboxPoller) orchestrate(ctx context.Context) {
+    defer p.wg.Done()
+    ticker := time.NewTicker(p.cfg.PollInterval)
+    defer ticker.Stop()
+
+    for {
+        select {
+        case &lt;-ctx.Done():
+            return
+        case &lt;-p.stopChan:
+            return
+        case &lt;-ticker.C:
+            if err := p.drainBatch(ctx); err != nil {
+                p.logger.Error(&quot;outbox batch drain failed&quot;, slog.String(&quot;error&quot;, err.Error()))
+            }
+        }
+    }
+}
+
+func (p *OutboxPoller) drainBatch(ctx context.Context) error {
+    tx, err := p.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+    if err != nil {
+        return fmt.Errorf(&quot;unable to begin transaction: %w&quot;, err)
+    }
+    defer tx.Rollback(ctx)
+
+    const selectSQL = `
+        SELECT id, aggregate_type, aggregate_id, event_type, payload, headers, retry_count, max_retries
+        FROM outbox_events
+        WHERE status IN ('PENDING', 'PROCESSING')
+        ORDER BY created_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED;
+    `
+
+    rows, err := tx.Query(ctx, selectSQL, p.cfg.BatchSize)
+    if err != nil {
+        return fmt.Errorf(&quot;outbox query failure: %w&quot;, err)
+    }
+    defer rows.Close()
+
+    var records []OutboxRecord
+    for rows.Next() {
+        var r OutboxRecord
+        var rawHeaders []byte
+        if err := rows.Scan(&amp;r.ID, &amp;r.AggregateType, &amp;r.AggregateID, &amp;r.EventType, &amp;r.Payload, &amp;rawHeaders, &amp;r.RetryCount, &amp;r.MaxRetries); err != nil {
+            return fmt.Errorf(&quot;row scan failure: %w&quot;, err)
+        }
+        _ = json.Unmarshal(rawHeaders, &amp;r.Headers)
+        records = append(records, r)
+    }
+
+    if len(records) == 0 {
+        return nil
+    }
+
+    for _, rec := range records {
+        topic := fmt.Sprintf(&quot;%s.%s&quot;, rec.AggregateType, rec.EventType)
+        pubErr := p.publisher.Publish(ctx, topic, []byte(rec.AggregateID), rec.Payload, rec.Headers)
+
+        if pubErr != nil {
+            p.logger.Warn(&quot;event publish failed, marking retry&quot;,
+                slog.String(&quot;event_id&quot;, rec.ID.String()),
+                slog.Int(&quot;current_retry&quot;, rec.RetryCount),
+                slog.String(&quot;error&quot;, pubErr.Error()),
+            )
+
+            if rec.RetryCount+1 &gt;= rec.MaxRetries {
+                const failSQL = `
+                    UPDATE outbox_events 
+                    SET status = 'FAILED', last_error = $2, processed_at = NOW()
+                    WHERE id = $1;
+                `
+                _, _ = tx.Exec(ctx, failSQL, rec.ID, pubErr.Error())
+            } else {
+                const retrySQL = `
+                    UPDATE outbox_events 
+                    SET status = 'PENDING', retry_count = retry_count + 1, last_error = $2
+                    WHERE id = $1;
+                `
+                _, _ = tx.Exec(ctx, retrySQL, rec.ID, pubErr.Error())
+            }
+        } else {
+            const successSQL = `
+                UPDATE outbox_events 
+                SET status = 'PUBLISHED', processed_at = NOW(), last_error = NULL
+                WHERE id = $1;
+            `
+            if _, err := tx.Exec(ctx, successSQL, rec.ID); err != nil {
+                return fmt.Errorf(&quot;failed to finalize outbox state: %w&quot;, err)
+            }
+        }
+    }
+
+    return tx.Commit(ctx)
+}
+</code></pre>
+<hr />
+<h2>2. Distributed Consensus &amp; Locking: Redlock Implementation</h2>
+<p>Standard single-node Redis locks break down when master nodes experience failover before replication completes. The Redlock algorithm provides strong safety guarantees by acquiring consensus across $N$ independent Redis nodes ($N \ge 3$, where quorum $Q = \lfloor N/2 \rfloor + 1$).</p>
+<pre><code>Client
+  │
+  ├──────&gt; [Redis Node 1]  (Acquire OK)
+  │
+  ├──────&gt; [Redis Node 2]  (Acquire OK)   ──&gt; Quorum Achieved (3/3)
+  │                                           Lock Granted
+  └──────&gt; [Redis Node 3]  (Acquire OK)
+</code></pre>
+<pre><code>Lock TTL Renewal (Heartbeat Goroutine)
+  │
+  └── Ticker (TTL / 3) ──&gt; EVAL renewal script across Quorum
+                            │
+                            ├── Valid: Extends TTL
+                            └── Broken/Expired: Terminate Worker Context
+</code></pre>
+<h3>2.1 Complete Redlock &amp; Heartbeat Implementation</h3>
+<pre><code class="language-go">package redlock
+
+import (
+    &quot;context&quot;
+    &quot;crypto/rand&quot;
+    &quot;encoding/base64&quot;
+    &quot;errors&quot;
+    &quot;fmt&quot;
+    &quot;math&quot;
+    &quot;sync&quot;
+    &quot;sync/atomic&quot;
+    &quot;time&quot;
+
+    &quot;github.com/redis/go-redis/v9&quot;
+)
+
+var (
+    ErrLockFailed   = errors.New(&quot;redlock: failed to acquire lock quorum&quot;)
+    ErrLockReleased = errors.New(&quot;redlock: lock was preempted or lost&quot;)
+)
+
+const (
+    // Lua scripts enforce atomicity during TTL extension and lease release
+    releaseLua = `
+        if redis.call(&quot;get&quot;, KEYS[1]) == ARGV[1] then
+            return redis.call(&quot;del&quot;, KEYS[1])
+        else
+            return 0
+        end
+    `
+    extendLua = `
+        if redis.call(&quot;get&quot;, KEYS[1]) == ARGV[1] then
+            return redis.call(&quot;pexpire&quot;, KEYS[1], ARGV[2])
+        else
+            return 0
+        end
+    `
+)
+
+type Redlock struct {
+    clients  []*redis.Client
+    quorum   int
+    driftMul float64
+}
+
+func NewRedlock(clients []*redis.Client) (*Redlock, error) {
+    if len(clients) &lt; 3 {
+        return nil, errors.New(&quot;redlock necessitates a minimum of 3 independent redis instances&quot;)
+    }
+    return &amp;Redlock{
+        clients:  clients,
+        quorum:   (len(clients) / 2) + 1,
+        driftMul: 0.01, // 1% clock drift margin
+    }, nil
+}
+
+type LockHandle struct {
+    Key        string
+    Value      string
+    TTL        time.Duration
+    redlock    *Redlock
+    cancelFunc context.CancelFunc
+    released   atomic.Bool
+    wg         sync.WaitGroup
+}
+
+func (r *Redlock) Lock(ctx context.Context, key string, ttl time.Duration) (*LockHandle, context.Context, error) {
+    valBytes := make([]byte, 32)
+    if _, err := rand.Read(valBytes); err != nil {
+        return nil, nil, fmt.Errorf(&quot;failed to generate entropy token: %w&quot;, err)
+    }
+    val := base64.StdEncoding.EncodeToString(valBytes)
+
+    drift := time.Duration(float64(ttl)*r.driftMul) + 2*time.Millisecond
+    startTime := time.Now()
+
+    acquiredCount := 0
+    var mu sync.Mutex
+    var wg sync.WaitGroup
+
+    for _, client := range r.clients {
+        wg.Add(1)
+        go func(c *redis.Client) {
+            defer wg.Done()
+            ok, err := c.SetNX(ctx, key, val, ttl).Result()
+            if err == nil &amp;&amp; ok {
+                mu.Lock()
+                acquiredCount++
+                mu.Unlock()
+            }
+        }(client)
+    }
+    wg.Wait()
+
+    elapsed := time.Since(startTime)
+    validityTime := ttl - elapsed - drift
+
+    if acquiredCount &gt;= r.quorum &amp;&amp; validityTime &gt; 0 {
+        lockCtx, cancel := context.WithCancel(context.Background())
+        handle := &amp;LockHandle{
+            Key:        key,
+            Value:      val,
+            TTL:        ttl,
+            redlock:    r,
+            cancelFunc: cancel,
+        }
+
+        // Spin watchdog background routine for auto-extension
+        handle.wg.Add(1)
+        go handle.watchdog(lockCtx)
+
+        return handle, lockCtx, nil
+    }
+
+    // Acquisition failed: unlock any nodes that were claimed
+    r.unlockNodes(key, val)
+    return nil, nil, ErrLockFailed
+}
+
+func (h *LockHandle) watchdog(ctx context.Context) {
+    defer h.wg.Done()
+    ticker := time.NewTicker(h.TTL / 3)
+    defer ticker.Stop()
+
+    for {
+        select {
+        case &lt;-ctx.Done():
+            return
+        case &lt;-ticker.C:
+            if !h.extend(ctx) {
+                h.cancelFunc() // Invalidate worker context immediately on lease loss
+                return
+            }
+        }
+    }
+}
+
+func (h *LockHandle) extend(ctx context.Context) bool {
+    ttlMs := int64(h.TTL / time.Millisecond)
+    var wg sync.WaitGroup
+    renewed := int32(0)
+
+    for _, client := range h.redlock.clients {
+        wg.Add(1)
+        go func(c *redis.Client) {
+            defer wg.Done()
+            res, err := c.Eval(ctx, extendLua, []string{h.Key}, h.Value, ttlMs).Result()
+            if err == nil &amp;&amp; res.(int64) == 1 {
+                atomic.AddInt32(&amp;renewed, 1)
+            }
+        }(client)
+    }
+    wg.Wait()
+
+    return int(atomic.LoadInt32(&amp;renewed)) &gt;= h.redlock.quorum
+}
+
+func (h *LockHandle) Release(ctx context.Context) error {
+    if !h.released.CompareAndSet(false, true) {
+        return nil
+    }
+    h.cancelFunc()
+    h.wg.Wait()
+    h.redlock.unlockNodes(h.Key, h.Value)
+    return nil
+}
+
+func (r *Redlock) unlockNodes(key, val string) {
+    ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+    defer cancel()
+
+    var wg sync.WaitGroup
+    for _, client := range r.clients {
+        wg.Add(1)
+        go func(c *redis.Client) {
+            defer wg.Done()
+            c.Eval(ctx, releaseLua, []string{key}, val)
+        }(client)
+    }
+    wg.Wait()
+}
+</code></pre>
+<hr />
+<h2>3. Circuit Breakers and Bulkheading with <code>sony/gobreaker</code></h2>
+<p>To prevent cascades during network or infrastructure degradations, external RPCs must execute behind a circuit breaker that transitions states (<code>Closed</code> $\to$ <code>Open</code> $\to$ <code>Half-Open</code>) based on consecutive errors and failure ratios.</p>
+<pre><code>            ┌─────────────────────────────────────────┐
+            │                 Closed                  │
+            │          (All requests passed)          │
+            └────────────────────┬────────────────────┘
+                                 │
+                     Consecutive Failures &gt; 5
+                   OR Request Ratio Failure &gt; 60%
+                                 │
+                                 ▼
+            ┌─────────────────────────────────────────┐
+            │                  Open                   │
+            │       (Requests short-circuited)        │
+            └────────────────────┬────────────────────┘
+                                 │
+                          Timeout (60s)
+                                 │
+                                 ▼
+            ┌─────────────────────────────────────────┐
+            │                Half-Open                │
+            │     (Probing with limited traffic)      │
+            └──────────┬───────────────────┬──────────┘
+                       │                   │
+                 Probe Success        Probe Fails
+                       │                   │
+                       ▼                   ▼
+                  [ Closed ]            [ Open ]
+</code></pre>
+<h3>3.1 Instrumented Circuit Breaker Engine</h3>
+<pre><code class="language-go">package resilience
+
+import (
+    &quot;context&quot;
+    &quot;errors&quot;
+    &quot;fmt&quot;
+    &quot;net/http&quot;
+    &quot;time&quot;
+
+    &quot;github.com/prometheus/client_golang/prometheus&quot;
+    &quot;github.com/prometheus/client_golang/prometheus/promauto&quot;
+    &quot;github.com/sony/gobreaker/v2&quot;
+)
+
+var (
+    circuitBreakerState = promauto.NewGaugeVec(
+        prometheus.GaugeOpts{
+            Name: &quot;circuit_breaker_state&quot;,
+            Help: &quot;Current state of the circuit breaker (0=Closed, 1=Half-Open, 2=Open)&quot;,
+        },
+        []string{&quot;breaker_name&quot;},
+    )
+
+    circuitBreakerFailures = promauto.NewCounterVec(
+        prometheus.CounterOpts{
+            Name: &quot;circuit_breaker_rejections_total&quot;,
+            Help: &quot;Count of total requests short-circuited directly by the breaker&quot;,
+        },
+        []string{&quot;breaker_name&quot;},
+    )
+)
+
+type ProtectedClient struct {
+    client  *http.Client
+    cb      *gobreaker.CircuitBreaker[[]byte]
+    name    string
+    timeout time.Duration
+}
+
+func NewProtectedClient(name string, timeout time.Duration) *ProtectedClient {
+    pc := &amp;ProtectedClient{
+        client:  &amp;http.Client{Timeout: timeout},
+        name:    name,
+        timeout: timeout,
+    }
+
+    st := gobreaker.Settings{
+        Name:        name,
+        MaxRequests: 3,                // Maximum requests allowed to pass simultaneously in Half-Open
+        Interval:    10 * time.Second, // Cyclic window cleared if state remains Closed
+        Timeout:     30 * time.Second, // Period of the Open state before transitioning to Half-Open
+        ReadyToTrip: func(counts gobreaker.Counts) bool {
+            failureRatio := float64(counts.TotalFailures) / float64(counts.Requests)
+            return counts.Requests &gt;= 10 &amp;&amp; (failureRatio &gt;= 0.6 || counts.ConsecutiveFailures &gt;= 5)
+        },
+        OnStateChange: func(name string, from gobreaker.State, to gobreaker.State) {
+            var stateVal float64
+            switch to {
+            case gobreaker.StateClosed:
+                stateVal = 0
+            case gobreaker.StateHalfOpen:
+                stateVal = 1
+            case gobreaker.StateOpen:
+                stateVal = 2
+            }
+            circuitBreakerState.WithLabelValues(name).Set(stateVal)
+        },
+    }
+
+    pc.cb = gobreaker.NewCircuitBreaker[[]byte](st)
+    return pc
+}
+
+func (p *ProtectedClient) Execute(ctx context.Context, req *http.Request) ([]byte, error) {
+    req = req.WithContext(ctx)
+
+    body, err := p.cb.Execute(func() ([]byte, error) {
+        res, err := p.client.Do(req)
+        if err != nil {
+            return nil, err
+        }
+        defer res.Body.Close()
+
+        if res.StatusCode &gt;= http.StatusInternalServerError {
+            return nil, fmt.Errorf(&quot;downstream dependency returned HTTP %d&quot;, res.StatusCode)
+        }
+
+        buf := make([]byte, req.ContentLength)
+        _, err = res.Body.Read(buf)
+        return buf, err
+    })
+
+    if err != nil {
+        if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
+            circuitBreakerFailures.WithLabelValues(p.name).Inc()
+            return nil, fmt.Errorf(&quot;bulkhead tripped: downstream unavailable: %w&quot;, err)
+        }
+        return nil, fmt.Errorf(&quot;execution failed: %w&quot;, err)
+    }
+
+    return body, nil
+}
+</code></pre>
+<hr />
+<h2>4. Zero-Loss Kafka Consumer Group Architecture</h2>
+<p>Kafka message consumption requires careful coordination when scaling across concurrent workers. Committing offsets prematurely before workers complete processing causes data loss during crashes. Deferring commits entirely can cause massive reprocessing loops.</p>
+<p>The implementation below uses <code>segmentio/kafka-go</code> with partition-aware channel dispatching, decoupled worker execution pools, and strict deterministic manual offset commitments.</p>
+<pre><code>                    ┌─────────────────────────┐
+                    │     Kafka Partition     │
+                    └────────────┬────────────┘
+                                 │
+                                 ▼
+                    ┌─────────────────────────┐
+                    │   Fetch Loop (Reader)   │
+                    └────────────┬────────────┘
+                                 │
+                                 ▼
+                     Hash(Key) % WorkerCount
+                                 │
+           ┌─────────────────────┼─────────────────────┐
+           ▼                     ▼                     ▼
+     ┌───────────┐         ┌───────────┐         ┌───────────┐
+     │ Worker 0  │         │ Worker 1  │         │ Worker N  │
+     └─────┬─────┘         └─────┬─────┘         └─────┬─────┘
+           │                     │                     │
+           └─────────────────────┼─────────────────────┘
+                                 │
+                                 ▼
+                    ┌─────────────────────────┐
+                    │ Commit Pipeline / DLQ   │
+                    └─────────────────────────┘
+</code></pre>
+<h3>4.1 Bounded Worker Pool with In-Flight Commit Management</h3>
+<p>```go
+package consumer</p>
+<p>import (
+    "context"
+    "errors"
+    "fmt"
+    "hash/fnv"
+    "log/slog"
+    "sync"
+    "time"</p>
+<pre><code>"github.com/segmentio/kafka-go"
+</code></pre>
+<p>)</p>
+<p>type MessageHandler func(ctx context.Context, msg kafka.Message) error</p>
+<p>type DLQProducer interface {
+    RouteToDLQ(ctx context.Context, msg kafka.Message, reason error) error
+}</p>
+<p>type ConsumerPipeline struct {
+    reader      *kafka.Reader
+    workers     int
+    handler     MessageHandler
+    dlq         DLQProducer
+    logger      *slog.Logger
+    workerChans []chan kafka.Message
+    wg          sync.WaitGroup
+}</p>
+<p>func NewConsumerPipeline(
+    brokers []string,
+    groupID string,
+    topic string,
+    workers int,
+    handler MessageHandler,
+    dlq DLQProducer,
+    logger *slog.Logger,
+) *ConsumerPipeline {
+    reader := kafka.NewReader(kafka.ReaderConfig{
+        Brokers:        brokers,
+        GroupID:        groupID,
+        Topic:          topic,
+        MinBytes:       10e3, // 10KB
+        MaxBytes:       10e6, // 10MB
+        CommitInterval: 0,    // Manual commits only
+        StartOffset:    kafka.FirstOffset,
+    })</p>
+<pre><code>chans := make([]chan kafka.Message, workers)
+for i := 0; i &lt; workers; i++ {
+    chans[i] = make(chan kafka.Message, 128)
+}
+
+return &amp;ConsumerPipeline{
+    reader:      reader,
+    workers:     workers,
+    handler:     handler,
+    dlq:         dlq,
+    logger:      logger,
+    workerChans: chans,
+}
+</code></pre>
+<p>}</p>
+<p>func (cp *ConsumerPipeline) Start(ctx context.Context) {
+    for i := 0; i &lt; cp.workers; i++ {
+        cp.wg.Add(1)
+        go cp.runWorker(ctx, i, cp.workerChans[i])
+    }</p>
+<pre><code>cp.wg.Add(1)
+go cp.fetchLoop(ctx)
+</code></pre>
+<p>}</p>
+<p>func (cp *ConsumerPipeline</p>
+</body>
+</html>

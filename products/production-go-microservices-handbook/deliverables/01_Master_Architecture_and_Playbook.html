@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Production Go Microservices Handbook: High-Throughput REST, gRPC, Concurrency & Distributed Systems Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Hexagonal Go Architecture &amp; Concurrency Mental Models</h1>
+<p>Production systems fail in production not because Go lacks speed, but because teams treat Go like Java or Python with types. Without strict architectural boundaries, Go codebases devolve into circular dependency deadlocks, untraceable goroutine leaks, and nondeterministic shutdown panics. </p>
+<p>This module provides the structural blueprint, dependency wiring, context propagation mechanics, and graceful degradation pipelines required to run high-throughput services under sustained operational load.</p>
+<hr />
+<h2>1. Enterprise Hexagonal Architecture Layout</h2>
+<p>This directory layout enforces strict separation between domain logic (ports, entities) and infrastructure logic (adapters). It adheres strictly to modern Go workspace layouts while barring framework coupling within the core domain.</p>
+<pre><code class="language-text">.
+├── cmd/
+│   └── microservice/
+│       └── main.go                 # Process entry point: wires dependencies via Fx &amp; executes root
+├── internal/
+│   ├── core/
+│   │   ├── domain/                 # Pure domain models, value objects, domain errors (ZERO external deps)
+│   │   │   ├── order.go
+│   │   │   └── errors.go
+│   │   ├── ports/                  # Interface contracts defining inbound/outbound boundaries
+│   │   │   ├── inbound.go          # Use cases / Application services driving the application
+│   │   │   └── outbound.go         # Secondary interfaces (DB, Cache, Broker, External APIs)
+│   │   └── services/               # Core business logic implementing inbound ports
+│   │       ├── order_service.go
+│   │       └── order_service_test.go
+│   └── adapters/
+│       ├── inbound/                # Driving adapters (HTTP, gRPC, Event Consumers)
+│       │   ├── grpc/
+│       │   │   ├── handler.go
+│       │   │   └── mapper.go
+│       │   └── rest/
+│       │       ├── handler.go
+│       │       └── middleware.go
+│       └── outbound/               # Driven adapters (Postgres, Redis, Kafka)
+│           ├── postgres/
+│           │   ├── order_repository.go
+│           │   └── migrations/
+│           ├── redis/
+│           │   └── cache_client.go
+│           └── kafka/
+│               └── order_producer.go
+├── pkg/                            # Truly shared, generic primitives across services
+│   ├── observability/
+│   │   ├── logging.go
+│   │   └── tracing.go
+│   └── shutdown/
+│       └── coordinator.go
+├── go.mod
+├── go.sum
+└── Makefile
+</code></pre>
+<h3>Architectural Boundaries &amp; Import Control Rules</h3>
+<p>To prevent architecture erosion, the dependency flow points strictly <strong>inward</strong>. Outer layers depend on inner layers; inner layers never depend on outer layers.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Layer</th>
+<th style="text-align: left;">Path</th>
+<th style="text-align: left;">Permitted Imports</th>
+<th style="text-align: left;">Strictly Prohibited Imports</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Domain</strong></td>
+<td style="text-align: left;"><code>internal/core/domain</code></td>
+<td style="text-align: left;">Standard library only (<code>time</code>, <code>errors</code>, <code>math</code>)</td>
+<td style="text-align: left;">Any <code>internal/*</code>, external third-party libraries</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Ports</strong></td>
+<td style="text-align: left;"><code>internal/core/ports</code></td>
+<td style="text-align: left;"><code>internal/core/domain</code>, <code>context</code></td>
+<td style="text-align: left;">Concrete adapters, external frameworks, database drivers</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Services</strong></td>
+<td style="text-align: left;"><code>internal/core/services</code></td>
+<td style="text-align: left;"><code>internal/core/domain</code>, <code>internal/core/ports</code></td>
+<td style="text-align: left;"><code>internal/adapters/*</code>, SQL drivers, HTTP packages</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Adapters</strong></td>
+<td style="text-align: left;"><code>internal/adapters/*</code></td>
+<td style="text-align: left;"><code>internal/core/ports</code>, <code>internal/core/domain</code>, Third-party</td>
+<td style="text-align: left;">Other peer adapters directly (e.g., REST cannot call Postgres directly)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Composition</strong></td>
+<td style="text-align: left;"><code>cmd/*</code></td>
+<td style="text-align: left;">Everything required to instantiate and wire graph</td>
+<td style="text-align: left;">Domain business logic (must remain purely compositional)</td>
+</tr>
+</tbody>
+</table>
+<p>Enforce this mechanically via <code>import-boss</code> or custom linting in your CI/CD pipeline using a configuration like <code>.depguard.yaml</code>:</p>
+<pre><code class="language-yaml"># .depguard.yaml - Enforces Hexagonal Layering
+version: 2
+rules:
+  core_domain_isolation:
+    listMode: denylist
+    files:
+      - &quot;**/internal/core/domain/**&quot;
+    deny:
+      - pkg: &quot;!*&quot;
+        desc: &quot;Domain layer must only use Go standard library.&quot;
+  core_ports_isolation:
+    listMode: denylist
+    files:
+      - &quot;**/internal/core/ports/**&quot;
+    deny:
+      - pkg: &quot;**/internal/adapters/**&quot;
+        desc: &quot;Ports cannot reference concrete adapters.&quot;
+  core_services_isolation:
+    listMode: denylist
+    files:
+      - &quot;**/internal/core/services/**&quot;
+    deny:
+      - pkg: &quot;**/internal/adapters/**&quot;
+        desc: &quot;Core services must depend solely on interfaces defined in ports.&quot;
+</code></pre>
+<hr />
+<h2>2. Deterministic Dependency Injection with Uber Fx</h2>
+<p>Global singletons introduce race conditions, state leakages during unit/integration tests, and non-deterministic initialization order. We utilize <code>go.uber.org/fx</code> to wire the dependency graph explicitly while ensuring clean lifecycle management.</p>
+<h3>Full Dependency Graph Wire Setup</h3>
+<h4><code>internal/core/ports/outbound.go</code></h4>
+<pre><code class="language-go">package ports
+
+import (
+    &quot;context&quot;
+    &quot;time&quot;
+)
+
+type Order struct {
+    ID        string
+    Amount    int64
+    Status    string
+    CreatedAt time.Time
+}
+
+type OrderRepository interface {
+    Save(ctx context.Context, order Order) error
+    FindByID(ctx context.Context, id string) (Order, error)
+}
+</code></pre>
+<h4><code>internal/core/ports/inbound.go</code></h4>
+<pre><code class="language-go">package ports
+
+import &quot;context&quot;
+
+type CreateOrderCommand struct {
+    ID     string
+    Amount int64
+}
+
+type OrderUseCase interface {
+    CreateOrder(ctx context.Context, cmd CreateOrderCommand) error
+}
+</code></pre>
+<h4><code>internal/core/services/order_service.go</code></h4>
+<pre><code class="language-go">package services
+
+import (
+    &quot;context&quot;
+    &quot;fmt&quot;
+    &quot;time&quot;
+
+    &quot;github.com/example/microservice/internal/core/domain&quot;
+    &quot;github.com/example/microservice/internal/core/ports&quot;
+)
+
+type OrderService struct {
+    repo ports.OrderRepository
+}
+
+func NewOrderService(repo ports.OrderRepository) ports.OrderUseCase {
+    return &amp;OrderService{repo: repo}
+}
+
+func (s *OrderService) CreateOrder(ctx context.Context, cmd ports.CreateOrderCommand) error {
+    if cmd.Amount &lt;= 0 {
+        return fmt.Errorf(&quot;invalid order amount: %w&quot;, domain.ErrValidationFailed)
+    }
+
+    order := ports.Order{
+        ID:        cmd.ID,
+        Amount:    cmd.Amount,
+        Status:    &quot;PENDING&quot;,
+        CreatedAt: time.Now().UTC(),
+    }
+
+    if err := s.repo.Save(ctx, order); err != nil {
+        return fmt.Errorf(&quot;failed to persist order: %w&quot;, err)
+    }
+    return nil
+}
+</code></pre>
+<h4><code>internal/adapters/outbound/postgres/order_repository.go</code></h4>
+<pre><code class="language-go">package postgres
+
+import (
+    &quot;context&quot;
+    &quot;database/sql&quot;
+    &quot;fmt&quot;
+
+    &quot;github.com/example/microservice/internal/core/ports&quot;
+)
+
+type PostgresOrderRepository struct {
+    db *sql.DB
+}
+
+func NewPostgresOrderRepository(db *sql.DB) ports.OrderRepository {
+    return &amp;PostgresOrderRepository{db: db}
+}
+
+func (r *PostgresOrderRepository) Save(ctx context.Context, o ports.Order) error {
+    const query = `INSERT INTO orders (id, amount, status, created_at) VALUES ($1, $2, $3, $4)`
+    _, err := r.db.ExecContext(ctx, query, o.ID, o.Amount, o.Status, o.CreatedAt)
+    if err != nil {
+        return fmt.Errorf(&quot;db insert failed: %w&quot;, err)
+    }
+    return nil
+}
+
+func (r *PostgresOrderRepository) FindByID(ctx context.Context, id string) (ports.Order, error) {
+    const query = `SELECT id, amount, status, created_at FROM orders WHERE id = $1`
+    row := r.db.QueryRowContext(ctx, query, id)
+
+    var o ports.Order
+    if err := row.Scan(&amp;o.ID, &amp;o.Amount, &amp;o.Status, &amp;o.CreatedAt); err != nil {
+        return ports.Order{}, fmt.Errorf(&quot;db scan failed: %w&quot;, err)
+    }
+    return o, nil
+}
+</code></pre>
+<h4><code>cmd/microservice/main.go</code></h4>
+<pre><code class="language-go">package main
+
+import (
+    &quot;context&quot;
+    &quot;database/sql&quot;
+    &quot;log/slog&quot;
+    &quot;net&quot;
+    &quot;net/http&quot;
+    &quot;os&quot;
+    &quot;time&quot;
+
+    &quot;github.com/example/microservice/internal/adapters/outbound/postgres&quot;
+    &quot;github.com/example/microservice/internal/core/ports&quot;
+    &quot;github.com/example/microservice/internal/core/services&quot;
+    &quot;github.com/example/microservice/pkg/observability&quot;
+    &quot;go.uber.org/fx&quot;
+)
+
+func NewDatabase() (*sql.DB, error) {
+    // Simulated DB connection pool setup
+    db, err := sql.Open(&quot;postgres&quot;, &quot;postgres://user:pass@localhost:5432/orders?sslmode=disable&quot;)
+    if err != nil {
+        return nil, err
+    }
+    db.SetMaxOpenConns(50)
+    db.SetMaxIdleConns(25)
+    db.SetConnMaxLifetime(15 * time.Minute)
+    return db, nil
+}
+
+func RegisterHTTPServer(
+    lifecycle fx.Lifecycle,
+    logger *slog.Logger,
+    useCase ports.OrderUseCase,
+) *http.Server {
+    mux := http.NewServeMux()
+    mux.HandleFunc(&quot;/healthz&quot;, func(w http.ResponseWriter, r *http.Request) {
+        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write([]byte(`{&quot;status&quot;:&quot;UP&quot;}`))
+    })
+
+    server := &amp;http.Server{
+        Addr:              &quot;:8080&quot;,
+        Handler:           mux,
+        ReadHeaderTimeout: 5 * time.Second,
+        ReadTimeout:       15 * time.Second,
+        WriteTimeout:      15 * time.Second,
+        IdleTimeout:       60 * time.Second,
+    }
+
+    lifecycle.Append(fx.Hook{
+        OnStart: func(ctx context.Context) error {
+            ln, err := net.Listen(&quot;tcp&quot;, server.Addr)
+            if err != nil {
+                return err
+            }
+            logger.Info(&quot;HTTP transport listening&quot;, slog.String(&quot;addr&quot;, server.Addr))
+            go func() {
+                if err := server.Serve(ln); err != nil &amp;&amp; err != http.ErrServerClosed {
+                    logger.Error(&quot;HTTP server failure&quot;, slog.String(&quot;error&quot;, err.Error()))
+                }
+            }()
+            return nil
+        },
+        OnStop: func(ctx context.Context) error {
+            logger.Info(&quot;Draining HTTP transport listeners&quot;)
+            return server.Shutdown(ctx)
+        },
+    })
+
+    return server
+}
+
+func main() {
+    app := fx.New(
+        fx.Provide(
+            observability.NewProductionLogger,
+            NewDatabase,
+            postgres.NewPostgresOrderRepository,
+            services.NewOrderService,
+        ),
+        fx.Invoke(RegisterHTTPServer),
+    )
+
+    app.Run()
+}
+</code></pre>
+<hr />
+<h2>3. High-Performance Context-Aware Structured Logging with <code>log/slog</code></h2>
+<p>A logging layer in a distributed system must:
+1. Extract correlation context (<code>trace_id</code>, <code>span_id</code>) automatically without pollution.
+2. Prevent dynamic allocations on hot logging paths.
+3. Support runtime log level adjustments without restarting the binary.</p>
+<h3>Context Handler Implementation</h3>
+<pre><code class="language-go">package observability
+
+import (
+    &quot;context&quot;
+    &quot;log/slog&quot;
+    &quot;os&quot;
+)
+
+type contextKey string
+
+const (
+    TraceIDKey contextKey = &quot;trace_id&quot;
+    SpanIDKey  contextKey = &quot;span_id&quot;
+)
+
+type ContextHandler struct {
+    slog.Handler
+}
+
+func (h *ContextHandler) Handle(ctx context.Context, record slog.Record) error {
+    if traceID, ok := ctx.Value(TraceIDKey).(string); ok {
+        record.AddAttrs(slog.String(&quot;trace_id&quot;, traceID))
+    }
+    if spanID, ok := ctx.Value(SpanIDKey).(string); ok {
+        record.AddAttrs(slog.String(&quot;span_id&quot;, spanID))
+    }
+    return h.Handler.Handle(ctx, record)
+}
+
+func (h *ContextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+    return &amp;ContextHandler{Handler: h.Handler.WithAttrs(attrs)}
+}
+
+func (h *ContextHandler) WithGroup(name string) slog.Handler {
+    return &amp;ContextHandler{Handler: h.Handler.WithGroup(name)}
+}
+
+// LogLevelController allows atomic dynamic level modifications
+type LogLevelController struct {
+    LevelVar *slog.LevelVar
+}
+
+func NewProductionLogger() (*slog.Logger, *LogLevelController) {
+    levelVar := &amp;slog.LevelVar{}
+    levelVar.Set(slog.LevelInfo) // Default level
+
+    baseHandler := slog.NewJSONHandler(os.Stdout, &amp;slog.HandlerOptions{
+        Level:       levelVar,
+        AddSource:   true,
+        ReplaceAttr: sanitizeSensitiveKeys,
+    })
+
+    customHandler := &amp;ContextHandler{Handler: baseHandler}
+    logger := slog.New(customHandler)
+    slog.SetDefault(logger)
+
+    return logger, &amp;LogLevelController{LevelVar: levelVar}
+}
+
+func sanitizeSensitiveKeys(groups []string, a slog.Attr) slog.Attr {
+    switch a.Key {
+    case &quot;password&quot;, &quot;token&quot;, &quot;authorization&quot;, &quot;secret&quot;:
+        return slog.String(a.Key, &quot;REDACTED&quot;)
+    default:
+        return a
+    }
+}
+</code></pre>
+<h3>Allocation Rules for <code>slog</code></h3>
+<pre><code class="language-go">// BAD: Allocates a new interface{} slice on heap, causes string formatting overhead
+logger.Info(fmt.Sprintf(&quot;Processing order %s for customer %s&quot;, orderID, customerID))
+
+// GOOD: Zero-allocation key-value pair binding using concrete attributes
+logger.LogAttrs(ctx, slog.LevelInfo, &quot;Order processed successfully&quot;,
+    slog.String(&quot;order_id&quot;, orderID),
+    slog.Int64(&quot;duration_ms&quot;, duration),
+    slog.Group(&quot;metrics&quot;,
+        slog.Int(&quot;retries&quot;, retries),
+        slog.Float64(&quot;backoff_factor&quot;, 1.5),
+    ),
+)
+</code></pre>
+<hr />
+<h2>4. Context Propagation &amp; Deep Cancellation Trees</h2>
+<p>Context carries deadlines, cancellation signals, and request-scoped values across API boundaries and goroutine trees. Mismanagement yields <strong>leaked goroutines</strong> (infinite memory consumption) and <strong>split-brain executions</strong> (a worker continues writing data even after a client disconnected).</p>
+<pre><code>                      [Root Context] (Client Request)
+                             |
+         +-------------------+-------------------+
+         | (WithTimeout 2s)                      | (WithCancel)
+    [DB Query]                            [Worker Pipeline]
+         |                                       |
+    [SQL Exec]                     +-------------+-------------+
+                                   |                           |
+                            [Task Processor]            [Task Processor]
+                             (Inherits ctx)              (Inherits ctx)
+</code></pre>
+<h3>The Iron Rules of Context Handling</h3>
+<ol>
+<li><strong>Context Flow is Explicit:</strong> <code>ctx</code> MUST be the first parameter in every function interacting with I/O or background scheduling (<code>func DoWork(ctx context.Context, ...)</code>). Never pack it inside a <code>struct</code>.</li>
+<li><strong>Context Lifetimes Flow Downward:</strong> Never pass a context to a background process that outlives the caller unless you explicitly detach using <code>context.WithoutCancel(ctx)</code>.</li>
+<li><strong>Always Consume the Signal:</strong> A goroutine executing I/O or polling on a channel must actively listen to <code>ctx.Done()</code>.</li>
+</ol>
+<h3>Failure Mode: Forgotten Defer Cancel</h3>
+<pre><code class="language-go">// BUG: Leaks memory until timeout expires, even if the work finished in 1ms.
+func LeakyCall(parent context.Context) error {
+    ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+    // missing: defer cancel()
+    return executeExternalCall(ctx)
+}
+
+// CORRECT: Ensures resources bound to timer/cancel are swept off runtime heap immediately.
+func SafeCall(parent context.Context) error {
+    ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+    defer cancel()
+    return executeExternalCall(ctx)
+}
+</code></pre>
+<h3>Production Propagation &amp; Detachment Pattern</h3>
+<pre><code class="language-go">package worker
+
+import (
+    &quot;context&quot;
+    &quot;fmt&quot;
+    &quot;time&quot;
+)
+
+// ProcessWithDetachedAudit runs a fast path bound to client cancellation,
+// while delegating an async audit operation that must finish reliably.
+func ProcessWithDetachedAudit(ctx context.Context, id string) error {
+    // 1. Client operation context bounded by 2-second SLA
+    opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+    defer cancel()
+
+    if err := performTransactionalWork(opCtx, id); err != nil {
+        return fmt.Errorf(&quot;transaction failed: %w&quot;, err)
+    }
+
+    // 2. Detach audit trail from the incoming request lifecycle.
+    // Go 1.21+ context.WithoutCancel preserves tracing/baggage keys
+    // but strips the deadline and cancellation tree of the parent.
+    auditCtx := context.WithoutCancel(ctx)
+
+    go func() {
+        // Provide an explicit strict timeout for the background asynchronous audit operation
+        bgCtx, bgCancel := context.WithTimeout(auditCtx, 5*time.Second)
+        defer bgCancel()
+
+        if err := writeAuditLog(bgCtx, id); err != nil {
+            // Audits cannot return errors up the stack; handle structurally
+            println(&quot;Audit logging failed:&quot;, err.Error())
+        }
+    }()
+
+    return nil
+}
+
+func performTransactionalWork(ctx context.Context, id string) error {
+    select {
+    case &lt;-time.After(50 * time.Millisecond):
+        return nil
+    case &lt;-ctx.Done():
+        return ctx.Err()
+    }
+}
+
+func writeAuditLog(ctx context.Context, id string) error {
+    select {
+    case &lt;-time.After(100 * time.Millisecond):
+        return nil
+    case &lt;-ctx.Done():
+        return ctx.Err()
+    }
+}
+</code></pre>
+<hr />
+<h2>5. Deterministic Graceful Shutdown Pipeline</h2>
+<p>A production microservice cannot simply cut off TCP sockets or call <code>os.Exit(0)</code>. In-flight requests must finish, active database transactions must complete, and event streaming offsets must be committed.</p>
+<h3>Multi-Stage Graceful Shutdown Flow</h3>
+<pre><code>Signal (SIGINT/SIGTERM)
+      │
+      ▼
+┌──────────────────────────────────────────────┐
+│ Phase 1: Stop Traffic Ingress                │
+│ -&gt; Readiness probes return 503               │
+│ -&gt; Drain load balancer connections (Wait 5s) │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ Phase 2: In-Flight Request Execution         │
+│ -&gt; Stop accepting new HTTP/gRPC requests     │
+│ -&gt; Drain ongoing HTTP/gRPC handlers          │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ Phase 3: Drain Background Workers &amp; Queues   │
+│ -&gt; Close channel consumers                   │
+│ -&gt; Wait for worker pool goroutines to exit   │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ Phase 4: Close Stateful Connections          │
+│ -&gt; Commit/Flush write buffers                │
+│ -&gt; Close Redis, Kafka, and Postgres conns    │
+└──────────────────────┬───────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────┐
+│ Phase 5: Hard Timeout Protection             │
+│ -&gt; Force kill if shutdown exceeds limits     │
+└──────────────────────────────────────────────┘
+</code></pre>
+<h3>Complete Shutdown Coordinator</h3>
+<pre><code class="language-go">package shutdown
+
+import (
+    &quot;context&quot;
+    &quot;errors&quot;
+    &quot;fmt&quot;
+    &quot;log/slog&quot;
+    &quot;os&quot;
+    &quot;os/signal&quot;
+    &quot;sync&quot;
+    &quot;syscall&quot;
+    &quot;time&quot;
+)
+
+type Phase string
+
+const (
+    PhaseTrafficIngress Phase = &quot;StopTrafficIngress&quot;
+    PhaseInFlightDrain  Phase = &quot;DrainInFlight&quot;
+    PhaseWorkerDrain    Phase = &quot;DrainWorkers&quot;
+    PhaseStatefulClose  Phase = &quot;CloseStatefulConnections&quot;
+)
+
+type Task struct {
+    Name string
+    Fn   func(ctx context.Context) error
+}
+
+type Coordinator struct {
+    logger  *slog.Logger
+    timeout time.Duration
+    stages  map[Phase][]Task
+    mu      sync.Mutex
+}
+
+func NewCoordinator(logger *slog.Logger, globalTimeout time.Duration) *Coordinator {
+    return &amp;Coordinator{
+        logger:  logger,
+        timeout: globalTimeout,
+        stages: map[Phase][]Task{
+            PhaseTrafficIngress: {},
+            PhaseInFlightDrain:  {},
+            PhaseWorkerDrain:    {},
+            PhaseStatefulClose:  {},
+        },
+    }
+}
+
+func (c *Coordinator) Register(phase Phase, name string, fn func(ctx context.Context) error) {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    c.stages[phase] = append(c.stages[phase], Task{Name: name, Fn: fn})
+}
+
+func (c *Coordinator) ListenForSignals() {
+    sigChan := make(chan os.Signal, 1)
+    signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
+
+    sig := &lt;-sigChan
+    c.logger.Warn(&quot;Termination signal intercepted. Initiating deterministic shutdown.&quot;, slog.String(&quot;signal&quot;, sig.String()))
+
+    ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+    defer cancel()
+
+    if err := c.executePipeline(ctx); err != nil {
+        c.logger.Error(&quot;Graceful shutdown failed; forcing process abort&quot;, slog.String(&quot;error&quot;, err.Error()))
+        os.Exit(1)
+    }
+
+    c.logger.Info(&quot;Graceful termination completed successfully. Clean exit.&quot;)
+    os.Exit(0)
+}
+
+func (c *Coordinator) executePipeline(ctx context.Context) error {
+    orderedPhases := []Phase{
+        PhaseTrafficIngress,
+        PhaseInFlightDrain,
+        PhaseWorkerDrain,
+        PhaseStatefulClose,
+    }
+
+    for _, phase := range orderedPhases {
+        c.logger.Info(&quot;Entering shutdown stage&quot;, slog.String(&quot;phase&quot;, string(phase)))
+        tasks := c.stages[phase]
+
+        var wg sync.WaitGroup
+        errChan := make(chan error, len(tasks))
+
+        for _, task := range tasks {
+            wg.Add(1)
+            go func(t Task) {
+                defer wg.Done()
+                c.logger.Debug(&quot;Executing shutdown task&quot;, slog.String(&quot;task&quot;, t.Name))
+
+                // Run each task inside a guarded context inheriting the remaining execution time
+                if err := t.Fn(ctx); err != nil {
+                    c.logger.Error(&quot;Task failure during shutdown&quot;,
+                        slog.String(&quot;task&quot;, t.Name),
+                        slog.String(&quot;error&quot;, err.Error()),
+                    )
+                    errChan &lt;- fmt.Errorf(&quot;[%s] %s failed: %w&quot;, phase, t.Name, err)
+                    return
+                }
+                c.logger.Debug(&quot;Shutdown task completed&quot;, slog.String(&quot;task&quot;, t.Name))
+            }(task)
+        }
+
+        // Wait for current stage to finish or context to blow out
+        done := make(chan struct{})
+        go func() {
+            wg.Wait()
+            close(done)
+        }()
+
+        select {
+        case &lt;-done:
+            close(errChan)
+            var aggregatedErrs error
+            for err := range errChan {
+                aggregatedErrs = errors.Join(aggregatedErrs, err)
+            }
+            if aggregatedErrs != nil {
+                return aggregatedErrs
+            }
+        case &lt;-ctx.Done():
+            return fmt.Errorf(&quot;shutdown timed out during stage [%s]: %w&quot;, phase, ctx.Err())
+        }
+    }
+
+    return nil
+}
+</code></pre>
+<h3>Wiring the Pipeline into Service Bootstrapping</h3>
+<pre><code class="language-go">package main
+
+import (
+    &quot;context&quot;
+    &quot;database/sql&quot;
+    &quot;log/slog&quot;
+    &quot;net/http&quot;
+    &quot;sync/atomic&quot;
+    &quot;time&quot;
+
+    &quot;github.com/example/microservice/pkg/shutdown&quot;
+)
+
+func WireProductionShutdown(
+    coord *shutdown.Coordinator,
+    srv *http.Server,
+    db *sql.DB,
+    isHealthy *atomic.Bool,
+) {
+    // Stage 1: Flip readiness probe to false and wait for load-balancer deregistration (e.g. 5s)
+    coord.Register(shutdown.PhaseTrafficIngress, &quot;deregister-traffic&quot;, func(ctx context.Context) error {
+        isHealthy.Store(false)
+        select {
+        case &lt;-time.After(5 * time.Second): // Delay aligned to Kubernetes ingress endpoint propagation
+            return nil
+        case &lt;-ctx.Done():
+            return ctx.Err()
+        }
+    })
+
+    // Stage 2: Tell HTTP transport to refuse new connections and drain existing requests
+    coord.Register(shutdown.PhaseInFlightDrain, &quot;http-server-drain&quot;, func(ctx context.Context) error {
+        return srv.Shutdown(ctx)
+    })
+
+    // Stage 4: Flush connections to storage layer
+    coord.Register(shutdown.PhaseStatefulClose, &quot;postgres-pool-close&quot;, func(ctx context.Context) error {
+        return db.Close()
+    })
+}
+</code></pre>
+<hr />
+<h2>6. Concurrency Safety &amp; Goroutine Leak Verification</h2>
+<p>A goroutine leak will quietly exhaust memory and starve the Go runtime scheduler. Goroutines left blocked on unbuffered channels, unbounded mutex deadlocks, or abandoned network I/O cannot be garbage-collected.</p>
+<h3>The Leak Pattern vs The Defended Pattern</h3>
+<pre><code class="language-go">// --- LEAKY: Goroutine leaked if context completes first ---
+func WorkerLeak(ctx context.Context) &lt;-chan string {
+    ch := make(chan string) // Unbuffered
+    go func() {
+        // If caller returns early via timeout, this channel send blocks indefinitely!
+        ch &lt;- doSlowWork() 
+    }()
+    return ch
+}
+
+// --- DEFENDED: Using buffered channels and select context awareness ---
+func WorkerDefended(ctx context.Context) &lt;-chan string {
+    ch := make(chan string, 1) // Buffered capacity of 1 avoids goroutine rendezvous leak
+    go func() {
+        result := doSlowWork()
+        select {
+        case ch &lt;- result:
+        case &lt;-ctx.Done():
+            // The caller abandoned us; drop output safely without blocking
+        }
+    }()
+    return ch
+}
+
+func doSlowWork() string {
+    time.Sleep(100 * time.Millisecond)
+    return &quot;done&quot;
+}
+</code></pre>
+<h3>Automated Leak Detection in Test Suites (<code>uber-go/goleak</code>)</h3>
+<p>Every core and integration package MUST include an automated leak verification pass. Integrate <code>go.uber.org/goleak</code> directly in <code>TestMain</code>.</p>
+<pre><code class="language-go">package services_test
+
+import (
+    &quot;os&quot;
+    &quot;testing&quot;
+
+    &quot;go.uber.org/goleak&quot;
+)
+
+func TestMain(m *testing.M) {
+    // goleak options filter out standard library runtime background monitors
+    opts := []goleak.Option{
+        goleak.IgnoreTopFunction(&quot;database/sql.(*DB).connectionOpener&quot;),
+        goleak.IgnoreTopFunction(&quot;internal/poll.runtime_pollWait&quot;),
+    }
+
+    goleak.VerifyTestMain(m, opts...)
+}
+
+func TestOrderService_NoGoroutineLeak(t *testing.T) {
+    // Execute your high-concurrency worker calls here
+    // goleak will verify the test suite cleanly swept every active goroutine.
+}
+</code></pre>
+<hr />
+<h2>7. Operational Runbook: Go Runtime Memory &amp; Scheduler Profiling</h2>
+<p>When concurrency cascades into high tail latencies in staging or production, run this diagnosis sequence immediately:</p>
+<pre><code class="language-bash"># 1. Fetch active goroutines stack trace
+curl -s http://localhost:6060/debug/pprof/goroutine?debug=2 &gt; goroutines.dump
+
+# 2. Identify top blocking calls across goroutines
+grep -E '^\S+' goroutines.dump | sort | uniq -c | sort -n -r | head -n 20
+
+# 3. Analyze heap memory allocation profiles directly using Go tool pprof
+go tool pprof -top http://localhost:6060/debug/pprof/heap
+
+# 4. Profile mutex contention directly (detect lock bottlenecks)
+go tool pprof -top http://localhost:6060/debug/pprof/mutex
+</code></pre>
+<hr />
+<h2>8. Implementation Verification Checklist</h2>
+<p>Use this checklist before merging any microservice structural scaffolding into main branch:</p>
+<ul>
+<li>[ ] <strong>Directory Boundary Validated:</strong> The package <code>internal/core/domain</code> contains zero imports referencing <code>internal/adapters</code> or third-party persistence/transport frameworks.</li>
+<li>[ ] <strong>No Context in Structs:</strong> Structs maintain zero fields of type <code>context.Context</code>. Context is passed purely via the first parameter on function boundaries.</li>
+<li>[ ] <strong>Cancellation Coverage:</strong> Every <code>context.WithTimeout</code> or <code>context.WithCancel</code> has an immediate associated <code>defer cancel()</code> invocation.</li>
+<li>[ ] <strong>Zero Global Loggers:</strong> The standard library <code>slog</code> instance is wrapped via dependency injection; zero <code>log.Println</code> or non-injected global log calls exist.</li>
+<li>[ ] <strong>Multi-stage Ingress Deregistration:</strong> Services running behind reverse proxies/ingress expose an explicit shutdown phase sleeping for $N$ seconds to allow endpoint sync before calling server shutdown.</li>
+<li>[ ] <strong>All Channels Defended:</strong> Non-pipeline channels that could experience caller abandonment feature either a buffer capacity of 1 or a select block reading <code>ctx.Done()</code>.</li>
+<li>[ ] <strong>Goleak Verification Active:</strong> <code>TestMain</code> or concurrency tests utilize <code>goleak.VerifyNone(t)</code> to assert the clean death of worker loops.</li>
+</ul>
+</body>
+</html>
