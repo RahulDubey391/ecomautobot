@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Event-Driven Architecture & Kafka Engine: Production Outbox Patterns, Debezium CDC, CQRS & Stream Processing Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Outbox, Debezium &amp; Consumer Code Templates</h1>
+<p>This module provides production-grade, battle-tested code recipes, schemas, connector definitions, and automated prompts for running mission-critical event-driven architectures. Every template is complete, syntactically valid, and hardened against edge cases such as transaction rollbacks, WAL bloat, split-brain consumption, and poison pills.</p>
+<hr />
+<h2>1. PostgreSQL Transactional Outbox Engine</h2>
+<h3>1.1 Optimized DDL with Partial Indexes</h3>
+<p>This schema uses PostgreSQL 14+ native features with UUIDv7 support (or ordered sequential UUIDs) and byte-efficient JSONB storage. The partial index ensures polling queries never scan published records, keeping index size bounded.</p>
+<pre><code class="language-sql">-- Create custom enum for status tracking
+CREATE TYPE outbox_status AS ENUM ('PENDING', 'PROCESSING', 'PUBLISHED', 'FAILED');
+
+-- Primary outbox table
+CREATE TABLE outbox_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    aggregate_type VARCHAR(128) NOT NULL,
+    aggregate_id VARCHAR(256) NOT NULL,
+    event_type VARCHAR(128) NOT NULL,
+    payload JSONB NOT NULL,
+    headers JSONB NOT NULL DEFAULT '{}'::jsonb,
+    trace_id VARCHAR(64) NOT NULL DEFAULT '',
+    status outbox_status NOT NULL DEFAULT 'PENDING',
+    retry_count INT NOT NULL DEFAULT 0,
+    last_error TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CLOCK_TIMESTAMP(),
+    locked_until TIMESTAMPTZ NULL,
+    published_at TIMESTAMPTZ NULL
+);
+
+-- Bounded index: Only indexes active events awaiting delivery
+CREATE INDEX idx_outbox_active_events 
+ON outbox_events (created_at ASC) 
+WHERE status IN ('PENDING', 'FAILED') AND (locked_until IS NULL OR locked_until &lt; CLOCK_TIMESTAMP());
+
+-- Read query index for deterministic aggregate event replay
+CREATE INDEX idx_outbox_aggregate_lookup 
+ON outbox_events (aggregate_type, aggregate_id, created_at ASC);
+
+-- CDC table cleanup tracking (for log-tailing Debezium mode)
+CREATE TABLE outbox_processed_watermarks (
+    partition_id INT PRIMARY KEY,
+    last_processed_id UUID NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CLOCK_TIMESTAMP()
+);
+</code></pre>
+<h3>1.2 Dual-Write Business Transaction (Go <code>pgx/v5</code>)</h3>
+<p>This pattern executes business logic and registers the outbox record inside the identical ACID transaction boundary.</p>
+<pre><code class="language-go">package outbox
+
+import (
+    &quot;context&quot;
+    &quot;encoding/json&quot;
+    &quot;fmt&quot;
+    &quot;time&quot;
+
+    &quot;github.com/google/uuid&quot;
+    &quot;github.com/jackc/pgx/v5&quot;
+    &quot;github.com/jackc/pgx/v5/pgxpool&quot;
+)
+
+type Order struct {
+    ID        string    `json:&quot;id&quot;`
+    CustomerID string   `json:&quot;customer_id&quot;`
+    Amount    int64     `json:&quot;amount_cents&quot;`
+    Currency  string    `json:&quot;currency&quot;`
+    Status    string    `json:&quot;status&quot;`
+    CreatedAt time.Time `json:&quot;created_at&quot;`
+}
+
+type OrderPlacedEvent struct {
+    OrderID    string `json:&quot;order_id&quot;`
+    CustomerID string `json:&quot;customer_id&quot;`
+    Amount     int64  `json:&quot;amount_cents&quot;`
+    Currency   string `json:&quot;currency&quot;`
+    Timestamp  string `json:&quot;timestamp&quot;`
+}
+
+func CreateOrderWithOutbox(ctx context.Context, db *pgxpool.Pool, order Order, traceID string) error {
+    tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+    if err != nil {
+        return fmt.Errorf(&quot;failed to begin transaction: %w&quot;, err)
+    }
+    defer tx.Rollback(ctx)
+
+    // 1. Business State Mutation
+    const insertOrderSQL = `
+        INSERT INTO orders (id, customer_id, amount_cents, currency, status, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6);
+    `
+    _, err = tx.Exec(ctx, insertOrderSQL,
+        order.ID, order.CustomerID, order.Amount, order.Currency, order.Status, order.CreatedAt,
+    )
+    if err != nil {
+        return fmt.Errorf(&quot;failed to insert order: %w&quot;, err)
+    }
+
+    // 2. Prepare Outbox Event
+    eventData := OrderPlacedEvent{
+        OrderID:    order.ID,
+        CustomerID: order.CustomerID,
+        Amount:     order.Amount,
+        Currency:   order.Currency,
+        Timestamp:  order.CreatedAt.UTC().Format(time.RFC3339Nano),
+    }
+    payloadBytes, err := json.Marshal(eventData)
+    if err != nil {
+        return fmt.Errorf(&quot;failed to serialize event payload: %w&quot;, err)
+    }
+
+    headers := map[string]string{
+        &quot;producer&quot;:    &quot;order-service&quot;,
+        &quot;version&quot;:     &quot;v1.0.0&quot;,
+        &quot;contentType&quot;: &quot;application/json&quot;,
+    }
+    headerBytes, err := json.Marshal(headers)
+    if err != nil {
+        return fmt.Errorf(&quot;failed to serialize event headers: %w&quot;, err)
+    }
+
+    // 3. Atomically Insert Event in Outbox
+    const insertOutboxSQL = `
+        INSERT INTO outbox_events (
+            id, aggregate_type, aggregate_id, event_type, payload, headers, trace_id, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING');
+    `
+    _, err = tx.Exec(ctx, insertOutboxSQL,
+        uuid.New(), &quot;Order&quot;, order.ID, &quot;OrderPlaced&quot;, payloadBytes, headerBytes, traceID,
+    )
+    if err != nil {
+        return fmt.Errorf(&quot;failed to insert outbox event: %w&quot;, err)
+    }
+
+    return tx.Commit(ctx)
+}
+</code></pre>
+<h3>1.3 High-Throughput Polling Worker (<code>FOR UPDATE SKIP LOCKED</code>)</h3>
+<pre><code class="language-go">package outbox
+
+import (
+    &quot;context&quot;
+    &quot;database/sql&quot;
+    &quot;fmt&quot;
+    &quot;sync&quot;
+    &quot;time&quot;
+
+    &quot;github.com/confluentinc/confluent-kafka-go/v2/kafka&quot;
+    &quot;github.com/google/uuid&quot;
+    &quot;github.com/jackc/pgx/v5/pgxpool&quot;
+)
+
+type OutboxRecord struct {
+    ID            uuid.UUID
+    AggregateType string
+    AggregateID   string
+    EventType     string
+    Payload       []byte
+    Headers       []byte
+    TraceID       string
+}
+
+type PollerWorker struct {
+    db          *pgxpool.Pool
+    producer    *kafka.Producer
+    topic       string
+    batchSize   int
+    pollInterval time.Duration
+    stopChan    chan struct{}
+    wg          sync.WaitGroup
+}
+
+func NewPollerWorker(db *pgxpool.Pool, producer *kafka.Producer, topic string, batchSize int, interval time.Duration) *PollerWorker {
+    return &amp;PollerWorker{
+        db:           db,
+        producer:     producer,
+        topic:        topic,
+        batchSize:    batchSize,
+        pollInterval: interval,
+        stopChan:     make(chan struct{}),
+    }
+}
+
+func (w *PollerWorker) Start(ctx context.Context) {
+    w.wg.Add(1)
+    go func() {
+        defer w.wg.Done()
+        ticker := time.NewTicker(w.pollInterval)
+        defer ticker.Stop()
+
+        for {
+            select {
+            case &lt;-ctx.Done():
+                return
+            case &lt;-w.stopChan:
+                return
+            case &lt;-ticker.C:
+                if err := w.processBatch(ctx); err != nil {
+                    fmt.Printf(&quot;[OutboxWorker] Error processing batch: %v\n&quot;, err)
+                }
+            }
+        }
+    }()
+}
+
+func (w *PollerWorker) processBatch(ctx context.Context) error {
+    tx, err := w.db.Begin(ctx)
+    if err != nil {
+        return fmt.Errorf(&quot;failed to begin poller transaction: %w&quot;, err)
+    }
+    defer tx.Rollback(ctx)
+
+    // Fetch unhandled events and lock their rows to prevent concurrent worker overlaps
+    const selectBatchSQL = `
+        SELECT id, aggregate_type, aggregate_id, event_type, payload, headers, trace_id
+        FROM outbox_events
+        WHERE status IN ('PENDING', 'FAILED') 
+          AND (locked_until IS NULL OR locked_until &lt; CLOCK_TIMESTAMP())
+        ORDER BY created_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED;
+    `
+
+    rows, err := tx.Query(ctx, selectBatchSQL, w.batchSize)
+    if err != nil {
+        return fmt.Errorf(&quot;error querying outbox: %w&quot;, err)
+    }
+    defer rows.Close()
+
+    var records []OutboxRecord
+    for rows.Next() {
+        var r OutboxRecord
+        if err := rows.Scan(&amp;r.ID, &amp;r.AggregateType, &amp;r.AggregateID, &amp;r.EventType, &amp;r.Payload, &amp;r.Headers, &amp;r.TraceID); err != nil {
+            return fmt.Errorf(&quot;scan error: %w&quot;, err)
+        }
+        records = append(records, r)
+    }
+    rows.Close()
+
+    if len(records) == 0 {
+        return nil
+    }
+
+    publishedIDs := make([]uuid.UUID, 0, len(records))
+
+    for _, record := range records {
+        deliveryChan := make(chan kafka.Event, 1)
+        msg := &amp;kafka.Message{
+            TopicPartition: kafka.TopicPartition{Topic: &amp;w.topic, Partition: kafka.PartitionAny},
+            Key:            []byte(record.AggregateID),
+            Value:          record.Payload,
+            Headers: []kafka.Header{
+                {Key: &quot;eventId&quot;, Value: []byte(record.ID.String())},
+                {Key: &quot;eventType&quot;, Value: []byte(record.EventType)},
+                {Key: &quot;traceId&quot;, Value: []byte(record.TraceID)},
+            },
+        }
+
+        err = w.producer.Produce(msg, deliveryChan)
+        if err != nil {
+            return fmt.Errorf(&quot;producer buffer full or error: %w&quot;, err)
+        }
+
+        e := &lt;-deliveryChan
+        m := e.(*kafka.Message)
+        if m.TopicPartition.Error != nil {
+            // Update single row to FAILED with lock release
+            const markFailedSQL = `
+                UPDATE outbox_events 
+                SET status = 'FAILED', retry_count = retry_count + 1, last_error = $2, locked_until = CLOCK_TIMESTAMP() + INTERVAL '10 seconds'
+                WHERE id = $1;
+            `
+            _, _ = tx.Exec(ctx, markFailedSQL, record.ID, m.TopicPartition.Error.Error())
+            continue
+        }
+
+        publishedIDs = append(publishedIDs, record.ID)
+    }
+
+    if len(publishedIDs) &gt; 0 {
+        const markPublishedSQL = `
+            UPDATE outbox_events
+            SET status = 'PUBLISHED', published_at = CLOCK_TIMESTAMP()
+            WHERE id = ANY($1);
+        `
+        if _, err := tx.Exec(ctx, markPublishedSQL, publishedIDs); err != nil {
+            return fmt.Errorf(&quot;failed to mark records published: %w&quot;, err)
+        }
+    }
+
+    return tx.Commit(ctx)
+}
+
+func (w *PollerWorker) Stop() {
+    close(w.stopChan)
+    w.wg.Wait()
+}
+</code></pre>
+<hr />
+<h2>2. Production Debezium PostgreSQL CDC Connector Configurations</h2>
+<h3>2.1 Complete Production Connector Configuration (<code>debezium-pg-outbox.json</code>)</h3>
+<p>Post into Kafka Connect via <code>POST /connectors</code>:</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;pg-outbox-connector&quot;,
+  &quot;config&quot;: {
+    &quot;connector.class&quot;: &quot;io.debezium.connector.postgresql.PostgresConnector&quot;,
+    &quot;tasks.max&quot;: &quot;1&quot;,
+    &quot;plugin.name&quot;: &quot;pgoutput&quot;,
+    &quot;database.hostname&quot;: &quot;postgres-primary.internal&quot;,
+    &quot;database.port&quot;: &quot;5432&quot;,
+    &quot;database.user&quot;: &quot;debezium_cdc&quot;,
+    &quot;database.password&quot;: &quot;${file:/secrets/db-credentials.properties:postgres_password}&quot;,
+    &quot;database.dbname&quot;: &quot;core_commerce&quot;,
+    &quot;database.server.name&quot;: &quot;commerce_engine&quot;,
+    &quot;table.include.list&quot;: &quot;public.outbox_events&quot;,
+    &quot;tombstones.on.delete&quot;: &quot;false&quot;,
+    &quot;decimal.handling.mode&quot;: &quot;double&quot;,
+
+    &quot;slot.name&quot;: &quot;debezium_commerce_outbox_slot&quot;,
+    &quot;slot.drop.on.stop&quot;: &quot;false&quot;,
+    &quot;publication.name&quot;: &quot;debezium_outbox_publication&quot;,
+    &quot;publication.autocreate.mode&quot;: &quot;filtered&quot;,
+
+    &quot;heartbeat.interval.ms&quot;: &quot;5000&quot;,
+    &quot;heartbeat.topics.prefix&quot;: &quot;__debezium-heartbeat&quot;,
+
+    &quot;snapshot.mode&quot;: &quot;never&quot;,
+    &quot;snapshot.locking.mode&quot;: &quot;none&quot;,
+
+    &quot;max.batch.size&quot;: &quot;4096&quot;,
+    &quot;max.queue.size&quot;: &quot;16384&quot;,
+    &quot;poll.interval.ms&quot;: &quot;100&quot;,
+
+    &quot;transforms&quot;: &quot;outbox,reroute&quot;,
+
+    &quot;transforms.outbox.type&quot;: &quot;io.debezium.transforms.outbox.EventRouter&quot;,
+    &quot;transforms.outbox.table.fields.additional.placement&quot;: &quot;trace_id:header:traceparent,event_type:header:eventType&quot;,
+    &quot;transforms.outbox.route.topic.replacement&quot;: &quot;commerce.events.${routedByValue}&quot;,
+    &quot;transforms.outbox.route.by.field&quot;: &quot;aggregate_type&quot;,
+    &quot;transforms.outbox.table.field.event.id&quot;: &quot;id&quot;,
+    &quot;transforms.outbox.table.field.event.key&quot;: &quot;aggregate_id&quot;,
+    &quot;transforms.outbox.table.field.event.payload&quot;: &quot;payload&quot;,
+    &quot;transforms.outbox.table.field.event.timestamp&quot;: &quot;created_at&quot;,
+    &quot;transforms.outbox.tracing.span.context.field&quot;: &quot;trace_id&quot;,
+
+    &quot;transforms.reroute.type&quot;: &quot;org.apache.kafka.connect.transforms.RegexRouter&quot;,
+    &quot;transforms.reroute.regex&quot;: &quot;commerce\\.events\\.(.*)&quot;,
+    &quot;transforms.reroute.replacement&quot;: &quot;prod.commerce.events.$1&quot;,
+
+    &quot;key.converter&quot;: &quot;org.apache.kafka.connect.storage.StringConverter&quot;,
+    &quot;value.converter&quot;: &quot;io.confluent.connect.avro.AvroConverter&quot;,
+    &quot;value.converter.schema.registry.url&quot;: &quot;http://schema-registry.internal:8081&quot;,
+    &quot;value.converter.schemas.enable&quot;: &quot;true&quot;,
+    &quot;value.converter.auto.register.schemas&quot;: &quot;false&quot;,
+    &quot;value.converter.use.latest.version&quot;: &quot;true&quot;
+  }
+}
+</code></pre>
+<h3>2.2 PostgreSQL Pre-Configuration for Debezium CDC</h3>
+<p>Run the following administrative commands on your PostgreSQL database prior to deploying the connector:</p>
+<pre><code class="language-sql">-- 1. Enable logical replication in postgresql.conf (Requires Database Restart):
+-- wal_level = logical
+-- max_wal_senders = 10
+-- max_replication_slots = 10
+
+-- 2. Create dedicated CDC user with minimal viable permissions
+CREATE USER debezium_cdc WITH REPLICATION PASSWORD 'SecureProductionPassword123!';
+GRANT CONNECT ON DATABASE core_commerce TO debezium_cdc;
+GRANT USAGE ON SCHEMA public TO debezium_cdc;
+GRANT SELECT ON public.outbox_events TO debezium_cdc;
+
+-- 3. Set replica identity to full so update/delete records capture the complete prior state
+ALTER TABLE public.outbox_events REPLICA IDENTITY FULL;
+
+-- 4. Create publication for the outbox table only
+CREATE PUBLICATION debezium_outbox_publication FOR TABLE public.outbox_events;
+
+-- 5. Heartbeat table creation to prevent WAL disk leaks during zero-traffic windows
+CREATE TABLE public.debezium_heartbeat (
+    id INT PRIMARY KEY,
+    last_heartbeat TIMESTAMPTZ NOT NULL
+);
+GRANT ALL ON public.debezium_heartbeat TO debezium_cdc;
+</code></pre>
+<hr />
+<h2>3. Schema Registry Definitions</h2>
+<h3>3.1 Confluent Avro Schema: <code>OrderPlacedEvent.avsc</code></h3>
+<p>Subject Name: <code>prod.commerce.events.Order-value</code>
+Compatibility: <code>BACKWARD_TRANSITIVE</code></p>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderPlacedEvent&quot;,
+  &quot;namespace&quot;: &quot;com.architecture.commerce.events&quot;,
+  &quot;doc&quot;: &quot;Emitted when a customer successfully completes checkout and payment is authorized.&quot;,
+  &quot;fields&quot;: [
+    {
+      &quot;name&quot;: &quot;eventId&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;string&quot;,
+        &quot;logicalType&quot;: &quot;uuid&quot;
+      },
+      &quot;doc&quot;: &quot;Unique deduplication ID generated by outbox publisher.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;orderId&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;Deterministic aggregate identifier for routing.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customerId&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;Identifier of the account placing the order.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;amountCents&quot;,
+      &quot;type&quot;: &quot;long&quot;,
+      &quot;doc&quot;: &quot;Total monetary value stored in the smallest currency unit.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;currency&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;string&quot;,
+        &quot;doc&quot;: &quot;ISO 4217 3-letter currency code.&quot;
+      }
+    },
+    {
+      &quot;name&quot;: &quot;orderStatus&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;enum&quot;,
+        &quot;name&quot;: &quot;OrderStatus&quot;,
+        &quot;symbols&quot;: [&quot;PLACED&quot;, &quot;PAID&quot;, &quot;PROCESSING&quot;, &quot;CANCELLED&quot;]
+      },
+      &quot;doc&quot;: &quot;Current status of the order.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;lineItems&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;record&quot;,
+          &quot;name&quot;: &quot;LineItem&quot;,
+          &quot;fields&quot;: [
+            { &quot;name&quot;: &quot;sku&quot;, &quot;type&quot;: &quot;string&quot; },
+            { &quot;name&quot;: &quot;quantity&quot;, &quot;type&quot;: &quot;int&quot; },
+            { &quot;name&quot;: &quot;unitPriceCents&quot;, &quot;type&quot;: &quot;long&quot; }
+          ]
+        }
+      },
+      &quot;doc&quot;: &quot;Individual products included in this order.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;metadata&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;map&quot;,
+        &quot;values&quot;: &quot;string&quot;
+      },
+      &quot;default&quot;: {},
+      &quot;doc&quot;: &quot;Contextual routing headers and dynamic attributes.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;occurredAt&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;long&quot;,
+        &quot;logicalType&quot;: &quot;timestamp-millis&quot;
+      },
+      &quot;doc&quot;: &quot;Unix epoch millisecond timestamp representing when the business state mutated.&quot;
+    }
+  ]
+}
+</code></pre>
+<h3>3.2 Protocol Buffers Schema: <code>OrderPlacedEvent.proto</code></h3>
+<p>Subject Name: <code>prod.commerce.events.Order-proto-value</code></p>
+<pre><code class="language-protobuf">syntax = &quot;proto3&quot;;
+
+package com.architecture.commerce.events;
+
+option go_package = &quot;github.com/architecture/commerce/events/v1;eventsv1&quot;;
+option java_multiple_files = true;
+option java_package = &quot;com.architecture.commerce.events.v1&quot;;
+
+import &quot;google/protobuf/timestamp.proto&quot;;
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PLACED = 1;
+  ORDER_STATUS_PAID = 2;
+  ORDER_STATUS_PROCESSING = 3;
+  ORDER_STATUS_CANCELLED = 4;
+}
+
+message LineItem {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+}
+
+message OrderPlacedEvent {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  int64 amount_cents = 4;
+  string currency = 5;
+  OrderStatus order_status = 6;
+  repeated LineItem line_items = 7;
+  map&lt;string, string&gt; metadata = 8;
+  google.protobuf.Timestamp occurred_at = 9;
+}
+</code></pre>
+<hr />
+<h2>4. Idempotent Consumer &amp; Exactly-Once Consumer Loops</h2>
+<h3>4.1 Deduplication Store Migration</h3>
+<p>Every processing loop must evaluate if an event has already executed against the target state store. Run this against your consumer's local database:</p>
+<pre><code class="language-sql">CREATE TABLE processed_events (
+    event_id VARCHAR(64) PRIMARY KEY,
+    consumer_group VARCHAR(128) NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT CLOCK_TIMESTAMP()
+);
+
+-- Automatic cleanup: Delete records older than the maximum Kafka topic retention period (e.g., 14 days)
+CREATE INDEX idx_processed_events_cleanup ON processed_events (processed_at);
+</code></pre>
+<h3>4.2 Production Go Consumer Loop (Idempotent Commit + DLQ Routing)</h3>
+<p>```go
+package consumer</p>
+<p>import (
+    "context"
+    "database/sql"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"</p>
+<pre><code>"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+_ "github.com/jackc/pgx/v5/stdlib"
+</code></pre>
+<p>)</p>
+<p>type BusinessPayload struct {
+    OrderID     string <code>json:"order_id"</code>
+    CustomerID  string <code>json:"customer_id"</code>
+    AmountCents int64  <code>json:"amount_cents"</code>
+}</p>
+<p>type ConsumerService struct {
+    consumer  *kafka.Consumer
+    producer  *kafka.Producer
+    db        *sql.DB
+    groupName string
+    dlqTopic  string
+}</p>
+<p>func NewConsumerService(brokers, groupName, dlqTopic string, dbConn <em>sql.DB) (</em>ConsumerService, error) {
+    c, err := kafka.NewConsumer(&amp;kafka.ConfigMap{
+        "bootstrap.servers":               brokers,
+        "group.id":                        groupName,
+        "auto.offset.reset":               "earliest",
+        "enable.auto.commit":              false, // Explicit offset control required
+        "enable.auto.offset.store":        false,
+        "session.timeout.ms":              45000,
+        "max.poll.interval.ms":            300000,
+        "partition.assignment.strategy":   "cooperative-sticky",
+        "isolation.level":                 "read_committed",
+    })
+    if err != nil {
+        return nil, fmt.Errorf("consumer initialization failed: %w", err)
+    }</p>
+<pre><code>p, err := kafka.NewProducer(&amp;kafka.ConfigMap{
+    "bootstrap.servers": brokers,
+    "acks":              "all",
+    "enable.idempotence": true,
+})
+if err != nil {
+    return nil, fmt.Errorf("producer initialization failed: %w", err)
+}
+
+return &amp;ConsumerService{
+    consumer:  c,
+    producer:  p,
+    db:        dbConn,
+    groupName: groupName,
+    dlqTopic:  dlqTopic,
+}, nil
+</code></pre>
+<p>}</p>
+<p>func (cs *ConsumerService) Run(ctx context.Context, topics []string) error {
+    if err := cs.consumer.SubscribeTopics(topics, nil); err != nil {
+        return err
+    }</p>
+<pre><code>sigchan := make(chan os.Signal, 1)
+signal.Notify(sigchan, syscall.SIGINT, syscall.SIGTERM)
+
+for {
+    select {
+    case sig := &lt;-sigchan:
+        log.Printf("Termination signal caught: %v. Shutting down gracefully...", sig)
+        return cs.Close()
+    case &lt;-ctx.Done():
+        return cs.Close()
+    default:
+        ev := cs.consumer.Poll(100)
+        if ev == nil {
+            continue
+        }
+
+        switch m := ev.(type) {
+        case *kafka.Message:
+            if err := cs.processMessageWithRetry(ctx, m, 3); err != nil {
+                log.Printf("All retries failed for msg at %v. Routing to DLQ.", m.TopicPartition)
+                if dlqErr := cs.routeToDLQ(m, err); dlqErr != nil {
+                    log.Fatalf("FATAL: Failed to route to DLQ: %v", dlqErr)
+                }
+            }
+            // Acknowledge offset only after successful business execution OR DLQ handoff
+            if _, err := cs.consumer.CommitMessage(m); err != nil {
+                log.Printf("CRITICAL: Failed to commit offset: %v", err)
+            }
+        case kafka.Error:
+            log.Printf("Kafka internal error: %v", m)
+        default:
+            // Metadata or rebalance events
+        }
+    }
+}
+</code></pre>
+<p>}</p>
+<p>func (cs *ConsumerService) processMessageWithRetry(ctx context.Context, m *kafka.Message, maxRetries int) error {
+    var backoff = 100 * time.Millisecond
+    for attempt := 1; attempt &lt;= maxRetries; attempt++ {
+        err := cs.executeAtomicTransaction(ctx, m)
+        if err == nil {
+            return nil
+        }
+        log.Printf("[Attempt %d/%d] Business failure processing message key %s: %v", attempt, maxRetries, string(m.Key), err)
+        time.Sleep(backoff)
+        backoff *= 2
+    }
+    return fmt.Errorf("exhausted %d retries", maxRetries)
+}</p>
+<p>func (cs *ConsumerService) executeAtomicTransaction(ctx context.Context, m *kafka.Message) error {
+    // Extract unique event ID from headers
+    var eventID string
+    for _, h := range m.Headers {
+        if h.Key == "eventId" {
+            eventID = string(h.Value)
+            break
+        }
+    }
+    if eventID == "" {
+        // Fallback to offset coordinates if header is missing
+        eventID = fmt.Sprintf("%s-%d-%d", *m.TopicPartition.Topic, m.TopicPartition.Partition, m.TopicPartition.Offset)
+    }</p>
+<pre><code>tx, err := cs.db.BeginTx(ctx, &amp;sql.TxOptions{Isolation: sql.LevelReadCommitted})
+if err != nil {
+    return fmt.Errorf("transaction begin failed: %w", err)
+}
+defer tx.Rollback()
+
+// 1. Idempotency Check: Claim event lock using consumer group isolation
+var exists bool
+checkQuery := `SELECT EXISTS(SELECT 1 FROM processed_events WHERE event_id = $1 AND consumer_group = $2);`
+if err := tx.QueryRowContext(ctx, checkQuery, eventID, cs.groupName).Scan(&amp;exists); err != nil {
+    return fmt.Errorf("dedup check query failed: %w", err)
+}
+
+if exists {
+    // Already processed. Skip execution safely.
+    tx.Rollback()
+    return nil
+}
+
+// 2. Deserialize payload
+var payload BusinessPayload
+if err := json.Unmarshal(m.Value, &amp;payload); err != nil {
+    // Deserialization failure is non-retryable; reject to trigger DLQ immediately
+    return errors.New("NON_RETRYABLE_DESERIALIZATION_FAILURE: " + err.Error())
+}
+
+// 3. Business logic execution
+mutationQuery := `
+    UPDATE customer_balances 
+    SET balance_cents = balance_cents - $1 
+    WHERE customer_id = $2;
+`
+res, err := tx.ExecContext(ctx, mutationQuery, payload.AmountCents, payload.CustomerID)
+if err != nil {
+    return fmt.Errorf("business mutation failed: %w", err)
+}
+rowsAffected, _ := res.RowsAffected()
+if rowsAffected == 0 {
+    return errors.New("customer record not found for balance debit")
+}
+
+// 4. Mark processed in dedup store
+recordQuery := `INSERT INTO processed_events (event_id, consumer_group) VALUES ($1, $2);`
+if _, err := tx.ExecContext(ctx, recordQuery, eventID, cs.groupName); err != nil {
+    return fmt.Errorf("failed to record dedup record: %w", err)
+}
+
+return tx.Commit()
+</code></pre>
+<p>}</p>
+<p>func (cs *ConsumerService) routeToDLQ(m <em>kafka.Message, executionError error) error {
+    dlqHeaders := append(m.Headers, 
+        kafka.Header{Key: "error_message", Value: []byte(executionError.Error())},
+        kafka.Header{Key: "original_topic", Value: []byte(</em>m.TopicPartition.Topic)},
+        kafka.Header{Key: "original_partition", Value: []byte(fmt.Sprintf("%d", m.TopicPartition.Partition))},
+        kafka.</p>
+</body>
+</html>

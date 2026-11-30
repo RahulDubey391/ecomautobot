@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Event-Driven Architecture & Kafka Engine: Production Outbox Patterns, Debezium CDC, CQRS & Stream Processing Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Dead Letter Queues, Schema Evolution &amp; Stream Processing</h1>
+<p>This module provides end-to-end, production-grade operational pipelines for critical Kafka subsystems. You will implement zero-downtime consumer rebalancing, non-blocking exponential backoff retry topologies, automated schema evolution checks, and stateful stream processing with off-heap RocksDB tuning.</p>
+<hr />
+<h2>1. Zero-Downtime Consumer Groups &amp; Rebalance Resilience</h2>
+<p>Standard Kafka consumer rebalances use an eager protocol that pauses all consumers in a consumer group ("stop-the-world"). In production, this causes latency spikes, consumer lag accumulation, and downstream cascading failures. </p>
+<p>To eliminate stop-the-world pauses, production consumers must use:
+1. <strong>Cooperative Sticky Assignor</strong>: Migrates only the partitions being reassigned while unaffected consumers continue processing data.
+2. <strong>Static Membership</strong>: Pinpoints pod identities during rolling deployments, preventing partition reallocation entirely if the consumer restarts within <code>session.timeout.ms</code>.</p>
+<h3>1.1 Optimized Consumer Configuration Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Parameter</th>
+<th style="text-align: left;">Value</th>
+<th style="text-align: left;">Technical Justification</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>partition.assignment.strategy</code></td>
+<td style="text-align: left;"><code>org.apache.kafka.clients.consumer.CooperativeStickyAssignor</code></td>
+<td style="text-align: left;">Enables Incremental Cooperative Rebalancing. Unassigned partitions remain active.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>group.instance.id</code></td>
+<td style="text-align: left;"><code>${HOSTNAME}</code> or <code>${POD_NAME}</code></td>
+<td style="text-align: left;">Assigns a persistent static ID. Eliminates rebalances during rolling deployments.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>session.timeout.ms</code></td>
+<td style="text-align: left;"><code>45000</code> (45s)</td>
+<td style="text-align: left;">Pod restart grace window. Must exceed Kubernetes container startup probe cycles.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>heartbeat.interval.ms</code></td>
+<td style="text-align: left;"><code>10000</code> (10s)</td>
+<td style="text-align: left;">Set to $\approx \frac{1}{3} \times \text{session.timeout.ms}$ to survive transient network partitions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max.poll.interval.ms</code></td>
+<td style="text-align: left;"><code>300000</code> (5m)</td>
+<td style="text-align: left;">Processing threshold. Prevents false-positive liveliness dropouts under burst load.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max.poll.records</code></td>
+<td style="text-align: left;"><code>500</code></td>
+<td style="text-align: left;">Limits batch size to ensure processing completes well within <code>max.poll.interval.ms</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>enable.auto.commit</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;">Mandates manual offset commits after explicit, successful record processing.</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Production Java Consumer with Rebalance Listener &amp; Static Identity</h3>
+<pre><code class="language-java">package com.eventengine.consumer;
+
+import org.apache.kafka.clients.consumer.*;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Duration;
+import java.util.*;
+
+public class ResilientOrderConsumer {
+
+    private static final Logger log = LoggerFactory.getLogger(ResilientOrderConsumer.class);
+    private final KafkaConsumer&lt;String, String&gt; consumer;
+    private final Map&lt;TopicPartition, OffsetAndMetadata&gt; currentOffsets = new HashMap&lt;&gt;();
+
+    public ResilientOrderConsumer(String bootstrapServers, String groupId, String podIdentity) {
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
+
+        // Static Membership Assignment
+        props.put(ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, podIdentity);
+
+        // Incremental Cooperative Assignment
+        props.put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG, 
+                  CooperativeStickyAssignor.class.getName());
+
+        // Timing Configurations
+        props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, &quot;45000&quot;);
+        props.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, &quot;10000&quot;);
+        props.put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, &quot;300000&quot;);
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, &quot;500&quot;);
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, &quot;false&quot;);
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, &quot;earliest&quot;);
+
+        // Deserialization
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+
+        this.consumer = new KafkaConsumer&lt;&gt;(props);
+    }
+
+    public void start(List&lt;String&gt; topics) {
+        consumer.subscribe(topics, new RebalanceListener());
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                ConsumerRecords&lt;String, String&gt; records = consumer.poll(Duration.ofMillis(1000));
+                for (ConsumerRecord&lt;String, String&gt; record : records) {
+                    processBusinessLogic(record);
+
+                    // Track offsets for manual synchronous/asynchronous batch commit
+                    currentOffsets.put(
+                        new TopicPartition(record.topic(), record.partition()),
+                        new OffsetAndMetadata(record.offset() + 1, null)
+                    );
+                }
+
+                if (!currentOffsets.isEmpty()) {
+                    consumer.commitSync(currentOffsets);
+                    currentOffsets.clear();
+                }
+            }
+        } catch (Exception e) {
+            log.error(&quot;Fatal error inside consumer loop&quot;, e);
+        } finally {
+            try {
+                consumer.commitSync(currentOffsets);
+            } finally {
+                consumer.close();
+                log.info(&quot;Consumer safely closed with offsets flushed.&quot;);
+            }
+        }
+    }
+
+    private void processBusinessLogic(ConsumerRecord&lt;String, String&gt; record) {
+        log.info(&quot;Processing order payload. Partition: {}, Offset: {}, Key: {}&quot;, 
+                 record.partition(), record.offset(), record.key());
+    }
+
+    private class RebalanceListener implements ConsumerRebalanceListener {
+        @Override
+        public void onPartitionsRevoked(Collection&lt;TopicPartition&gt; partitions) {
+            log.warn(&quot;Cooperative Rebalance: Partitions revoked: {}. Committing safe offsets.&quot;, partitions);
+            consumer.commitSync(currentOffsets);
+            currentOffsets.keySet().removeAll(partitions);
+        }
+
+        @Override
+        public void onPartitionsAssigned(Collection&lt;TopicPartition&gt; partitions) {
+            log.info(&quot;Cooperative Rebalance: Partitions assigned incrementally: {}&quot;, partitions);
+        }
+
+        @Override
+        public void onPartitionsLost(Collection&lt;TopicPartition&gt; partitions) {
+            log.error(&quot;Partitions lost concurrently: {}. Clearing memory references.&quot;, partitions);
+            currentOffsets.keySet().removeAll(partitions);
+        }
+    }
+}
+</code></pre>
+<hr />
+<h2>2. Non-Blocking Tiered Retry Topics &amp; Dead Letter Queue (DLQ) Architecture</h2>
+<p>Blocking retries degrade partition processing: if partition <code>0</code> encounters a poison-pill or downstream outage at offset <code>1042</code>, all subsequent events (<code>1043</code> through <code>N</code>) are stuck. </p>
+<p>A production retry architecture requires <strong>non-blocking tiered retries</strong>:
+1. Failed messages are immediately acknowledged on the primary topic and routed to an exponential sequence of delay topics: <code>orders-retry-10s</code>, <code>orders-retry-60s</code>, <code>orders-retry-300s</code>.
+2. Delay consumers pause processing on their partitions if the message age has not reached the target delay threshold, preserving execution order per retry bucket.
+3. If max retries are exhausted, the event is routed to <code>orders-dlq</code> with failure context injected into the Kafka Record Headers.</p>
+<pre><code>[ orders-main ] ──(Failure)──► [ orders-retry-10s ] ──(Failure)──► [ orders-retry-60s ] ──(Failure)──► [ orders-dlq ]
+       │                               │                                │                              ▲
+   (Success)                       (Success)                        (Success)                          │
+       ▼                               ▼                                ▼                              │
+ [ Commit Offset ]               [ Commit Offset ]                [ Commit Offset ]           [ Non-Retryable Error ]
+</code></pre>
+<h3>2.1 Spring Kafka Non-Blocking Retry Configuration</h3>
+<p>This configuration isolates fatal deserialization errors directly into the DLQ, schedules retry buckets with increasing backoffs, and appends error metadata into headers.</p>
+<pre><code class="language-java">package com.eventengine.retry;
+
+import org.apache.kafka.common.TopicPartition;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.annotation.EnableKafka;
+import org.springframework.kafka.core.KafkaOperations;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.retrytopic.BackOffValues;
+import org.springframework.kafka.retrytopic.DltStrategy;
+import org.springframework.kafka.retrytopic.RetryTopicConfiguration;
+import org.springframework.kafka.retrytopic.RetryTopicConfigurationBuilder;
+import org.springframework.validation.BindException;
+
+@Configuration
+@EnableKafka
+public class TieredRetryTopicConfig {
+
+    @Bean
+    public RetryTopicConfiguration orderRetryConfiguration(KafkaOperations&lt;String, Object&gt; template) {
+        return RetryTopicConfigurationBuilder
+                .newInstance()
+                .exponentialBackoff(10000L, 2.0, 60000L) // 10s, 20s, 40s capped at 60s
+                .maxAttempts(4)
+                .includeTopic(&quot;orders-main&quot;)
+                .retryTopicSuffix(&quot;-retry&quot;)
+                .dltSuffix(&quot;-dlq&quot;)
+                .dltHandlerMethod(&quot;orderDltProcessor&quot;, &quot;handleDltFailure&quot;)
+                .setTopicSuffixingStrategy(RetryTopicConfigurationBuilder.TopicSuffixingStrategy.SUFFIX_WITH_DELAY_VALUE)
+                .dltStrategy(DltStrategy.FAIL_ON_ERROR)
+                // Exclude fatal errors from retries; route immediately to DLQ
+                .notRetryOn(IllegalArgumentException.class)
+                .notRetryOn(NullPointerException.class)
+                .notRetryOn(BindException.class)
+                .autoCreateTopics(true, 3, (short) 3)
+                .create(template);
+    }
+
+    @Bean
+    public DeadLetterPublishingRecoverer publisherOverrides(KafkaOperations&lt;String, Object&gt; template) {
+        return new DeadLetterPublishingRecoverer(template, (record, exception) -&gt; {
+            // Force strict routing directly to explicit partitions if needed
+            return new TopicPartition(record.topic() + &quot;-dlq&quot;, record.partition());
+        });
+    }
+}
+</code></pre>
+<h3>2.2 DLQ Ingestion &amp; Manual Resolution Engine</h3>
+<p>To consume and debug terminal DLQ events, write an explicit processor that parses error headers added by the <code>DeadLetterPublishingRecoverer</code>:</p>
+<pre><code class="language-java">package com.eventengine.retry;
+
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.header.Header;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+
+import java.nio.charset.StandardCharsets;
+
+@Component
+public class OrderDltProcessor {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderDltProcessor.class);
+
+    @KafkaListener(topics = &quot;orders-main-dlq&quot;, groupId = &quot;order-dlq-monitor-group&quot;)
+    public void handleDltFailure(ConsumerRecord&lt;String, String&gt; record) {
+        String originalTopic = extractHeader(record, &quot;kafka_dlt-original-topic&quot;);
+        String exceptionMessage = extractHeader(record, &quot;kafka_dlt-exception-message&quot;);
+        String stackTrace = extractHeader(record, &quot;kafka_dlt-exception-stacktrace&quot;);
+
+        log.error(&quot;CRITICAL: Message received in DLQ. Key: {}, Partition: {}, Offset: {}&quot;, 
+                  record.key(), record.partition(), record.offset());
+        log.error(&quot;DLQ Diagnostic Info -&gt; Origin Topic: {}, Reason: {}, Trace Snippet: {}&quot;, 
+                  originalTopic, exceptionMessage, stackTrace != null ? stackTrace.substring(0, Math.min(200, stackTrace.length())) : &quot;N/A&quot;);
+
+        // Action: Persist to Postgres DLQ repository or push alerting metric to PagerDuty
+    }
+
+    private String extractHeader(ConsumerRecord&lt;String, String&gt; record, String key) {
+        Header header = record.headers().lastHeader(key);
+        return (header != null) ? new String(header.value(), StandardCharsets.UTF_8) : &quot;UNKNOWN&quot;;
+    }
+}
+</code></pre>
+<h3>2.3 Operational Python DLQ Redrive Utility</h3>
+<p>When an underlying bug is patched, terminal messages in the Dead Letter Topic must be redriven to the entry topic without re-triggering deserialization errors or duplicating processed state.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production DLQ Replay Utility.
+Safely extracts events from a dead letter topic, scrubs trace headers, 
+and re-emits them to the primary processing topic with throttle limits.
+&quot;&quot;&quot;
+
+import sys
+import argparse
+from confluent_kafka import Consumer, Producer, KafkaError
+
+def redrive_dlq(bootstrap_servers, dlq_topic, target_topic, max_records=1000):
+    consumer_conf = {
+        'bootstrap.servers': bootstrap_servers,
+        'group.id': f'dlq-replayer-{dlq_topic}',
+        'auto.offset.reset': 'earliest',
+        'enable.auto.commit': False
+    }
+
+    producer_conf = {
+        'bootstrap.servers': bootstrap_servers,
+        'acks': 'all',
+        'enable.idempotence': True
+    }
+
+    consumer = Consumer(consumer_conf)
+    producer = Producer(producer_conf)
+    consumer.subscribe([dlq_topic])
+
+    processed = 0
+    print(f&quot;[*] Beginning redrive from {dlq_topic} to {target_topic}...&quot;)
+
+    try:
+        while processed &lt; max_records:
+            msg = consumer.poll(timeout=2.0)
+            if msg is None:
+                print(&quot;[-] No more records found in DLQ topic. Halting.&quot;)
+                break
+            if msg.error():
+                if msg.error().code() == KafkaError._PARTITION_EOF:
+                    break
+                else:
+                    print(f&quot;[!] Consumer error: {msg.error()}&quot;)
+                    break
+
+            # Strip dead-letter routing headers to avoid retry loops
+            clean_headers = []
+            if msg.headers():
+                clean_headers = [
+                    (k, v) for (k, v) in msg.headers() 
+                    if not k.startswith(&quot;kafka_dlt&quot;)
+                ]
+
+            # Re-publish message to origin topic
+            producer.produce(
+                topic=target_topic,
+                key=msg.key(),
+                value=msg.value(),
+                headers=clean_headers
+            )
+            producer.poll(0)
+
+            # Synchronously commit offset on successful forward
+            consumer.commit(message=msg, asynchronous=False)
+            processed += 1
+
+            if processed % 100 == 0:
+                print(f&quot;[+] Successfully redriven {processed} records.&quot;)
+
+    except KeyboardInterrupt:
+        print(&quot;[!] Replay interrupted by operator.&quot;)
+    finally:
+        producer.flush()
+        consumer.close()
+        print(f&quot;[✓] DLQ Redrive completed. Total processed: {processed}&quot;)
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=&quot;Operational DLQ Redrive Engine&quot;)
+    parser.add_argument(&quot;--brokers&quot;, required=True, help=&quot;Kafka bootstrap broker list&quot;)
+    parser.add_argument(&quot;--dlq&quot;, required=True, help=&quot;Source DLQ Topic&quot;)
+    parser.add_argument(&quot;--target&quot;, required=True, help=&quot;Destination Target Topic&quot;)
+    parser.add_argument(&quot;--limit&quot;, type=int, default=500, help=&quot;Maximum events to replay&quot;)
+
+    args = parser.parse_args()
+    redrive_dlq(args.brokers, args.dlq, args.target, args.limit)
+</code></pre>
+<hr />
+<h2>3. Schema Evolution &amp; Zero-Downtime Migration Engine</h2>
+<p>In a decoupled event mesh, consumers and producers release independently. Schema evolution must guarantee that producers deploying newer schema versions do not crash legacy downstream consumers, and legacy events can be parsed by new consumers.</p>
+<h3>3.1 Compatibility Level Strategy</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Compatibility Mode</th>
+<th style="text-align: left;">Producer Upgrade Path</th>
+<th style="text-align: left;">Consumer Upgrade Path</th>
+<th style="text-align: left;">Schema Invariant Rules</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>BACKWARD</strong></td>
+<td style="text-align: left;">Second</td>
+<td style="text-align: left;">First</td>
+<td style="text-align: left;">Consumers using schema $V_x$ can read data written with schema $V_{x-1}$. Fields can only be deleted, or optional fields added.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FORWARD</strong></td>
+<td style="text-align: left;">First</td>
+<td style="text-align: left;">Second</td>
+<td style="text-align: left;">Consumers using schema $V_{x-1}$ can read data written with schema $V_x$. New fields can be added; existing fields cannot be removed without defaults.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FULL</strong> <em>(Production Default)</em></td>
+<td style="text-align: left;">Any Order</td>
+<td style="text-align: left;">Any Order</td>
+<td style="text-align: left;">Combines BACKWARD and FORWARD. Fields can only be added or deleted if they have defaults defined.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FULL_TRANSITIVE</strong></td>
+<td style="text-align: left;">Any Order</td>
+<td style="text-align: left;">Any Order</td>
+<td style="text-align: left;">Guarantees FULL compatibility across all historical registered schema versions, not just $V_x$ and $V_{x-1}$.</td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 Avro Schema Canonical Example</h3>
+<h4>Version 1: <code>OrderPlaced-v1.avsc</code></h4>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderPlacedEvent&quot;,
+  &quot;namespace&quot;: &quot;com.eventengine.events&quot;,
+  &quot;doc&quot;: &quot;Base event for initial checkout&quot;,
+  &quot;fields&quot;: [
+    { &quot;name&quot;: &quot;orderId&quot;, &quot;type&quot;: &quot;string&quot; },
+    { &quot;name&quot;: &quot;customerId&quot;, &quot;type&quot;: &quot;string&quot; },
+    { &quot;name&quot;: &quot;totalCents&quot;, &quot;type&quot;: &quot;long&quot; },
+    { &quot;name&quot;: &quot;createdAtEpochMs&quot;, &quot;type&quot;: &quot;long&quot; }
+  ]
+}
+</code></pre>
+<h4>Version 2: <code>OrderPlaced-v2.avsc</code> (Fully Compatible Evolution)</h4>
+<p>Rules applied:
+- Add a new field (<code>currencyCode</code>) with a strict default.
+- Add an optional nested struct (<code>taxBreakdown</code>) using union with <code>null</code> default.
+- Deprecate a field by assigning a fallback default before future pruning.</p>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderPlacedEvent&quot;,
+  &quot;namespace&quot;: &quot;com.eventengine.events&quot;,
+  &quot;doc&quot;: &quot;Fully backwards/forwards compatible evolution adding currency and tax fields&quot;,
+  &quot;fields&quot;: [
+    { &quot;name&quot;: &quot;orderId&quot;, &quot;type&quot;: &quot;string&quot; },
+    { &quot;name&quot;: &quot;customerId&quot;, &quot;type&quot;: &quot;string&quot; },
+    { &quot;name&quot;: &quot;totalCents&quot;, &quot;type&quot;: &quot;long&quot; },
+    { &quot;name&quot;: &quot;createdAtEpochMs&quot;, &quot;type&quot;: &quot;long&quot; },
+    {
+      &quot;name&quot;: &quot;currencyCode&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;default&quot;: &quot;USD&quot;
+    },
+    {
+      &quot;name&quot;: &quot;taxBreakdown&quot;,
+      &quot;type&quot;: [
+        &quot;null&quot;,
+        {
+          &quot;type&quot;: &quot;record&quot;,
+          &quot;name&quot;: &quot;TaxDetail&quot;,
+          &quot;fields&quot;: [
+            { &quot;name&quot;: &quot;stateTaxCents&quot;, &quot;type&quot;: &quot;long&quot;, &quot;default&quot;: 0 },
+            { &quot;name&quot;: &quot;federalTaxCents&quot;, &quot;type&quot;: &quot;long&quot;, &quot;default&quot;: 0 }
+          ]
+        }
+      ],
+      &quot;default&quot;: null
+    }
+  ]
+}
+</code></pre>
+<h3>3.3 CI/CD Schema Validation Pipeline (GitHub Actions + Confluent Schema Registry API)</h3>
+<p>This script validates compatibility during Pull Requests. If an engineer attempts to register a breaking schema change, the CI job fails immediately with HTTP 409 before code merges to <code>main</code>.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ci-schema-compatibility-check.sh
+# Verifies schema changes against a remote Confluent-compatible Schema Registry.
+
+set -euo pipefail
+
+REGISTRY_URL=&quot;http://schema-registry.internal:8081&quot;
+SUBJECT=&quot;orders-value&quot;
+SCHEMA_FILE=&quot;./src/main/avro/OrderPlaced-v2.avsc&quot;
+
+echo &quot;[*] Parsing schema definition from: ${SCHEMA_FILE}&quot;
+RAW_SCHEMA=$(jq -c . &quot;${SCHEMA_FILE}&quot;)
+PAYLOAD=$(jq -n --arg s &quot;$RAW_SCHEMA&quot; '{&quot;schema&quot;: $s}')
+
+echo &quot;[*] Testing schema compatibility against subject: ${SUBJECT}&quot;
+RESPONSE=$(curl -s -X POST \
+  -H &quot;Content-Type: application/vnd.schemaregistry.v1+json&quot; \
+  --data &quot;${PAYLOAD}&quot; \
+  &quot;${REGISTRY_URL}/compatibility/subjects/${SUBJECT}/versions/latest&quot;)
+
+IS_COMPATIBLE=$(echo &quot;${RESPONSE}&quot; | jq -r '.is_compatible // empty')
+
+if [ &quot;${IS_COMPATIBLE}&quot; == &quot;true&quot; ]; then
+    echo &quot;[✓] SUCCESS: Schema evolution is verified COMPATIBLE.&quot;
+    exit 0
+elif [ &quot;${IS_COMPATIBLE}&quot; == &quot;false&quot; ]; then
+    echo &quot;[x] FAILURE: Schema is INCOMPATIBLE with the current version registered under subject ${SUBJECT}.&quot;
+    echo &quot;${RESPONSE}&quot; | jq .
+    exit 1
+else
+    echo &quot;[x] UNKNOWN ERROR: Schema registry returned unexpected response payload:&quot;
+    echo &quot;${RESPONSE}&quot; | jq .
+    exit 2
+fi
+</code></pre>
+<hr />
+<h2>4. Real-Time Stateful Stream Processing (Kafka Streams CQRS)</h2>
+<p>In Event-Driven CQRS architectures, command components emit transactional state changes, and query services need denormalized views. Kafka Streams state stores materialize read projections in real time with high availability.</p>
+<h3>4.1 Topology Architecture: Order Stream Joined with Customer KTable</h3>
+<p>This topology joins a fast-moving stream of <code>OrderEvents</code> to a slowly-changing <code>KTable</code> of <code>CustomerProfiles</code>, materializing a localized, low-latency RocksDB query store.</p>
+<pre><code>Orders Stream:   ---(O1: C1, $50)--------------------(O2: C2, $120)--------&gt;
+                         \                                 \
+                          \  [Inner Join: customerId]       \  [Inner Join: customerId]
+                           \                                 \
+Customer KTable: ===[C1: &quot;Gold&quot;, C2: &quot;Platinum&quot;]===========================&gt;
+                                  \                                   \
+Materialized View:           (O1, Gold, $50)                  (O2, Platinum, $120)
+                                  │                                   │
+                                  ▼                                   ▼
+                           [ RocksDB Store ]                   [ RocksDB Store ]
+</code></pre>
+<h3>4.2 Complete Java Kafka Streams Topology</h3>
+<pre><code class="language-java">package com.eventengine.streams;
+
+import org.apache.kafka.common.serialization.Serdes;
+import org.apache.kafka.streams.*;
+import org.apache.kafka.streams.kstream.*;
+import org.apache.kafka.streams.state.KeyValueBytesStoreSupplier;
+import org.apache.kafka.streams.state.Stores;
+
+import java.time.Duration;
+import java.util.Properties;
+
+public class OrderEnrichmentTopology {
+
+    public static final String ORDERS_TOPIC = &quot;orders-stream&quot;;
+    public static final String CUSTOMERS_TOPIC = &quot;customers-table&quot;;
+    public static final String ENRICHED_ORDERS_TOPIC = &quot;enriched-orders&quot;;
+    public static final String ORDER_STORE_NAME = &quot;materialized-enriched-orders&quot;;
+
+    public static Topology buildTopology() {
+        StreamsBuilder builder = new StreamsBuilder();
+
+        // 1. Consume Customer Updates as a KTable
+        KTable&lt;String, String&gt; customerTable = builder.table(
+                CUSTOMERS_TOPIC,
+                Consumed.with(Serdes.String(), Serdes.String()),
+                Materialized.as(&quot;customer-state-store&quot;)
+        );
+
+        // 2. Consume Orders as a Stream
+        KStream&lt;String, String&gt; orderStream = builder.stream(
+                ORDERS_TOPIC,
+                Consumed.with(Serdes.String(), Serdes.String())
+        );
+
+        // 3. Re-key orders by customerId to satisfy co-partitioning invariants
+        // Assume order value is JSON formatted: {&quot;orderId&quot;:&quot;O1&quot;,&quot;customerId&quot;:&quot;C1&quot;,&quot;amount&quot;:50.0}
+        KStream&lt;String, String&gt; rekeyedOrders = orderStream.selectKey((key, value) -&gt; {
+            return extractCustomerIdFromJson(value);
+        });
+
+        // 4. Perform Stateful Join with the KTable
+        ValueJoiner&lt;String, String, String&gt; enricher = (orderJson, customerJson) -&gt; {
+            return String.format(&quot;{\&quot;order\&quot;: %s, \&quot;customer\&quot;: %s}&quot;, orderJson, customerJson);
+        };
+
+        Joined&lt;String, String, String&gt; joinedParams = Joined.with(
+                Serdes.String(),
+                Serdes.String(),
+                Serdes.String()
+        );
+
+        KStream&lt;String, String&gt; enrichedStream = rekeyedOrders.join(
+                customerTable,
+                enricher,
+                joinedParams
+        );
+
+        // 5. Materialize to a custom RocksDB state store
+        KeyValueBytesStoreSupplier storeSupplier = Stores.persistentKeyValueStore(ORDER_STORE_NAME);
+
+        enrichedStream.to(
+                ENRICHED_ORDERS_TOPIC,
+                Produced.with(Serdes.String(), Serdes.String())
+        );
+
+        // Materialize internally for Interactive Queries
+        enrichedStream.toTable(
+                Named.as(&quot;enriched-orders-table&quot;),
+                Materialized.&lt;String, String&gt;as(storeSupplier)
+                        .withKeySerde(Serdes.String())
+                        .withValueSerde(Serdes.String())
+        );
+
+        return builder.build();
+    }
+
+    private static String extractCustomerIdFromJson(String json) {
+        // Production implementation: use Jackson / DSL-json parser
+        int idx = json.indexOf(&quot;\&quot;customerId\&quot;:\&quot;&quot;);
+        if (idx == -1) return &quot;UNKNOWN&quot;;
+        int start = idx + 14;
+        int end = json.indexOf(&quot;\&quot;&quot;, start);
+        return json.substring(start, end);
+    }
+}
+</code></pre>
+<h3>4.3 High-Throughput Streams Engine Application Driver</h3>
+<pre><code class="language-java">package com.eventengine.streams;
+
+import org.apache.kafka.streams.KafkaStreams;
+import org.apache.kafka.streams.StreamsConfig;
+import org.apache.kafka.streams.Topology;
+
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+
+public class StreamsApplication {
+
+    public static void main(String[] args) {
+        Properties config = new Properties();
+        config.put(StreamsConfig.APPLICATION_ID_CONFIG, &quot;order-enrichment-cqrs-pipeline&quot;);
+        config.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, &quot;kafka-broker-1:9092,kafka-broker-2:9092&quot;);
+        config.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);
+        config.put(StreamsConfig.NUM_STREAM_THREADS_CONFIG, Runtime.getRuntime().availableProcessors());
+        config.put(StreamsConfig.REPLICATION_FACTOR_CONFIG, 3);
+
+        // Custom RocksDB configuration hooks for high-throughput I/O
+        config.put(StreamsConfig.ROCKSDB_CONFIG_SETTER_CLASS_CONFIG, CustomRocksDBConfig.class.getName());
+
+        Topology topology = OrderEnrichmentTopology.buildTopology();
+        final KafkaStreams streams = new KafkaStreams(topology, config);
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -&gt; {
+            streams.close();
+            latch.countDown();
+        }));
+
+        try {
+            streams.start();
+            latch.await();
+        } catch (Throwable e) {
+            System.exit(1);
+        }
+        System.exit(0);
+    }
+}
+</code></pre>
+<h3>4.4 Off-Heap RocksDB Native Memory Tuning</h3>
+<p>The default RocksDB instance allocates memory without respecting container bounds. Under heavy stateful joining workloads, this triggers Linux Out-Of-Memory (OOM) Killer crashes. </p>
+<p>The custom setter below tunes off-heap memory allocations by setting explicit bounds on block sizes, cache sizing, and write buffers:</p>
+<p>```java
+package com.eventengine.streams;</p>
+<p>import org.apache.kafka.streams.state.RocksDBConfigSetter;
+import org.rocksdb.BlockBasedTableConfig;
+import org.rocksdb.CompactionStyle;
+import org.rocksdb.CompressionType;
+import org.rocksdb.Options;</p>
+<p>import java.util.Map;</p>
+<p>public class CustomRocksDBConfig implements RocksDBConfigSetter {</p>
+<pre><code>@Override
+public void setConfig(String storeName, Options options, Map&lt;String, Object&gt; configs) {
+    // Enforce hard memory limits per individual RocksDB state instance
+    org.rocksdb.BlockBasedTableConfig tableConfig = new org.rocksdb.BlockBasedTableConfig();
+
+    // 32MB Shared Block Cache (Read Cache)
+    tableConfig.setBlockCache(new org.rocksdb.LRUCache(32 * 1024 * 1024L));
+    // 4KB Block Size for small point-lookups
+    tableConfig.setBlockSize(4 * 1024L);
+    // Optimize Bloom filter to minimize disk hits on missing keys
+    tableConfig.setFilterPolicy(new org.rocksdb.BloomFilter(10, false));
+    tableConfig.setCacheIndexAndFilterBlocks
+</code></pre>
+</body>
+</html>

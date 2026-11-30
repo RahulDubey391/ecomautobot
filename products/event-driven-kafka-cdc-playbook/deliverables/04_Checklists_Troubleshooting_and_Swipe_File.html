@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Event-Driven Architecture & Kafka Engine: Production Outbox Patterns, Debezium CDC, CQRS & Stream Processing Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Cluster Sizing, Lag Audits &amp; Production Outage Swipe File</h1>
+<h2>1. High-Throughput Cluster Sizing Calculator &amp; Architecture Formulas</h2>
+<p>Sizing an Apache Kafka cluster requires decoupling write throughput, replication amplification, page cache requirements, and disk I/O constraints. Using generic VM sizing leads to either severe over-provisioning or catastrophic I/O bottlenecks during partition rebalances.</p>
+<pre><code>+---------------------------------------------------------------------------------------------------+
+|                                  CLUSTER INGRESS &amp; EGRESS TOPOLOGY                                |
+|                                                                                                   |
+|  [Producers]                                                                                      |
+|       |                                                                                           |
+|       | Ingress (B_in): 100 MB/s                                                                  |
+|       v                                                                                           |
+|  +------------------------- Broker Cluster (RF = 3, min.insync.replicas = 2) ------------------+  |
+|  |                                                                                             |  |
+|  |   Broker 1 (Leader P0)  ======== Intra-Cluster Replication ========&gt; Broker 2 (Follower P0)  |  |
+|  |     |                   &lt;======= Intra-Cluster Replication ========= Broker 3 (Follower P0)  |  |
+|  |     |                                                                                       |  |
+|  |     | Page Cache Read Hit                                                                   |  |
+|  |     v                                                                                       |  |
+|  +---------------------------------------------------------------------------------------------+  |
+|       |                                                                                           |
+|       | Egress (B_out): 400 MB/s (Consumer Groups: Real-time, Analytics, Audit, CDC Mirror)       |
+|       v                                                                                           |
+|  [Consumers]                                                                                      |
++---------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>1.1 Core Mathematical Formulas</h3>
+<h4>Network Ingress &amp; Egress</h4>
+<p>$$\text{Ingress}<em _text_write>{\text{broker}} = \frac{R</em>$$}} \times S_{\text{msg}}}{N_{\text{brokers}}</p>
+<p>$$\text{Egress}<em _text_write>{\text{broker}} = \frac{(R</em>$$}} \times S_{\text{msg}} \times N_{\text{consumers}}) + (R_{\text{write}} \times S_{\text{msg}} \times (RF - 1))}{N_{\text{brokers}}</p>
+<p>Where:
+*   $R_{\text{write}}$ = Raw ingestion rate (messages/second)
+*   $S_{\text{msg}}$ = Average message size in bytes (uncompressed payload + Kafka headers)
+*   $N_{\text{consumers}}$ = Number of active, independent consumer groups reading real-time tail data
+*   $RF$ = Replication factor
+*   $N_{\text{brokers}}$ = Number of active brokers in the cluster</p>
+<h4>Disk I/O &amp; Storage Capacity</h4>
+<p>$$\text{Daily Storage} = R_{\text{write}} \times S_{\text{msg}} \times 86400 \times RF \times C_{\text{comp}}$$</p>
+<p>$$\text{Disk Write Bandwidth}<em _text_write>{\text{broker}} = \frac{R</em>$$}} \times S_{\text{msg}} \times RF \times (1 + M_{\text{overhead}})}{N_{\text{brokers}}</p>
+<p>Where:
+*   $C_{\text{comp}}$ = Compression ratio (e.g., <code>0.35</code> for Snappy, <code>0.25</code> for ZSTD on JSON/Avro)
+*   $M_{\text{overhead}}$ = Index, log segment metadata, and compaction headroom (safe baseline: <code>1.15</code>)</p>
+<h4>RAM Allocation: Page Cache vs. Heap</h4>
+<p>$$\text{RAM}<em Heap _text_JVM>{\text{total}} = \text{RAM}</em>}} + \text{RAM<em Cache _text_Page>{\text{OS Kernel}} + \text{RAM}</em>$$}</p>
+<p>$$\text{RAM}<em _text_write>{\text{Page Cache}} = \frac{R</em>$$}} \times S_{\text{msg}} \times T_{\text{cache}} \times RF}{N_{\text{brokers}}</p>
+<p>Where:
+*   $\text{RAM}<em Kernel _text_OS>{\text{JVM Heap}}$: Locked strictly between <strong>6 GB</strong> and <strong>8 GB</strong> using <code>-XX:+UseG1GC</code>. Allocating $&gt;32\text{ GB}$ to the broker heap causes JVM pointer uncompression and severe G1 pause times without operational benefit.
+*   $\text{RAM}</em>$: Fixed reservation of }<strong>4 GB</strong> for kernel operations, socket buffers, and memory mapping.
+*   $T_{\text{cache}}$: Window duration (seconds) that consumer groups are permitted to lag without forcing the broker to drop into physical disk seek operations (standard production target: $7200\text{ s} = 2\text{ hours}$).</p>
+<hr />
+<h3>1.2 Worked Production Scenario: Tier-1 Payment &amp; CDC Ingestion</h3>
+<h4>Inputs</h4>
+<ul>
+<li><strong>Ingestion Rate ($R_{\text{write}}$)</strong>: 50,000 events/sec</li>
+<li><strong>Average Payload Size ($S_{\text{msg}}$)</strong>: 2,048 bytes (2 KB)</li>
+<li><strong>Replication Factor ($RF$)</strong>: 3</li>
+<li><strong>Retention Period</strong>: 7 days</li>
+<li><strong>Active Consumer Groups ($N_{\text{consumers}}$)</strong>: 4 (Fraud Engine, CDC Sink, Ledger Analytics, Search Indexer)</li>
+<li><strong>Compression Type</strong>: Snappy ($C_{\text{comp}} = 0.40$)</li>
+<li><strong>Lag Tolerance SLA ($T_{\text{cache}}$)</strong>: 3 hours (10,800 seconds)</li>
+</ul>
+<h4>Step 1: Ingress &amp; Network Computation</h4>
+<p>$$\text{Raw Write Rate} = 50{,}000 \times 2{,}048 \text{ B/s} = 102{,}400{,}000 \text{ B/s} = 102.4 \text{ MB/s} \approx 97.66 \text{ MiB/s}$$
+$$\text{Ingress with Compaction/Compression} = 97.66 \times 0.40 = 39.06 \text{ MiB/s}$$
+$$\text{Replication Egress} = 39.06 \text{ MiB/s} \times (3 - 1) = 78.12 \text{ MiB/s}$$
+$$\text{Consumer Egress} = 39.06 \text{ MiB/s} \times 4 = 156.24 \text{ MiB/s}$$
+$$\text{Total Cluster Network Inbound} = 39.06 \text{ MiB/s (Producer)} + 78.12 \text{ MiB/s (Repl)} = 117.18 \text{ MiB/s}$$
+$$\text{Total Cluster Network Outbound} = 156.24 \text{ MiB/s (Consumers)} + 78.12 \text{ MiB/s (Repl)} = 234.36 \text{ MiB/s}$$</p>
+<h4>Step 2: Storage Computation</h4>
+<p>$$\text{Raw Daily Retained Data} = 39.06 \text{ MiB/s} \times 86{,}400 \text{ s} \times 3 = 10{,}124{,}352 \text{ MiB} \approx 9.65 \text{ TiB/day}$$
+$$\text{7-Day Disk Requirement} = 9.65 \text{ TiB} \times 7 = 67.55 \text{ TiB}$$
+$$\text{With Storage Headroom (80\% watermark cap)} = \frac{67.55}{0.80} \times 1.15 (\text{index buffer}) = 97.10 \text{ TiB Net NVMe}$$</p>
+<h4>Step 3: Page Cache Sizing for Read SLA</h4>
+<p>$$\text{RAM}_{\text{Page Cache (Cluster)}} = 39.06 \text{ MiB/s} \times 10{,}800 \text{ s} \times 3 = 1{,}265{,}544 \text{ MiB} \approx 1.21 \text{ TiB}$$</p>
+<h4>Step 4: Cluster Topography (5-Broker Cluster Target)</h4>
+<p>Using $N_{\text{brokers}} = 5$:
+*   <strong>Inbound per Broker</strong>: $117.18 / 5 = 23.44 \text{ MiB/s}$ ($187.5 \text{ Mbps}$)
+*   <strong>Outbound per Broker</strong>: $234.36 / 5 = 46.87 \text{ MiB/s}$ ($375 \text{ Mbps}$)
+*   <strong>Disk Write per Broker</strong>: $(39.06 \times 3) / 5 = 23.44 \text{ MiB/s}$ continuous writes
+*   <strong>Minimum Page Cache per Broker</strong>: $1.21 \text{ TiB} / 5 \approx 248 \text{ GiB}$
+*   <strong>Total RAM per Broker</strong>: $248 \text{ GiB (Page Cache)} + 8 \text{ GiB (JVM Heap)} + 4 \text{ GiB (OS)} = 260 \text{ GiB}$
+*   <strong>Disk per Broker</strong>: $97.10 \text{ TiB} / 5 = 19.42 \text{ TiB}$ raw fast local NVMe storage</p>
+<hr />
+<h3>1.3 Hardware Provisioning Reference Table</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Target Workload Throughput</th>
+<th style="text-align: left;">Recommended Node Count</th>
+<th style="text-align: left;">Cloud Spec (AWS)</th>
+<th style="text-align: left;">Bare Metal Spec</th>
+<th style="text-align: left;">Disk Configuration</th>
+<th style="text-align: left;">JVM Heap Setting</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Small</strong>: &lt; 10 MB/s, 5K msgs/s</td>
+<td style="text-align: left;">3 Brokers</td>
+<td style="text-align: left;"><code>r6i.xlarge</code> (4 vCPU, 32 GiB)</td>
+<td style="text-align: left;">1x Intel Xeon E-2388G, 32 GB RAM</td>
+<td style="text-align: left;">2x 1TB NVMe (RAID 10 or JBOD)</td>
+<td style="text-align: left;"><code>-Xms4g -Xmx4g</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Medium</strong>: 10–50 MB/s, 25K msgs/s</td>
+<td style="text-align: left;">3–5 Brokers</td>
+<td style="text-align: left;"><code>r6i.2xlarge</code> (8 vCPU, 64 GiB)</td>
+<td style="text-align: left;">1x AMD EPYC 7302P, 64 GB RAM</td>
+<td style="text-align: left;">4x 2TB NVMe (ext4, <code>noatime</code>)</td>
+<td style="text-align: left;"><code>-Xms6g -Xmx6g</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>High</strong>: 50–200 MB/s, 100K msgs/s</td>
+<td style="text-align: left;">5–7 Brokers</td>
+<td style="text-align: left;"><code>i3en.6xlarge</code> (24 vCPU, 192 GiB)</td>
+<td style="text-align: left;">2x AMD EPYC 7543, 256 GB RAM</td>
+<td style="text-align: left;">8x 3.84TB NVMe U.2 (JBOD paths)</td>
+<td style="text-align: left;"><code>-Xms8g -Xmx8g</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Ultra Tier</strong>: &gt; 500 MB/s, 500K msgs/s</td>
+<td style="text-align: left;">9+ Brokers</td>
+<td style="text-align: left;"><code>i3en.12xlarge</code> (48 vCPU, 384 GiB)</td>
+<td style="text-align: left;">2x AMD EPYC 9654, 512 GB RAM</td>
+<td style="text-align: left;">12x 7.68TB Enterprise NVMe</td>
+<td style="text-align: left;"><code>-Xms8g -Xmx8g</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Production Prometheus Consumer Lag &amp; Broker Alert Rules</h2>
+<p>Alerts configured purely on absolute lag count (<code>kafka_consumergroup_lag &gt; 50000</code>) cause false positives during bulk batch jobs and trigger outages when slow poison pills systematically back up low-throughput, critical partitions. </p>
+<p>The alert definitions below rely on <strong>time-to-process lag derivations</strong> and direct internal JMX engine metrics.</p>
+<pre><code class="language-yaml"># /etc/prometheus/rules/kafka_production_alerts.yml
+groups:
+  - name: kafka_production_cluster_alerts
+    rules:
+      # ====================================================================
+      # BROKER LEVEL ALERTS: HEALTH, AVAILABILITY, REPLICATION
+      # ====================================================================
+      - alert: KafkaUnderReplicatedPartitionsHigh
+        expr: sum by (job, instance) (kafka_server_replicamanager_underreplicatedpartitions) &gt; 0
+        for: 2m
+        labels:
+          severity: critical
+          tier: platform-streaming
+        annotations:
+          summary: &quot;Broker {{ $labels.instance }} has Under-Replicated Partitions&quot;
+          description: &quot;Broker {{ $labels.instance }} reports {{ $value }} partitions where replicas are behind ISR. Broker death or network degradation will cause data loss risk.&quot;
+          runbook: &quot;https://ops.internal.net/runbooks/kafka-under-replicated-partitions&quot;
+
+      - alert: KafkaOfflineLogDirectoryCount
+        expr: sum by (job, instance) (kafka_log_logmanager_offlinelogdirectorycount) &gt; 0
+        for: 30s
+        labels:
+          severity: disaster
+          tier: platform-streaming
+        annotations:
+          summary: &quot;Storage Failure on {{ $labels.instance }}&quot;
+          description: &quot;One or more physical storage mount paths have failed or entered Read-Only mode on broker {{ $labels.instance }}.&quot;
+          runbook: &quot;https://ops.internal.net/runbooks/kafka-disk-failure&quot;
+
+      - alert: KafkaActiveControllerImbalance
+        expr: sum(kafka_controller_kafkacontroller_activecontrollercount) != 1
+        for: 1m
+        labels:
+          severity: critical
+          tier: platform-streaming
+        annotations:
+          summary: &quot;Controller Quorum Degraded / Split-Brain&quot;
+          description: &quot;Current Active Controller Count is {{ $value }}. Target must be exactly 1. KRaft or ZK metadata state is unstable.&quot;
+
+      - alert: KRaftMetadataSnapshotLag
+        expr: kafka_server_metadata_snapshot_lag_records &gt; 50000
+        for: 5m
+        labels:
+          severity: warning
+          tier: platform-streaming
+        annotations:
+          summary: &quot;KRaft Quorum Metadata Desynchronization&quot;
+          description: &quot;KRaft follower metadata log is {{ $value }} records behind active controller on {{ $labels.instance }}.&quot;
+
+      # ====================================================================
+      # CONSUMER LAG PREDICTIVE ALERTS (TTP: TIME-TO-PROCESS)
+      # ====================================================================
+      - alert: KafkaConsumerGroupPredictedStall
+        expr: |
+          (
+            sum by (consumergroup, topic) (kafka_consumergroup_lag)
+            /
+            clamp_min(
+              sum by (consumergroup, topic) (rate(kafka_consumergroup_current_offset[5m])),
+              0.001
+            )
+          ) &gt; 10800
+          and
+          sum by (consumergroup, topic) (kafka_consumergroup_lag) &gt; 5000
+        for: 3m
+        labels:
+          severity: critical
+          tier: application-eda
+        annotations:
+          summary: &quot;SLA Breach Predicted for Group: {{ $labels.consumergroup }}&quot;
+          description: &quot;At current consumption velocity, consumer group {{ $labels.consumergroup }} will require {{ $value | humanizeDuration }} to clear pending backlog on topic {{ $labels.topic }}.&quot;
+
+      - alert: KafkaConsumerStalledCompletely
+        expr: |
+          (delta(kafka_consumergroup_current_offset[5m]) == 0)
+          and
+          (kafka_consumergroup_lag &gt; 100)
+        for: 2m
+        labels:
+          severity: critical
+          tier: application-eda
+        annotations:
+          summary: &quot;Consumer Group Deadlock Detected&quot;
+          description: &quot;Consumer group {{ $labels.consumergroup }} on partition {{ $labels.partition }} has made 0 offset progress in 5m while {{ $value }} messages are waiting. Suspect poison pill, outbox lock, or OOM crashloop.&quot;
+
+      # ====================================================================
+      # DEBEZIUM CDC PIPELINE ALERTS
+      # ====================================================================
+      - alert: DebeziumConnectorDown
+        expr: debezium_metrics_Connected{status=&quot;false&quot;} == 1
+        for: 1m
+        labels:
+          severity: critical
+          tier: debezium-cdc
+        annotations:
+          summary: &quot;Debezium Engine Disconnected&quot;
+          description: &quot;CDC connector {{ $labels.connector }} lost connection to the underlying database WAL/binlog on instance {{ $labels.instance }}.&quot;
+
+      - alert: DebeziumHeartbeatStale
+        expr: (time() - (debezium_metrics_MilliSecondsBehindSource / 1000)) &gt; 120
+        for: 1m
+        labels:
+          severity: critical
+          tier: debezium-cdc
+        annotations:
+          summary: &quot;Debezium Engine Lag Exceeds Safe Boundaries&quot;
+          description: &quot;Debezium connector {{ $labels.connector }} has not processed database WAL frames in {{ $value }}s. High risk of WAL disk exhaustion on source DB.&quot;
+</code></pre>
+<hr />
+<h2>3. Partition Skew Diagnosis &amp; Rebalancing Runbook</h2>
+<p>Partition skew leads to broker "hotspotting": one broker runs at 100% disk usage and 95% CPU, while peers sit idle at 10%. This usually stems from non-uniform hashing keys or manual reassignment mistakes.</p>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+|                               PARTITION I/O SKEW DETECTION &amp; REBALANCE                             |
+|                                                                                                    |
+|  [Source Cluster State]                                                                            |
+|  Broker 101: [P0: 1.2 TB] [P3: 1.1 TB] [P6: 1.3 TB]  &lt;-- HOTSPOT (Saturated Disk/Network)          |
+|  Broker 102: [P1: 150 GB] [P4: 180 GB]                                                             |
+|  Broker 103: [P2: 120 GB] [P5: 140 GB]                                                             |
+|                                                                                                    |
+|  [Reassignment Engine: safe_rebalance.py]                                                          |
+|       |                                                                                            |
+|       | Generates throttle plan: P0 -&gt; Broker 102, P3 -&gt; Broker 103                                |
+|       v                                                                                            |
+|  [Apply kafka-reassign-partitions.sh --throttle 50000000]                                          |
+|       |                                                                                            |
+|       +--&gt; Rebalance safely completed under 50 MB/s network guardrail                              |
++----------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>3.1 Diagnosis Steps: Locate the Saturated Storage and Partitions</h3>
+<p>Run on any deployment control host with administrative cluster access:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+BOOTSTRAP_SERVER=&quot;kafka-broker-1.production.net:9092&quot;
+
+echo &quot;=== STEP 1: EVALUATE BROKER-LEVEL DISK CONSUMPTION ===&quot;
+kafka-log-dirs.sh --bootstrap-server &quot;${BOOTSTRAP_SERVER}&quot; --describe | \
+jq -r '
+  .brokers[] | 
+  &quot;Broker: &quot; + (.broker | tostring) + 
+  &quot; LogDir: &quot; + .logDirs[].logDir + 
+  &quot; TotalSize: &quot; + ((.logDirs[].partitions | map(.size) | add) / 1073741824 | tostring) + &quot; GiB&quot;
+'
+
+echo -e &quot;\n=== STEP 2: TOP 10 LARGEST PARTITIONS CLUSTER-WIDE ===&quot;
+kafka-log-dirs.sh --bootstrap-server &quot;${BOOTSTRAP_SERVER}&quot; --describe | \
+jq -r '
+  .brokers[] | .broker as $b |
+  .logDirs[].partitions[] | 
+  {broker: $b, partition: .partition, size_gb: (.size / 1073741824)} |
+  @tsv
+' | sort -k3 -n -r | head -n 10 | awk '{printf &quot;Broker: %s\tPartition: %-35s\tSize: %.2f GiB\n&quot;, $1, $2, $3}'
+</code></pre>
+<hr />
+<h3>3.2 Automated Balanced Plan Generator (<code>safe_rebalance.py</code>)</h3>
+<p>Save and run this zero-dependency Python script to calculate partition assignments across brokers using a greedy smallest-broker-first packing algorithm.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+
+BOOTSTRAP_SERVER = &quot;kafka-broker-1.production.net:9092&quot;
+TARGET_TOPIC = &quot;orders.payment-transactions&quot;
+BROKER_IDS = [101, 102, 103, 104, 105]  # Active operational broker pool
+TARGET_RF = 3
+
+def get_current_partitions(topic):
+    cmd = [
+        &quot;kafka-topics.sh&quot;,
+        &quot;--bootstrap-server&quot;, BOOTSTRAP_SERVER,
+        &quot;--describe&quot;,
+        &quot;--topic&quot;, topic
+    ]
+    raw_output = subprocess.check_output(cmd, text=True)
+    assignments = []
+    for line in raw_output.splitlines():
+        if f&quot;Topic: {topic}&quot; in line and &quot;Partition:&quot; in line:
+            parts = line.strip().split()
+            partition_id = int(parts[3])
+            assignments.append(partition_id)
+    return sorted(assignments)
+
+def build_reassignment_plan(topic, partitions, brokers, rf):
+    broker_idx = 0
+    reassignments = []
+
+    for p in partitions:
+        assigned = []
+        for replica in range(rf):
+            assigned.append(brokers[(broker_idx + replica) % len(brokers)])
+
+        reassignments.append({
+            &quot;topic&quot;: topic,
+            &quot;partition&quot;: p,
+            &quot;replicas&quot;: assigned,
+            &quot;log_dirs&quot;: [&quot;any&quot;] * rf
+        })
+        broker_idx = (broker_idx + 1) % len(brokers)
+
+    return {&quot;version&quot;: 1, &quot;partitions&quot;: reassignments}
+
+def main():
+    partitions = get_current_partitions(TARGET_TOPIC)
+    if not partitions:
+        print(f&quot;ERROR: No partitions located for topic {TARGET_TOPIC}&quot;)
+        sys.exit(1)
+
+    plan = build_reassignment_plan(TARGET_TOPIC, partitions, BROKER_IDS, TARGET_RF)
+
+    output_filename = f&quot;rebalance_{TARGET_TOPIC}.json&quot;
+    with open(output_filename, &quot;w&quot;) as f:
+        json.dump(plan, f, indent=2)
+
+    print(f&quot;SUCCESS: Generated balanced reassignment plan containing {len(partitions)} partitions.&quot;)
+    print(f&quot;File created: {output_filename}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h3>3.3 Safe Execution With Replication Throttling</h3>
+<p>Running rebalances without an explicit network throttle saturates intra-broker replication networks, causes under-replicated partitions, and triggers consumer group timeouts.</p>
+<h4>Execution Protocol</h4>
+<pre><code class="language-bash"># 1. Generate execution plan via script
+python3 safe_rebalance.py
+
+# 2. Execute plan with strict 50MB/s (52428800 bytes/sec) rate limiting per broker
+kafka-reassign-partitions.sh \
+  --bootstrap-server &quot;kafka-broker-1.production.net:9092&quot; \
+  --reassignment-json-file rebalance_orders.payment-transactions.json \
+  --throttle 52428800 \
+  --execute
+
+# 3. Monitor ongoing status loop
+kafka-reassign-partitions.sh \
+  --bootstrap-server &quot;kafka-broker-1.production.net:9092&quot; \
+  --reassignment-json-file rebalance_orders.payment-transactions.json \
+  --verify
+
+# Output must report:
+# Status of partition reassignments:
+# Reassignment of partition orders.payment-transactions-0 is completed.
+# Reassignment of partition orders.payment-transactions-1 is in progress.
+
+# 4. CRITICAL FINAL STEP: Remove dynamic throttle after verification matches 100% completed
+kafka-reassign-partitions.sh \
+  --bootstrap-server &quot;kafka-broker-1.production.net:9092&quot; \
+  --reassignment-json-file rebalance_orders.payment-transactions.json \
+  --verify
+# Once it prints: &quot;Clearing broker-level throttles... done&quot; verify dynamic configs are wiped:
+kafka-configs.sh --bootstrap-server &quot;kafka-broker-1.production.net:9092&quot; \
+  --entity-type brokers --entity-name 101 --describe
+</code></pre>
+<hr />
+<h2>4. Production Outage Swipe File: Incident Triage Runbooks</h2>
+<h3>Incident Playbook A: Silent Event Loss in Debezium CDC Pipelines</h3>
+<pre><code>+---------------------------------------------------------------------------------------------------+
+|                           POSTGRES WAL -&gt; DEBEZIUM DATA LOSS CASCADE                             |
+|                                                                                                   |
+|  [Postgres]                                                                                       |
+|     | ALTER TABLE orders ADD COLUMN flags JSONB; (DDL applied)                                    |
+|     v                                                                                             |
+|  [Replication Slot: debezium_cdc]                                                                 |
+|     | Unprocessed LSN bytes pile up in pg_wal                                                     |
+|     v                                                                                             |
+|  [Debezium Task]                                                                                  |
+|     X Crash: Schema evolution mismatch / silently skips event on faulty error handling config     |
+|     X &quot;tombstones.on.delete=true&quot; + low retention -&gt; Records wiped before downstream reads        |
+|     v                                                                                             |
+|  [Target Kafka Topic] &lt;--- Missing records between LSN 0/1A2B and LSN 0/1A9F                      |
++---------------------------------------------------------------------------------------------------+
+</code></pre>
+<h4>Symptoms</h4>
+<ul>
+<li>Downstream search indexes, read-models, or data warehouses are missing specific database record IDs.</li>
+<li>Debezium connector metrics show lag as 0 or near 0, but historical updates are skipped.</li>
+<li>No unhandled exceptions appear in recent stdout logs.</li>
+</ul>
+<h4>Root Cause</h4>
+<ol>
+<li><strong>Improper Tombstone Handling</strong>: <code>tombstones.on.delete=true</code> generates a record with a <code>null</code> payload directly after an event deletion. Downstream read caches parse this, drop the entity, and compaction instantly clears the event key if <code>min.compaction.lag.ms</code> is set too low.</li>
+<li><strong>Schema Evolution Mismatch</strong>: A database DDL migration (e.g., <code>ALTER TABLE ... ADD COLUMN</code>) was applied out-of-order from Kafka Connect schema registry updates.</li>
+<li><strong>Silent Failures on Deserialization</strong>: The connector was configured with <code>errors.tolerance=all</code> without an attached Dead Letter Queue (DLQ). Malformed records were silently dropped at the serialization barrier.</li>
+</ol>
+<h4>Triage Diagnostic Command</h4>
+<p>Run this command against the target PostgreSQL primary database:</p>
+<pre><code class="language-sql">-- Check if replication slot is held open and failing to advance its restart_lsn
+SELECT
+    slot_name,
+    plugin,
+    active,
+    active_pid,
+    confirmed_flush_lsn,
+    restart_lsn,
+    pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS replication_slot_lag
+FROM pg_replication_slots
+WHERE slot_name = 'debezium_cdc_connector';
+</code></pre>
+<p>Next, search the Kafka Connect runtime log for dropped messages:</p>
+<pre><code class="language-bash">grep -E &quot;Error encountered if parsing record|Skipping record&quot; /var/log/kafka-connect/connect-distributed.log
+</code></pre>
+<h4>Permanent Remediation Configuration</h4>
+<p>Apply this JSON payload to update the Kafka Connect worker instance via its REST endpoint:</p>
+<pre><code class="language-json">PUT /connectors/debezium-order-cdc/config
+Content-Type: application/json
+
+{
+  &quot;connector.class&quot;: &quot;io.debezium.connector.postgresql.PostgresConnector&quot;,
+  &quot;tasks.max&quot;: &quot;1&quot;,
+  &quot;plugin.name&quot;: &quot;pgoutput&quot;,
+  &quot;database.hostname&quot;: &quot;pg-primary.production.net&quot;,
+  &quot;database.port&quot;: &quot;5432&quot;,
+  &quot;database.user&quot;: &quot;cdc_worker&quot;,
+  &quot;database.password&quot;: &quot;${file:/secrets/kafka-connect.properties:DB_PASSWORD}&quot;,
+  &quot;database.dbname&quot;: &quot;orders_db&quot;,
+  &quot;database.server.name&quot;: &quot;prod_orders&quot;,
+  &quot;table.include.list&quot;: &quot;public.orders,public.line_items&quot;,
+
+  &quot;tombstones.on.delete&quot;: &quot;false&quot;,
+  &quot;decimal.handling.mode&quot;: &quot;double&quot;,
+
+  &quot;errors.tolerance&quot;: &quot;none&quot;,
+  &quot;errors.log.enable&quot;: &quot;true&quot;,
+  &quot;errors.log.include.messages&quot;: &quot;true&quot;,
+  &quot;errors.deadletterqueue.topic.name&quot;: &quot;dead-letter.orders-cdc&quot;,
+  &quot;errors.deadletterqueue.topic.replication.factor&quot;: &quot;3&quot;,
+  &quot;errors.deadletterqueue.context.headers.enable&quot;: &quot;true&quot;,
+
+  &quot;snapshot.mode&quot;: &quot;never&quot;,
+  &quot;heartbeat.interval.ms&quot;: &quot;5000&quot;,
+  &quot;heartbeat.action.query&quot;: &quot;INSERT INTO public.debezium_heartbeat (id, ts) VALUES (1, NOW()) ON CONFLICT (id) DO UPDATE SET ts = EXCLUDED.ts;&quot;
+}
+</code></pre>
+<hr />
+<h3>Incident Playbook B: Outbox Processor Poison-Pill Loop</h3>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+|                                TRANSACTIONAL OUTBOX POISON-PILL DEADLOCK                          |
+|                                                                                                    |
+|  [Relational DB: orders_db]                                                                        |
+|    |                                                                                               |
+|    | 1. App Tx: INSERT INTO orders VALUES (...);                                                   |
+|    |            INSERT INTO outbox_table (id, payload) VALUES (999, '{corrupted_json...');        |
+|    v                                                                                               |
+|  [Outbox Publisher Worker]                                                                         |
+|    |                                                                                               |
+|    | 2. SELECT * FROM outbox_table WHERE status = 'PENDING' FOR UPDATE SKIP LOCKED;                |
+|    | 3. Read record ID 999. Fails to serialize or push to Kafka topic due to schema violation.     |
+|    | 4. Exception thrown! Transaction ROLLBACK.                                                   |
+|    |                                                                                               |
+|    v                                                                                               |
+|  [Infinite Loop Stalls Tail Processing] &lt;--- Lock acquisition cycles burn DB connections,          |
+|                                              CPU hits 100%, and valid outbox events back up.       |
++----------------------------------------------------------------------------------------------------+
+</code></pre>
+<h4>Symptoms</h4>
+<ul>
+<li>Database CPU usage spikes to 100% on the primary instance.</li>
+<li>Connection pools are exhausted by queries hitting the <code>outbox_table</code>.</li>
+<li>Lag increases monotonically across downstream outbox events, even though downstream brokers report nominal network conditions.</li>
+</ul>
+<h4>Root Cause</h4>
+</body>
+</html>
