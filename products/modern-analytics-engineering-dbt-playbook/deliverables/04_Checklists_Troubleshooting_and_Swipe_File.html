@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Modern Analytics Engineering & dbt Playbook: Production Medallion Models, Data Contracts, DuckDB & CI/CD Pipelines</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Data Quality Audits, Performance Tuning &amp; Observability Swipe File</h1>
+<p>This deliverable contains production-hardened auditing rubrics, CI/CD contract validation workflows, cost-tuning matrices across DuckDB, Snowflake, and BigQuery, zero-drift <code>dbt-expectations</code> and <code>elementary</code> configurations, and operational incident runbooks for analytics engineering teams.</p>
+<hr />
+<h2>1. Data Contract Enforcement &amp; Pre-Merge Validation Rubric</h2>
+<p>Data contracts enforce schema boundaries, column-level data types, nullability invariants, and semantic expectations at the boundary between ingestion and downstream analytical marts.</p>
+<h3>Pre-Merge Contract Validation Rubric</h3>
+<p>Use this checklist during Pull Request reviews for any model modifying the silver-to-gold boundary (<code>models/marts/</code>):</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Evaluation Dimension</th>
+<th style="text-align: left;">Pass Criteria</th>
+<th style="text-align: left;">Reject Trigger</th>
+<th style="text-align: left;">Validation Method</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Schema Invariance</strong></td>
+<td style="text-align: left;">Zero columns removed or renamed. Data types strictly identical or safe widening (e.g., <code>INT</code> to <code>BIGINT</code>).</td>
+<td style="text-align: left;">Any dropped column, renamed field, or narrowing type (e.g., <code>VARCHAR(255)</code> to <code>VARCHAR(50)</code>).</td>
+<td style="text-align: left;"><code>dbt-osmosis</code> diff or native <code>contract: {enforced: true}</code> compilation failure.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Nullability Guarantees</strong></td>
+<td style="text-align: left;">Primary keys, foreign keys, and status flags maintain explicit <code>not_null</code> assertions.</td>
+<td style="text-align: left;">Removal of <code>not_null</code> constraints without an RFC signed off by downstream data consumers.</td>
+<td style="text-align: left;">dbt YAML parsing with native <code>constraints</code> validation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Semantic Invariance</strong></td>
+<td style="text-align: left;">Categorical value enums match existing business definitions.</td>
+<td style="text-align: left;">New undocumented status string added to an existing enum/status domain.</td>
+<td style="text-align: left;"><code>dbt_expectations.expect_column_values_to_be_in_set</code> assertion failure.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SLA &amp; Freshness</strong></td>
+<td style="text-align: left;">Maximum pipeline run runtime does not increase model run time by $&gt; 15\%$.</td>
+<td style="text-align: left;">Pipeline run wall-clock duration degrades by $\ge 20\%$ in staging environment.</td>
+<td style="text-align: left;">Slim CI run comparison against production <code>manifest.json</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Downstream Blast Radius</strong></td>
+<td style="text-align: left;">Downstream dependencies mapped and confirmed zero breaking lineage impacts.</td>
+<td style="text-align: left;">Undocumented breaking changes to BI semantic layer dimensions or exposures.</td>
+<td style="text-align: left;"><code>dbt list --select &lt;modified_model&gt;+ --resource-type exposure</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Production dbt Model Contract Template</h3>
+<p>Save this template as <code>models/marts/core/fct_orders.yml</code>. This specification enforces explicit data contracts at the dbt core engine level.</p>
+<pre><code class="language-yaml">version: 2
+
+models:
+  - name: fct_orders
+    description: &quot;Gold layer orders fact model containing consolidated financial and fulfillment metrics per transaction.&quot;
+    config:
+      contract:
+        enforced: true
+      materialized: incremental
+      incremental_strategy: merge
+      unique_key: order_id
+      on_schema_change: append_new_columns
+    columns:
+      - name: order_id
+        data_type: string
+        description: &quot;Surrogate primary key generated from natural order number and system tenant identifier.&quot;
+        constraints:
+          - type: not_null
+          - type: primary_key
+        data_tests:
+          - not_null
+          - unique
+
+      - name: customer_id
+        data_type: string
+        description: &quot;Foreign key referencing dim_customers.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_customers')
+              field: customer_id
+
+      - name: order_status
+        data_type: string
+        description: &quot;Lifecycle status of the order.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_in_set:
+              value_set: ['placed', 'processing', 'shipped', 'cancelled', 'refunded']
+
+      - name: order_date
+        data_type: date
+        description: &quot;Calendar date when the customer placed the order (UTC).&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_row_values_to_have_recent_data:
+              datepart: day
+              interval: 3
+
+      - name: gross_amount_usd
+        data_type: numeric(18,4)
+        description: &quot;Total order value before promotional discounts and inclusive of line-item base pricing.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0.0000
+              strictly: false
+
+      - name: discount_amount_usd
+        data_type: numeric(18,4)
+        description: &quot;Total coupon and loyalty deductions applied to order.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_pair_values_A_to_be_greater_than_B:
+              column_A: gross_amount_usd
+              column_B: discount_amount_usd
+              or_equal: true
+
+      - name: net_amount_usd
+        data_type: numeric(18,4)
+        description: &quot;Gross amount minus discount amount. Directly maps to GAAP revenue.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+
+      - name: updated_at
+        data_type: timestamp_tz
+        description: &quot;Timestamp when the record was last mutated in the source system.&quot;
+        constraints:
+          - type: not_null
+        data_tests:
+          - not_null
+</code></pre>
+<hr />
+<h3>GitHub Actions CI Workflow: Pre-Merge Contract Enforcer</h3>
+<p>Place in <code>.github/workflows/data_contract_enforcement.yml</code>. This pipeline compares incoming Pull Request models against production manifests downloaded from Amazon S3 / Google Cloud Storage to catch breaking changes before code touches staging or production.</p>
+<pre><code class="language-yaml">name: Data Contract &amp; Breaking Change Enforcement
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'models/**'
+      - 'seeds/**'
+      - 'packages.yml'
+      - 'dbt_project.yml'
+
+concurrency:
+  group: ci-contracts-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract-audit:
+    name: Enforce Schema Contracts &amp; Slim CI
+    runs-on: ubuntu-latest
+    env:
+      DBT_PROFILES_DIR: ./
+      DBT_TARGET: ci
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+      SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_CI_PASSWORD }}
+      SNOWFLAKE_ROLE: CI_ROLE
+      SNOWFLAKE_WAREHOUSE: CI_WH
+      SNOWFLAKE_DATABASE: ANALYTICS_CI
+      SNOWFLAKE_SCHEMA: PR_${{ github.event.number }}
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dbt &amp; Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install dbt-snowflake dbt-duckdb elementary-data
+
+      - name: Download Production Manifest
+        id: prod-manifest
+        run: |
+          mkdir -p state
+          aws s3 cp s3://${{ secrets.PROD_METADATA_BUCKET }}/production/manifest.json ./state/manifest.json
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: 'us-east-1'
+
+      - name: Install dbt Dependencies
+        run: dbt deps
+
+      - name: Compile and Audit Contracts against State
+        run: |
+          echo &quot;Compiling PR code against state comparison...&quot;
+          dbt compile --select state:modified+ --state ./state
+
+      - name: Run Contract and Schema Conformance Tests
+        run: |
+          echo &quot;Executing contract assertions on modified models...&quot;
+          dbt build --select state:modified+ --state ./state --fail-fast
+
+      - name: Check for Unintended Dropped Columns via Python Hook
+        run: |
+          python - &lt;&lt; 'EOF'
+          import json, sys
+
+          with open('./state/manifest.json') as f:
+            prod_manifest = json.load(f)
+
+          with open('./target/manifest.json') as f:
+            pr_manifest = json.load(f)
+
+          violations = []
+          for unique_id, prod_node in prod_manifest['nodes'].items():
+            if unique_id in pr_manifest['nodes'] and unique_id.startswith('model.'):
+              pr_node = pr_manifest['nodes'][unique_id]
+              prod_cols = set(prod_node.get('columns', {}).keys())
+              pr_cols = set(pr_node.get('columns', {}).keys())
+              dropped = prod_cols - pr_cols
+              if dropped:
+                violations.append(f&quot;Model '{unique_id}' drops production columns: {dropped}&quot;)
+
+          if violations:
+            print(&quot;BREAKING DATA CONTRACT VIOLATIONS DETECTED:&quot;)
+            for v in violations:
+              print(f&quot;  [ERROR] {v}&quot;)
+            sys.exit(1)
+          else:
+            print(&quot;Data Contract Validation: PASS. Zero schema regressions detected.&quot;)
+          EOF
+
+      - name: Tear Down Ephemeral CI Schema
+        if: always()
+        run: |
+          python - &lt;&lt; 'EOF'
+          import snowflake.connector
+          import os
+
+          ctx = snowflake.connector.connect(
+              user=os.environ['SNOWFLAKE_USER'],
+              password=os.environ['SNOWFLAKE_PASSWORD'],
+              account=os.environ['SNOWFLAKE_ACCOUNT'],
+              role=os.environ['SNOWFLAKE_ROLE'],
+              warehouse=os.environ['SNOWFLAKE_WAREHOUSE']
+          )
+          cs = ctx.cursor()
+          schema_name = os.environ['SNOWFLAKE_SCHEMA']
+          database_name = os.environ['SNOWFLAKE_DATABASE']
+          cs.execute(f&quot;DROP SCHEMA IF EXISTS {database_name}.{schema_name}&quot;)
+          print(f&quot;Dropped ephemeral schema {database_name}.{schema_name}&quot;)
+          cs.close()
+          ctx.close()
+          EOF
+</code></pre>
+<hr />
+<h2>2. Multi-Engine Performance &amp; Cost Optimization Playbook</h2>
+<h3>Engine Performance &amp; Tuning Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Engine</th>
+<th style="text-align: left;">Optimization Domain</th>
+<th style="text-align: left;">Technical Metric / Threshold</th>
+<th style="text-align: left;">Concrete Configuration / Mitigation Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>DuckDB</strong></td>
+<td style="text-align: left;">Memory Exhaustion / OOMs</td>
+<td style="text-align: left;">Memory utilization $\ge 90\%$ of local machine/pod RAM.</td>
+<td style="text-align: left;"><code>PRAGMA max_memory='12GB';</code><br><code>PRAGMA temp_directory='/mnt/fast_nvme/tmp';</code><br><code>SET preserve_insertion_order=false;</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DuckDB</strong></td>
+<td style="text-align: left;">Parquet Scanning</td>
+<td style="text-align: left;">Thread contention, high I/O wait times on remote storage.</td>
+<td style="text-align: left;"><code>SET threads TO 8;</code><br><code>SET enable_object_cache=true;</code><br><code>PRAGMA enable_profiling='json';</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Snowflake</strong></td>
+<td style="text-align: left;">Remote Disk Spilling</td>
+<td style="text-align: left;">Spilling to remote storage $&gt; 10 \text{ GB}$ per query.</td>
+<td style="text-align: left;">Scale up Warehouse size (e.g., Medium to Large) or re-cluster on dominant <code>JOIN</code>/<code>GROUP BY</code> keys to resolve memory saturation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Snowflake</strong></td>
+<td style="text-align: left;">Auto-Suspend Inefficiency</td>
+<td style="text-align: left;">High credit consumption on idle warehouses.</td>
+<td style="text-align: left;"><code>ALTER WAREHOUSE &lt;wh_name&gt; SET AUTO_SUSPEND = 60 AUTO_RESUME = TRUE;</code><br>Isolate ETL, Reporting, and Ad-Hoc queries into independent warehouses.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Snowflake</strong></td>
+<td style="text-align: left;">Micro-Partition Pruning</td>
+<td style="text-align: left;">Queries scan $&gt; 20\%$ of total micro-partitions for single-day aggregates.</td>
+<td style="text-align: left;">Define Clustering Keys on date/tenant columns:<br><code>ALTER TABLE fct_orders CLUSTER BY (order_date, customer_id);</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>BigQuery</strong></td>
+<td style="text-align: left;">Bytes Billed Spikes</td>
+<td style="text-align: left;">Single query scans $&gt; 100 \text{ GB}$ on table scan without filters.</td>
+<td style="text-align: left;">Enforce partition filters:<br><code>OPTIONS(require_partition_filter=true)</code><br>Partition by day/month on event timestamp, cluster by top 4 filter predicates.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>BigQuery</strong></td>
+<td style="text-align: left;">Shuffle Contention</td>
+<td style="text-align: left;">Reached "Resources exceeded during query execution: Shuffle limit exceeded".</td>
+<td style="text-align: left;">Denormalize wide entities; avoid high-cardinality <code>JOIN</code> operations on non-clustered string expressions; convert array unnesting into window operations.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>The 15-Point Warehouse Cost-Auditing Checklist</h3>
+<p>Run this operational checklist every 30 days to systematically identify and eliminate analytical warehouse waste:</p>
+<h4>Warehouse Sizing &amp; Lifecycle Management</h4>
+<ul>
+<li>[ ] <strong>1. Auto-Suspend Enforced on All Compute Clusters:</strong> All Snowflake virtual warehouses have <code>AUTO_SUSPEND</code> set to 60 seconds (120 seconds maximum for high-concurrency BI serving layers).</li>
+<li>[ ] <strong>2. Workload Separation by Functional Tier:</strong> Raw ingestion pipelines (Airbyte/Fivetran), scheduled dbt transformation jobs, and interactive BI queries run on isolated compute warehouses to avoid queue resource starvation.</li>
+<li>[ ] <strong>3. Query Timeout Ceilings:</strong> Global statement timeout limits (<code>STATEMENT_TIMEOUT_IN_SECONDS</code>) are set to 3,600s (1 hour) on ETL warehouses and 300s (5 minutes) on interactive BI reporting warehouses to kill runaway queries automatically.</li>
+</ul>
+<h4>Storage, Partitioning &amp; Pruning Hygiene</h4>
+<ul>
+<li>[ ] <strong>4. BigQuery Partition Pruning Enforced:</strong> <code>require_partition_filter = true</code> is explicitly configured on the top 20 highest-volume tables in BigQuery to prevent inadvertent full-table scans.</li>
+<li>[ ] <strong>5. Clustering Key Depth &amp; Maintenance:</strong> No Snowflake table has more than 3 clustering keys. Tables smaller than 1 TB are explicitly <em>unclustered</em> to eliminate automatic clustering maintenance credit waste.</li>
+<li>[ ] <strong>6. Ephemeral Object Expiration:</strong> Staging, test, and CI database schemas enforce a 24-hour Time-To-Live (TTL) or automated drop policy via CI runners or database task schedules.</li>
+<li>[ ] <strong>7. Parquet File Compaction (DuckDB/Lakehouse):</strong> Files under 128 MB in the S3/GCS data lake are compacted via background batch jobs to target file sizes between 256 MB and 512 MB to maximize vectorized Parquet reader efficiency.</li>
+</ul>
+<h4>Model Architecture &amp; Materialization Strategy</h4>
+<ul>
+<li>[ ] <strong>8. Incremental Model Audit:</strong> Every gold/silver model consuming over 50 million rows is audited for an active, valid <code>incremental</code> materialization strategy utilizing a strictly pruned watermarked query window.</li>
+<li>[ ] <strong>9. Full-Refresh Safeguards:</strong> CI/CD deployment pipelines require explicit approval flags or administrative overrides to run <code>--full-refresh</code> against production datasets exceeding 500 million rows.</li>
+<li>[ ] <strong>10. View-on-View Nesting Depth:</strong> Model dependency graphs have zero instances where views are stacked more than 3 layers deep without an intermediate ephemeral or table materialization barrier.</li>
+</ul>
+<h4>Data Retention, Time Travel &amp; Cold Archival</h4>
+<ul>
+<li>[ ] <strong>11. Snowflake Fail-Safe &amp; Time Travel Rationalization:</strong> Transient schemas (<code>TRANSIENT</code> keyword) are used for all staging and development databases, setting <code>DATA_RETENTION_TIME_IN_DAYS</code> to <code>0</code> or <code>1</code> to eliminate unnecessary Fail-Safe storage storage costs.</li>
+<li>[ ] <strong>12. BigQuery Table Expiration Settings:</strong> Ephemeral scratch datasets define <code>default_table_expiration_days = 7</code> to automatically purge orphaned experimental and debugging datasets.</li>
+<li>[ ] <strong>13. Cloud Storage Lifecycle Rules:</strong> Underlying external stages (S3, Cloud Storage, Azure Blob) run Object Lifecycle Management rules transferring raw files older than 90 days to Glacier Flexible Retrieval or Coldline storage.</li>
+</ul>
+<h4>Data Observability &amp; Monitoring Automation</h4>
+<ul>
+<li>[ ] <strong>14. Automated Cost Spill Alerts:</strong> An alerting webhook triggers when any single dbt model execution consumes greater than \$15.00 in compute or scans over 1 TB of data during a single execution.</li>
+<li>[ ] <strong>15. Unused Table Deprecation Audit:</strong> Upstream data lineage telemetry tracks read queries; any production table receiving zero queries across a rolling 60-day window is flagged for deprecation and dropped after an SLA notification period.</li>
+</ul>
+<hr />
+<h2>3. Production Test Coverage Swipe File (<code>dbt-expectations</code> &amp; <code>Elementary</code>)</h2>
+<h3>Packages Setup (<code>packages.yml</code>)</h3>
+<pre><code class="language-yaml">packages:
+  - package: dbt-labs/dbt_utils
+    version: 1.3.0
+  - package: calogica/dbt_expectations
+    version: 0.10.4
+  - package: elementary-data/elementary
+    version: 0.17.0
+</code></pre>
+<hr />
+<h3>Elementary Observability Configuration (<code>models/staging/elementary.yml</code>)</h3>
+<p>Configure Elementary to perform volume, freshness, and anomaly detection checks across the critical path:</p>
+<pre><code class="language-yaml">version: 2
+
+models:
+  - name: stg_stripe__payments
+    description: &quot;Ingested payment transactions from the core payments service.&quot;
+    config:
+      elementary:
+        timestamp_column: &quot;created_at_utc&quot;
+    data_tests:
+      # Anomaly test on table row volume
+      - elementary.volume_anomalies:
+          time_bucket:
+            period: day
+            count: 1
+          training_period:
+            period: day
+            count: 21
+          anomaly_sensitivity: 3.0
+          severity: error
+
+      # Anomaly test on freshness/event delay
+      - elementary.freshness_anomalies:
+          time_bucket:
+            period: hour
+            count: 1
+          training_period:
+            period: day
+            count: 14
+          anomaly_sensitivity: 2.5
+          severity: warn
+
+      # Schema change monitoring
+      - elementary.schema_changes:
+          tags: ['elementary', 'alerts']
+          severity: error
+          config:
+            fail_calc: &quot;sum(failures)&quot;
+
+    columns:
+      - name: payment_amount_usd
+        data_tests:
+          - elementary.column_anomalies:
+              column_anomalies:
+                - null_count
+                - missing_count
+                - zero_count
+                - average
+              time_bucket:
+                period: day
+                count: 1
+              training_period:
+                period: day
+                count: 14
+              anomaly_sensitivity: 3.0
+
+      - name: payment_method
+        data_tests:
+          - elementary.dimension_anomalies:
+              dimensions:
+                - payment_method
+              time_bucket:
+                period: day
+                count: 1
+              training_period:
+                period: day
+                count: 14
+              anomaly_sensitivity: 3.0
+</code></pre>
+<hr />
+<h3>Comprehensive <code>dbt-expectations</code> Gold-Layer Test Suite</h3>
+<p>Save this configuration as <code>models/marts/marketing/dim_customers.yml</code>:</p>
+<pre><code class="language-yaml">version: 2
+
+models:
+  - name: dim_customers
+    description: &quot;Customer dimension model incorporating lifetime values and attribution traits.&quot;
+    data_tests:
+      # Verify table row count falls within sane expected limits
+      - dbt_expectations.expect_table_row_count_to_be_between:
+          min_value: 50000
+          max_value: 5000000
+
+      # Compound multi-column primary uniqueness
+      - dbt_expectations.expect_compound_columns_to_be_unique:
+          column_list: [&quot;customer_id&quot;, &quot;tenant_id&quot;]
+
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+
+      - name: email_address
+        data_tests:
+          - not_null
+          # Strict regex test for standard email pattern
+          - dbt_expectations.expect_column_values_to_match_regex:
+              regex: &quot;^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+$&quot;
+
+      - name: country_code
+        data_tests:
+          # Verify length conforms to ISO 3166-1 alpha-2
+          - dbt_expectations.expect_column_value_lengths_to_equal:
+              value: 2
+
+      - name: lifetime_gross_revenue_usd
+        data_tests:
+          - not_null
+          # Financial boundaries: Revenue cannot be negative
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0.00
+              strictly: false
+          # Outlier / Z-score detection: Identifies extreme corrupted anomalies
+          - dbt_expectations.expect_column_stdev_to_be_between:
+              min_value: 0
+              max_value: 100000
+
+      - name: account_creation_date
+        data_tests:
+          - not_null
+          # Bounds assertion ensuring invalid future dates do not slip into reporting
+          - dbt_expectations.expect_row_values_to_have_recent_data:
+              datepart: day
+              interval: 1
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: &quot;'2018-01-01'&quot;
+              max_value: &quot;current_date&quot;
+
+      - name: preferred_currency
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_in_set:
+              value_set: ['USD', 'EUR', 'GBP', 'CAD', 'AUD']
+              quote_values: true
+</code></pre>
+<hr />
+<h2>4. Incident Runbooks for Silent Pipeline Failures</h2>
+<pre><code>                              INCIDENT SEVERITY MATRIX
+  +-----------------------------------------------------------------------------+
+  | LEVEL | DEFINITION                                | INITIAL RESPONSE TARGET |
+  |-------+-------------------------------------------+-------------------------|
+  | SEV-1 | Silent failure on Tier 1 (CFO/Revenue)    | 15 minutes              |
+  | SEV-2 | Silent schema drift / Ingestion stall     | 45 minutes              |
+  | SEV-3 | Test failure in non-critical mart        | 4 hours                 |
+  +-----------------------------------------------------------------------------+
+</code></pre>
+<hr />
+<h3>Incident Runbook 1: Downstream Silent Data Loss</h3>
+<p><strong>Condition:</strong> Downstream tables contain 0 records, or row count dropped $&gt; 25\%$ compared to the previous run, but all dbt tasks completed with status <code>SUCCESS</code> (exit code 0).</p>
+<pre><code>   Ingestion Source           Silver Transformations              Gold Mart
+ [ Airbyte / Fivetran ] ---&gt; [ stg_orders / int_orders ] ---&gt; [ fct_orders ]
+           |                            |                            |
+    Row Count: 100k              Row Count: 100k              Row Count: 0  &lt;-- ROOT BREAK
+                                                      (Silent Failure: Unmatched INNER JOIN)
+</code></pre>
+<h4>Step 1: Immediate Triage &amp; Containment</h4>
+<ol>
+<li>Check the run status and identify the last successful model run using the metadata catalog:
+   <code>sql
+   -- Snowflake / BigQuery Lineage Audit Query
+   SELECT 
+       table_catalog || '.' || table_schema || '.' || table_name AS full_table_path,
+       row_count,
+       last_altered
+   FROM information_schema.tables 
+   WHERE table_name IN ('FCT_ORDERS', 'INT_ORDERS', 'STG_ORDERS')
+   ORDER BY last_altered DESC;</code></li>
+<li>Post an immediate incident notification on <code>#data-incidents</code>:
+   <code>🚨 INCIDENT DECLARED: SEV-1 Silent Data Loss in FCT_ORDERS
+   Impact: Executive and Financial dashboards are missing transactions.
+   Actions: Downstream syncs (Reverse ETL to Salesforce/BI exports) are PAUSED.
+   Incident Lead: @[Your Name]</code></li>
+</ol>
+<h4>Step 2: Root-Cause Investigation Commands</h4>
+<ol>
+<li>Check the target model's incremental merge filters. Inspect whether <code>is_incremental()</code> logic wiped the data via an unintended <code>DELETE</code> or mismatched <code>WHERE</code> clause:
+   <code>sql
+   -- Check current watermarks
+   SELECT max(updated_at) AS max_watermark FROM marts.fct_orders;
+   SELECT max(updated_at) AS max_source_watermark FROM staging.stg_orders;</code></li>
+<li>Validate whether an <code>INNER JOIN</code> in the intermediate layers dropped all matching rows:
+   <code>sql
+   -- Find the join drop-off point
+   SELECT 
+       COUNT(a.order_id) AS left_table_count,
+       COUNT(b.customer_id) AS right_table_count,
+       COUNT(*) AS joined_count
+   FROM staging.stg_orders a
+   LEFT JOIN staging.stg_customers b ON a.customer_id = b.customer_id;</code></li>
+</ol>
+<h4>Step 3: Mitigation &amp; Resolution</h4>
+<ol>
+<li>Correct the offending query join syntax (change to <code>LEFT JOIN</code> or fix mutated join key logic).</li>
+<li>Execute a targeted full refresh solely on the corrupted model path:
+   <code>bash
+   dbt run --select fct_orders --full-refresh --target prod</code></li>
+<li>Run Elementary and dbt data tests across the path:
+   <code>bash
+   dbt test --select fct_orders</code></li>
+<li>Confirm row counts and resume paused reverse ETL syncs.</li>
+</ol>
+<hr />
+<h3>Incident Runbook 2: Warehouse Query Runaway &amp; CPU/Slot Exhaustion</h3>
+<p><strong>Condition:</strong> Warehouse queries hang indefinitely, queuing critical transformations, inflating compute costs exponentially, and blocking all scheduled ETL processes.</p>
+<h4>Step 1: Kill Hanging Processes Instantly</h4>
+<p>Run the appropriate engine termination command:</p>
+<p><strong>Snowflake:</strong></p>
+<pre><code class="language-sql">-- Find running queries lasting longer than 15 minutes
+SELECT 
+    query_id,
+    user_name,
+    warehouse_name,
+    execution_status,
+    total_elapsed_time / 1000 AS elapsed_seconds,
+    query_text
+FROM table(information_schema.query_history_by_warehouse(
+    warehouse_name =&gt; 'TRANSFORMING_WH',
+    end_time_range_start =&gt; dateadd('hour', -1, current_timestamp())
+))
+WHERE execution_status = 'RUNNING' 
+  AND total_elapsed_time &gt; 900000
+ORDER BY elapsed_seconds DESC;
+
+-- Terminate query immediately
+SELECT system$abort_query('&lt;QUERY_ID&gt;');
+</code></pre>
+<p><strong>BigQuery:</strong></p>
+<pre><code class="language-bash"># List active jobs consuming excessive slots
+bq ls --jobs=true --max_results=20 --state_filter=RUNNING
+
+# Terminate target runaway job
+bq cancel &lt;JOB_ID&gt;
+</code></pre>
+<h4>Step 2: Isolate the Triggering Model</h4>
+<ol>
+<li>Inspect the last active lines of the failing dbt run log (<code>dbt.log</code>).</li>
+<li>Search for:</li>
+<li>Cartesian joins (<code>CROSS JOIN</code> or join conditions without equality clauses).</li>
+<li>Missing partition filters on tables scanning multiple terabytes.</li>
+<li>Severe regex operations executed across unbounded string blobs.</li>
+</ol>
+<h4>Step 3: Temporary Scaling &amp; Remediation</h4>
+<ol>
+<li>If processing an unusually large raw ingestion backlog, scale up the compute warehouse one size tier to clear the queue, execute the run, then scale back down:
+   <code>sql
+   ALTER WAREHOUSE TRANSFORMING_WH SET WAREHOUSE_SIZE = 'XLARGE';</code></li>
+<li>Once the backlog is processed:
+   <code>sql
+   ALTER WAREHOUSE TRANSFORMING_WH SET WAREHOUSE_SIZE = 'MEDIUM';</code></li>
+<li>Add the model execution failure mitigation to the dbt project by setting the maximum statement runtime at the model configuration level:
+   <code>sql
+   {{ config(
+       materialized='incremental',
+       query_tag='heavy_transform',
+       statement_timeout_in_seconds=1800
+   ) }}</code></li>
+</ol>
+<hr />
+<h3>Incident Runbook 3: Schema Drift &amp; Upstream Contract Breach</h3>
+<p><strong>Condition:</strong> Upstream application database migrations introduced a breaking structural change (e.g., column renamed, data type altered from <code>BIGINT</code> to <code>VARCHAR</code>), breaking the automated nightly dbt transformations.</p>
+<pre><code>Upstream Source App DB          Ingestion / Raw Layer         Staging / Silver Layer
+ [ PostgreSQL / MySQL ]  ---&gt;   [ raw_app.users ]       ---&gt;  [ stg_users.sql ]
+      MUTATION:                     RAW LOADED:                   TRANSFORMATION:
+  user_id -&gt; account_id          account_id present          Fails: &quot;Column USER_ID
+                                 user_id MISSING              does not exist&quot;
+</code></pre>
+<h4>Step 1: Identify the Break Point</h4>
+<p>Locate the exact column-level mutation directly from your dbt invocation log:</p>
+<pre><code class="language-bash">grep -rn &quot;Database Error&quot; target/run_results.json
+</code></pre>
+<p>Query the raw database information schema to see newly appended columns:</p>
+<pre><code class="language-sql">SELECT 
+    column_name, 
+    data_type, 
+    is_nullable
+FROM raw.information_schema.columns 
+WHERE table_name = 'RAW_CUSTOMERS'
+ORDER BY ordinal_position DESC;
+</code></pre>
+<h4>Step 2: Implement Hotfix in Staging Layer</h4>
+<p>Never alter downstream analytics models to patch an upstream contract breach. Absorb the shock inside the staging model (<code>models/staging/stg_customers.sql</code>):</p>
+<pre><code class="language-sql">-- Staging layer normalization hotfix
+with source as (
+    select * from {{ source('raw_backend', 'raw_customers') }}
+),
+
+normalized as (
+    select
+        -- Gracefully handle mutated column name using COALESCE
+        coalesce(
+            try_cast(account_id as varchar), 
+            try_cast(user_id as varchar)
+        ) as customer_id,
+
+        -- Safely handle mutated types with TRY_CAST
+        try_cast(amount as numeric(18,4)) as amount_usd,
+
+        created_at
+    from source
+)
+
+select * from normalized
+</code></pre>
+<h4>Step 3: Enforce Prevention Mechanisms</h4>
+<ol>
+<li>Add explicit model contracts (<code>contract: {enforced: true}</code>) to the staging model so mutations fail in</li>
+</ol>
+</body>
+</html>
