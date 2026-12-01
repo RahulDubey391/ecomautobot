@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Iceberg & Lakehouse Architecture Handbook: Production PySpark, Catalogs, Compaction & ACID Operations</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<p>This module provides fully realized, production-hardened configurations, templates, Docker stacks, and operational migration scripts for Apache Iceberg. Every template in this section is designed to be copied directly into your infrastructure repositories, CI/CD pipelines, or runtime environments without architectural modification.</p>
+<hr />
+<h2>1. Local Lakehouse Sandbox: Docker Compose Stack</h2>
+<p>The following <code>docker-compose.yml</code> provisions an isolated ACID lakehouse environment containing:
+- <strong>MinIO</strong>: S3-compatible object storage with pre-created warehouse buckets.
+- <strong>Project Nessie</strong>: Transactional, Git-like Iceberg REST-compatible catalog running on port <code>19120</code>.
+- <strong>Apache Spark 3.5.1</strong>: Standalone PySpark environment with Apache Iceberg Spark Runtime, Nessie client extensions, AWS SDKs, and S3 FileIO dependencies pre-installed.
+- <strong>MinIO Provisioner</strong>: Ephemeral initialization container to configure storage buckets and access policies.</p>
+<pre><code class="language-yaml">version: &quot;3.8&quot;
+
+networks:
+  lakehouse-net:
+    driver: bridge
+
+volumes:
+  minio_data:
+  spark_warehouse:
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-05-10T01-41-38Z
+    container_name: lakehouse-minio
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password123
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    networks:
+      - lakehouse-net
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address &quot;:9001&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;mc&quot;, &quot;ready&quot;, &quot;local&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-05-09T17-04-24Z
+    container_name: lakehouse-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - lakehouse-net
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      /usr/bin/mc alias set local http://minio:9000 admin password123;
+      /usr/bin/mc mb --ignore-existing local/lakehouse;
+      /usr/bin/mc anonymous set public local/lakehouse;
+      exit 0;
+      &quot;
+
+  catalog:
+    image: projectnessie/nessie:0.82.0
+    container_name: lakehouse-catalog
+    ports:
+      - &quot;19120:19120&quot;
+    networks:
+      - lakehouse-net
+    environment:
+      - QUARKUS_HTTP_PORT=19120
+      - NESSIE_VERSION_STORE_TYPE=IN_MEMORY
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;curl -f http://localhost:19120/api/v2/config || exit 1&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  spark-iceberg:
+    image: tabulario/spark-iceberg:3.5.1_1.5.0
+    container_name: lakehouse-spark
+    depends_on:
+      catalog:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - lakehouse-net
+    environment:
+      - SPARK_CLASSPATH=/opt/spark/jars/*
+      - AWS_ACCESS_KEY_ID=admin
+      - AWS_SECRET_ACCESS_KEY=password123
+      - AWS_REGION=us-east-1
+    ports:
+      - &quot;8888:8888&quot;
+      - &quot;8080:8080&quot;
+      - &quot;4040:4040&quot;
+    volumes:
+      - spark_warehouse:/home/iceberg/warehouse
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token='' --NotebookApp.password=''
+      &quot;
+</code></pre>
+<p>To run this stack:</p>
+<pre><code class="language-bash">docker compose up -d
+</code></pre>
+<p>Access the Jupyter interface at <code>http://localhost:8888</code>, MinIO Console at <code>http://localhost:9001</code> (Credentials: <code>admin</code>/<code>password123</code>), and Nessie API at <code>http://localhost:19120/api/v2/config</code>.</p>
+<hr />
+<h2>2. Production PySpark Session Configuration Templates</h2>
+<p>Below are four enterprise catalog configurations for PySpark sessions using the Iceberg 1.4.x - 1.5.x engine.</p>
+<h3>Configuration Matrix Overview</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Target Catalog System</th>
+<th style="text-align: left;">Catalog Implementation Class</th>
+<th style="text-align: left;">Required Bundles / Artifacts</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Nessie Catalog (REST)</strong></td>
+<td style="text-align: left;"><code>org.apache.iceberg.spark.SparkCatalog</code></td>
+<td style="text-align: left;"><code>iceberg-spark-runtime-3.5_2.12</code>, <code>nessie-spark-extensions-3.5_2.12</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>AWS Glue Catalog</strong></td>
+<td style="text-align: left;"><code>org.apache.iceberg.spark.SparkCatalog</code></td>
+<td style="text-align: left;"><code>iceberg-spark-runtime-3.5_2.12</code>, <code>iceberg-aws-bundle</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Iceberg REST Catalog</strong></td>
+<td style="text-align: left;"><code>org.apache.iceberg.spark.SparkCatalog</code></td>
+<td style="text-align: left;"><code>iceberg-spark-runtime-3.5_2.12</code>, <code>iceberg-aws-bundle</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Hive Metastore (HMS)</strong></td>
+<td style="text-align: left;"><code>org.apache.iceberg.spark.SparkCatalog</code></td>
+<td style="text-align: left;"><code>iceberg-spark-runtime-3.5_2.12</code>, <code>hive-metastore</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Profile 1: Nessie REST Catalog + MinIO / S3</h3>
+<p>Use this pattern for environments requiring zero-copy branching, tag-based releases, and multi-table ACID transactions.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName(&quot;Iceberg-Nessie-Local&quot;) \
+    .master(&quot;local[*]&quot;) \
+    .config(&quot;spark.jars.packages&quot;, 
+            &quot;org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.0,&quot;
+            &quot;org.projectnessie.nessie-integrations:nessie-spark-extensions-3.5_2.12:0.82.0,&quot;
+            &quot;org.apache.iceberg:iceberg-aws-bundle:1.5.0&quot;) \
+    .config(&quot;spark.sql.extensions&quot;, 
+            &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions,&quot;
+            &quot;org.projectnessie.spark.extensions.NessieSparkSessionExtensions&quot;) \
+    .config(&quot;spark.sql.catalog.nessie&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.uri&quot;, &quot;http://catalog:19120/api/v2&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.ref&quot;, &quot;main&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.catalog-impl&quot;, &quot;org.apache.iceberg.nessie.NessieCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.warehouse&quot;, &quot;s3://lakehouse/warehouse&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.io-impl&quot;, &quot;org.apache.iceberg.aws.s3.S3FileIO&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.s3.endpoint&quot;, &quot;http://minio:9000&quot;) \
+    .config(&quot;spark.sql.catalog.nessie.s3.path-style-access&quot;, &quot;true&quot;) \
+    .config(&quot;spark.sql.defaultCatalog&quot;, &quot;nessie&quot;) \
+    .getOrCreate()
+</code></pre>
+<hr />
+<h3>Profile 2: AWS Glue Catalog + Amazon S3 + S3FileIO</h3>
+<p>This profile is hardened for Amazon EMR, EKS, and EC2 Spark deployments utilizing AWS IAM authentication.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName(&quot;Iceberg-Production-Glue&quot;) \
+    .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.catalog-impl&quot;, &quot;org.apache.iceberg.aws.glue.GlueCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.warehouse&quot;, &quot;s3://production-enterprise-lakehouse-data/warehouse/&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.io-impl&quot;, &quot;org.apache.iceberg.aws.s3.S3FileIO&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.s3.sse.type&quot;, &quot;kms&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.s3.sse.key&quot;, &quot;arn:aws:kms:us-east-1:123456789012:key/lakehouse-storage-key&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.glue.skip-archive&quot;, &quot;true&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.client.assume-role.arn&quot;, &quot;arn:aws:iam::123456789012:role/SparkLakehouseAccessRole&quot;) \
+    .config(&quot;spark.sql.catalog.glue_catalog.client.assume-role.region&quot;, &quot;us-east-1&quot;) \
+    .config(&quot;spark.sql.defaultCatalog&quot;, &quot;glue_catalog&quot;) \
+    .config(&quot;spark.sql.iceberg.check-nullability&quot;, &quot;true&quot;) \
+    .config(&quot;spark.sql.adaptive.enabled&quot;, &quot;true&quot;) \
+    .config(&quot;spark.sql.adaptive.coalescePartitions.enabled&quot;, &quot;true&quot;) \
+    .getOrCreate()
+</code></pre>
+<hr />
+<h3>Profile 3: Pure Iceberg REST Catalog (Polaris, Unity, Tabular)</h3>
+<p>Standardized setup for vendor-neutral REST catalog implementations that conform to the OpenAPI Apache Iceberg Catalog Specification.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName(&quot;Iceberg-REST-Enterprise&quot;) \
+    .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.type&quot;, &quot;rest&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.uri&quot;, &quot;https://catalog.lakehouse.internal/v1&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.credential&quot;, &quot;oauth_client_id:oauth_client_secret&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.oauth2-server-uri&quot;, &quot;https://auth.lakehouse.internal/oauth/token&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.scope&quot;, &quot;lakehouse_read_write&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.warehouse&quot;, &quot;s3://enterprise-lakehouse-storage/&quot;) \
+    .config(&quot;spark.sql.catalog.rest_catalog.io-impl&quot;, &quot;org.apache.iceberg.aws.s3.S3FileIO&quot;) \
+    .config(&quot;spark.sql.defaultCatalog&quot;, &quot;rest_catalog&quot;) \
+    .getOrCreate()
+</code></pre>
+<hr />
+<h3>Profile 4: Enterprise Hive Metastore (HMS) Legacy Integration</h3>
+<p>For migrating existing Hive environments to Iceberg without dismantling the metadata persistence layer.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName(&quot;Iceberg-HMS-Integration&quot;) \
+    .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+    .config(&quot;spark.sql.catalog.hive_catalog&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.hive_catalog.type&quot;, &quot;hive&quot;) \
+    .config(&quot;spark.sql.catalog.hive_catalog.uri&quot;, &quot;thrift://metastore.internal.corp:9083&quot;) \
+    .config(&quot;spark.sql.catalog.hive_catalog.warehouse&quot;, &quot;hdfs://nameservice1/user/hive/warehouse&quot;) \
+    .config(&quot;spark.sql.catalog.hive_catalog.hive.client.pool-size&quot;, &quot;20&quot;) \
+    .config(&quot;spark.sql.defaultCatalog&quot;, &quot;hive_catalog&quot;) \
+    .getOrCreate()
+</code></pre>
+<hr />
+<h2>3. Standardized Iceberg Table Property Definitions</h2>
+<h3>Exhaustive Table Property Reference</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Property Name</th>
+<th style="text-align: left;">Allowed Values</th>
+<th style="text-align: left;">Default Value</th>
+<th style="text-align: left;">Target Operational Profile</th>
+<th style="text-align: left;">Architectural Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>format-version</code></td>
+<td style="text-align: left;"><code>1</code>, <code>2</code></td>
+<td style="text-align: left;"><code>2</code></td>
+<td style="text-align: left;">All Profiles</td>
+<td style="text-align: left;">Version 2 enables row-level updates/deletes with positional &amp; equality deletes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.format.default</code></td>
+<td style="text-align: left;"><code>parquet</code>, <code>orc</code>, <code>avro</code></td>
+<td style="text-align: left;"><code>parquet</code></td>
+<td style="text-align: left;">All Profiles</td>
+<td style="text-align: left;">Storage file format for primary data writes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.parquet.compression-codec</code></td>
+<td style="text-align: left;"><code>zstd</code>, <code>snappy</code>, <code>gzip</code></td>
+<td style="text-align: left;"><code>zstd</code></td>
+<td style="text-align: left;">All Profiles</td>
+<td style="text-align: left;">Zstandard balances higher compression ratio with low decompression CPU cycles.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.parquet.compression-level</code></td>
+<td style="text-align: left;"><code>1</code> to <code>22</code></td>
+<td style="text-align: left;"><code>7</code></td>
+<td style="text-align: left;">Batch Optimized</td>
+<td style="text-align: left;">Tuning ZSTD compression level (6-9 is optimal for storage cost vs. ingest CPU).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.target-file-size-bytes</code></td>
+<td style="text-align: left;">Long (Bytes)</td>
+<td style="text-align: left;"><code>536870912</code> (512MB)</td>
+<td style="text-align: left;">Read Optimized</td>
+<td style="text-align: left;">Sets the ideal file size for parquet writers.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.delete.mode</code></td>
+<td style="text-align: left;"><code>copy-on-write</code>, <code>merge-on-read</code></td>
+<td style="text-align: left;"><code>merge-on-read</code></td>
+<td style="text-align: left;">CDC / Streaming</td>
+<td style="text-align: left;">Determines if row writes rewrite data files or append delete files.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.update.mode</code></td>
+<td style="text-align: left;"><code>copy-on-write</code>, <code>merge-on-read</code></td>
+<td style="text-align: left;"><code>merge-on-read</code></td>
+<td style="text-align: left;">CDC / Streaming</td>
+<td style="text-align: left;">Governs row update mechanics.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.merge.mode</code></td>
+<td style="text-align: left;"><code>copy-on-write</code>, <code>merge-on-read</code></td>
+<td style="text-align: left;"><code>merge-on-read</code></td>
+<td style="text-align: left;">CDC / Streaming</td>
+<td style="text-align: left;">Determines <code>MERGE INTO</code> commit logic.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.parquet.row-group-size-bytes</code></td>
+<td style="text-align: left;">Long (Bytes)</td>
+<td style="text-align: left;"><code>134217728</code> (128MB)</td>
+<td style="text-align: left;">Analytical Reads</td>
+<td style="text-align: left;">Sizing of Parquet Row Groups for optimized predicate pushdown.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.parquet.page-size-bytes</code></td>
+<td style="text-align: left;">Long (Bytes)</td>
+<td style="text-align: left;"><code>1048576</code> (1MB)</td>
+<td style="text-align: left;">Analytical Reads</td>
+<td style="text-align: left;">Page granularity for fine-grained dictionary and bloom filter evaluation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.parquet.bloom-filter-enabled.column.*</code></td>
+<td style="text-align: left;"><code>true</code>, <code>false</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;">Read Optimized</td>
+<td style="text-align: left;">Enables column-level Parquet bloom filters for high-cardinality lookups.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>history.expire.max-snapshot-age-ms</code></td>
+<td style="text-align: left;">Long (Milliseconds)</td>
+<td style="text-align: left;"><code>432000000</code> (5 days)</td>
+<td style="text-align: left;">Retention</td>
+<td style="text-align: left;">Window of available time-travel queries before snapshots become eligible for purge.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>history.expire.min-snapshots-to-keep</code></td>
+<td style="text-align: left;">Integer</td>
+<td style="text-align: left;"><code>10</code></td>
+<td style="text-align: left;">Retention</td>
+<td style="text-align: left;">Protects against excessive pruning on high-frequency commit tables.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>write.object-storage.enabled</code></td>
+<td style="text-align: left;"><code>true</code>, <code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Object Storage Scale</td>
+<td style="text-align: left;">Generates deterministic hash entropy prefixes in S3/GCS paths to avoid I/O throttle.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Profile SQL Templates</h3>
+<h4>A. High-Throughput Streaming &amp; Ingestion (Optimized for Fast Appends)</h4>
+<pre><code class="language-sql">CREATE TABLE rest_catalog.telemetry.iot_sensor_stream (
+    device_id STRING NOT NULL,
+    metric_timestamp TIMESTAMP NOT NULL,
+    temperature DOUBLE,
+    pressure DOUBLE,
+    status_code STRING
+)
+USING iceberg
+PARTITIONED BY (days(metric_timestamp), bucket(16, device_id))
+TBLPROPERTIES (
+    'format-version' = '2',
+    'write.format.default' = 'parquet',
+    'write.parquet.compression-codec' = 'snappy',
+    'write.target-file-size-bytes' = '134217728', -- 128 MB smaller target for low latency
+    'write.distribution-mode' = 'hash',
+    'commit.retry.num-retries' = '10',
+    'commit.retry.min-wait-ms' = '100',
+    'commit.retry.max-wait-ms' = '5000',
+    'history.expire.max-snapshot-age-ms' = '86400000', -- 1 Day retention
+    'history.expire.min-snapshots-to-keep' = '24',
+    'write.object-storage.enabled' = 'true'
+);
+</code></pre>
+<h4>B. Read-Heavy Analytical Consumption (Optimized for BI &amp; Ad-Hoc SQL)</h4>
+<pre><code class="language-sql">CREATE TABLE rest_catalog.analytics.fct_enterprise_orders (
+    order_id STRING NOT NULL,
+    customer_id STRING NOT NULL,
+    order_timestamp TIMESTAMP NOT NULL,
+    order_amount DECIMAL(18, 4),
+    region STRING,
+    order_status STRING
+)
+USING iceberg
+PARTITIONED BY (months(order_timestamp), region)
+TBLPROPERTIES (
+    'format-version' = '2',
+    'write.format.default' = 'parquet',
+    'write.parquet.compression-codec' = 'zstd',
+    'write.parquet.compression-level' = '7',
+    'write.target-file-size-bytes' = '536870912', -- 512 MB file target
+    'write.parquet.row-group-size-bytes' = '134217728', -- 128 MB row groups
+    'write.parquet.page-size-bytes' = '1048576', -- 1 MB pages
+    'write.parquet.bloom-filter-enabled.column.order_id' = 'true',
+    'write.parquet.bloom-filter-enabled.column.customer_id' = 'true',
+    'read.split.target-size' = '134217728',
+    'read.split.planning-lookback' = '10'
+);
+</code></pre>
+<h4>C. Change Data Capture (CDC) / Merge-on-Read Optimized</h4>
+<pre><code class="language-sql">CREATE TABLE rest_catalog.operational.accounts_cdc (
+    account_id STRING NOT NULL,
+    account_owner STRING,
+    balance DECIMAL(18, 2),
+    last_modified TIMESTAMP NOT NULL,
+    op_type STRING
+)
+USING iceberg
+PARTITIONED BY (bucket(32, account_id))
+TBLPROPERTIES (
+    'format-version' = '2',
+    'write.delete.mode' = 'merge-on-read',
+    'write.update.mode' = 'merge-on-read',
+    'write.merge.mode' = 'merge-on-read',
+    'write.parquet.compression-codec' = 'zstd',
+    'write.parquet.compression-level' = '4',
+    'write.object-storage.enabled' = 'true'
+);
+</code></pre>
+<hr />
+<h2>4. Partition Evolution &amp; In-Place Migration Scripts</h2>
+<h3>Script 1: Partition Spec Evolution without Data Rewriting</h3>
+<p>Demonstrates how to evolve a table schema from a coarse daily partition to an hourly partition, followed by bucket partitioning alterations—all executed as pure metadata updates.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: partition_evolution.py
+Description: Evolves Iceberg partition specs in-place via Spark SQL DDL.
+             Zero rewriting of existing underlying Parquet files is incurred.
+&quot;&quot;&quot;
+
+from pyspark.sql import SparkSession
+import logging
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;PartitionEvolution&quot;)
+
+def get_spark_session() -&gt; SparkSession:
+    return SparkSession.builder \
+        .appName(&quot;Iceberg-Partition-Evolution-Manager&quot;) \
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+        .getOrCreate()
+
+def evolve_partition_spec(spark: SparkSession, table_identifier: str):
+    logger.info(f&quot;Checking metadata for target table: {table_identifier}&quot;)
+
+    # Inspect the partition layout before change
+    logger.info(&quot;Current metadata partition spec details:&quot;)
+    spark.sql(f&quot;SELECT * FROM {table_identifier}.partitions&quot;).show(5, truncate=False)
+
+    # 1. Evolve Daily partitioning to Hourly partitioning
+    # Iceberg will write data to new spec without restructuring historical partition paths.
+    logger.info(&quot;Executing partition evolution: Altering partition field to hours(event_time)...&quot;)
+    spark.sql(f&quot;ALTER TABLE {table_identifier} ADD PARTITION FIELD hours(event_time)&quot;)
+    spark.sql(f&quot;ALTER TABLE {table_identifier} DROP PARTITION FIELD days(event_time)&quot;)
+
+    # 2. Add high-cardinality identity bucket partition for improved distribution
+    logger.info(&quot;Executing partition evolution: Adding bucket(8, tenant_id)...&quot;)
+    spark.sql(f&quot;ALTER TABLE {table_identifier} ADD PARTITION FIELD bucket(8, tenant_id)&quot;)
+
+    # Output verified spec configuration
+    logger.info(&quot;Partition spec successfully upgraded. Inspecting snapshot lineage:&quot;)
+    spark.sql(f&quot;SELECT snapshot_id, parent_id, operation, summary['total-records'] FROM {table_identifier}.snapshots&quot;).show(truncate=False)
+
+if __name__ == &quot;__main__&quot;:
+    spark_session = get_spark_session()
+    TARGET_TABLE = &quot;rest_catalog.default.user_activity_events&quot;
+
+    # Bootstrap baseline table if not exists
+    spark_session.sql(f&quot;&quot;&quot;
+        CREATE TABLE IF NOT EXISTS {TARGET_TABLE} (
+            tenant_id STRING,
+            event_id STRING,
+            event_time TIMESTAMP,
+            payload STRING
+        )
+        USING iceberg
+        PARTITIONED BY (days(event_time))
+        TBLPROPERTIES ('format-version' = '2')
+    &quot;&quot;&quot;)
+
+    evolve_partition_spec(spark_session, TARGET_TABLE)
+    spark_session.stop()
+</code></pre>
+<hr />
+<h3>Script 2: Zero-Copy In-Place Migration from Raw Parquet Directory to Iceberg</h3>
+<p>Migrates legacy Hive or S3-backed Parquet directories into an Iceberg table using the system snapshot/migrate stored procedure.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: migrate_parquet_to_iceberg.py
+Description: Executes an in-place migration of an external Parquet directory 
+             into a formal Iceberg table using CALL system.snapshot().
+&quot;&quot;&quot;
+
+import sys
+from pyspark.sql import SparkSession
+import logging
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;ParquetMigration&quot;)
+
+def run_migration():
+    spark = SparkSession.builder \
+        .appName(&quot;InPlace-Parquet-To-Iceberg-Migration&quot;) \
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+        .getOrCreate()
+
+    source_parquet_path = &quot;s3://lakehouse/legacy_data/web_clicks_parquet&quot;
+    target_iceberg_table = &quot;rest_catalog.migration.web_clicks_iceberg&quot;
+
+    logger.info(f&quot;Starting in-place zero-copy snapshot from: {source_parquet_path}&quot;)
+
+    # Step 1: Create an external temporary Hive/Spark staging pointer to the raw Parquet path
+    spark.sql(&quot;CREATE NAMESPACE IF NOT EXISTS rest_catalog.migration&quot;)
+    spark.sql(&quot;DROP TABLE IF EXISTS rest_catalog.migration.raw_staging_parquet&quot;)
+
+    spark.sql(f&quot;&quot;&quot;
+        CREATE TABLE rest_catalog.migration.raw_staging_parquet
+        USING parquet
+        LOCATION '{source_parquet_path}'
+    &quot;&quot;&quot;)
+    logger.info(&quot;Staging reference table successfully registered.&quot;)
+
+    # Step 2: Invoke the Iceberg snapshot stored procedure.
+    # Snapshot preserves existing files without data movements and creates Iceberg metadata files.
+    logger.info(f&quot;Executing snapshot procedure to initialize {target_iceberg_table}...&quot;)
+
+    snapshot_query = f&quot;&quot;&quot;
+        CALL rest_catalog.system.snapshot(
+            source_table =&gt; 'rest_catalog.migration.raw_staging_parquet',
+            table =&gt; '{target_iceberg_table}'
+        )
+    &quot;&quot;&quot;
+    result = spark.sql(snapshot_query).collect()
+    logger.info(f&quot;Snapshot Complete. Imported {result[0]['imported_files_count']} data files.&quot;)
+
+    # Step 3: Upgrade table to Version 2 and set default performance properties
+    logger.info(&quot;Migrating properties to Iceberg Spec v2...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        ALTER TABLE {target_iceberg_table} SET TBLPROPERTIES (
+            'format-version' = '2',
+            'write.parquet.compression-codec' = 'zstd',
+            'write.object-storage.enabled' = 'true'
+        )
+    &quot;&quot;&quot;)
+
+    # Validation
+    logger.info(&quot;Migration Validation (Row Count &amp; Metadata):&quot;)
+    spark.sql(f&quot;SELECT COUNT(*) as migrated_rows FROM {target_iceberg_table}&quot;).show()
+    spark.sql(f&quot;SELECT file_path, file_size_in_bytes, record_count FROM {target_iceberg_table}.files LIMIT 5&quot;).show(truncate=False)
+
+    spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    run_migration()
+</code></pre>
+<hr />
+<h2>5. Production Maintenance Runbook &amp; Automated Maintenance Script</h2>
+<p>To prevent performance degradation caused by small files, dangling metadata, and dead snapshots, the following maintenance suite must be run on an automated schedule (e.g., via Airflow, Databricks Jobs, or Kubernetes CronJobs).</p>
+<h3>Automated Production Maintenance Script</h3>
+<p>```python
+"""
+Filename: iceberg_table_maintenance.py
+Description: Full-suite production table maintenance implementing:
+             1. Bin-pack or Sort compaction (Data File rewrite)
+             2. Positional and equality delete file compaction
+             3. Manifest rewriting
+             4. Snapshot expiration
+             5. Orphan file removal (hard garbage collection)
+"""</p>
+<p>from pyspark.sql import SparkSession
+import logging</p>
+<p>logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("IcebergMaintenance")</p>
+<p>def execute_maintenance(spark: SparkSession, table_name: str, retention_days: int = 5):
+    retention_ms = retention_days * 86400000</p>
+<pre><code>logger.info(f"--- Starting Automated Maintenance for: {table_name} ---")
+
+# 1. Compact Data Files using rewrite_data_files
+# Bin-packs small files into 512 MB target sizes, applying filters to select files &lt; 128 MB.
+logger.info("Step 1: Rewriting data files via Bin-Pack Strategy...")
+spark.sql(f"""
+    CALL rest_catalog.system.rewrite_data_files(
+        table =&gt; '{table_name}',
+        strategy =&gt; 'binpack',
+        options =&gt; map(
+            'target-file-size-bytes', '536870912',
+            'min-file-size-bytes', '104857600',
+            'max-file-group-size-bytes', '10737418240'
+        )
+    )
+""").show(truncate=False)
+
+# 2. Rewrite Manifest Files
+# Optimizes manifest list pointers and speeds up query metadata planning.
+logger.info("Step 2: Rewriting table manifests...")
+spark.sql(f"""
+    CALL rest_catalog.system.rewrite_manifests(
+        table =&gt; '{table_name}'
+    )
+""").show(truncate=False)
+
+# 3. Compact Delete Files (v2 Spec Only)
+# Merges positional delete files to reduce read-side overhead.
+logger.info("Step 3: Rewriting delete files...")
+spark.sql(f"""
+    CALL rest_catalog.system.rewrite_position_delete_files(
+        table =&gt; '{table_name}',
+        options =&gt; map(
+            'target-file-size-bytes', '67108864'
+        )
+    )
+""").show(truncate=False)
+
+# 4. Expire Historical Snapshots
+# Prunes physical tracking references for transactions older than retention window.
+logger.info(f"Step 4: Expiring snapshots older than {retention_days} days...")
+spark.sql(f"""
+    CALL rest_catalog.system.expire_snapshots(
+        table =&gt; '{table_name}',
+        older_than =&gt; TIMESTAMP '{retention_days} days ago',
+        retain_last =&gt; 10
+    )
+""").show(truncate=False)
+
+# 5. Remove Orphan Files from Underlying Storage
+# Physically deletes non-referenced storage objects created by interrupted writes.
+logger.info("Step 5: Purging unreferenced orphan storage files...")
+spark.sql(f"""
+    CALL rest_catalog.system.remove_orphan_files(
+        table =&gt; '{table_name}',
+        older_than =&gt; TIMESTAMP '3 days ago'
+    )
+""").show(truncate=False)
+
+logger.info(f"--- Maintenance operations completed successfully for: {table_name} ---")
+</code></pre>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    spark = SparkSession.builder \
+        .appName("Iceberg-Scheduled-Maintenance-Engine") \
+        .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions") \
+        .getOrCreate()</p>
+<pre><code>target_tables = [
+    "rest_catalog.operational.accounts_cdc",
+</code></pre>
+</body>
+</html>

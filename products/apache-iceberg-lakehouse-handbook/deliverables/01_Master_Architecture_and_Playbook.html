@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Iceberg & Lakehouse Architecture Handbook: Production PySpark, Catalogs, Compaction & ACID Operations</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<p>Welcome to the foundational architecture deliverable of <strong>The Apache Iceberg &amp; Lakehouse Architecture Handbook</strong>. This module details the storage primitives, metadata tree mechanics, concurrency controls, mutation engines, catalog tradeoffs, and production engine connection profiles required to operate an enterprise lakehouse.</p>
+<hr />
+<h2>1. Iceberg Metadata Tree Internals</h2>
+<p>Apache Iceberg replaces the file-listing paradigm of traditional object-store data lakes with an explicit, immutable metadata tree. Traditional architectures (such as Hive Metastore scanning an S3 prefix) scale at $O(N)$ with the number of files, incurring high network I/O, eventual consistency penalties, and partition-pruning latency. Iceberg resolves this via an immutable, hierarchical pointer structure evaluated at query compile time.</p>
+<pre><code>Table Metadata Pointer (Catalog: points to current vN.metadata.json)
+                  │
+                  ▼
+         v3.metadata.json
+   ┌──────────────┴──────────────┐
+   │ Current Snapshot ID: 1002    │
+   │ Snapshot History            │
+   │ Schemas, Partitions, Sorts  │
+   └──────────────┬──────────────┘
+                  ▼
+        snap-1002.avro (Manifest List)
+   ┌──────────────┴──────────────┐
+   │ Manifest File: m0.avro      │ ──► [Partition Spec: date=2023-10-27, Bounds: id[1..5000]]
+   │ Manifest File: m1.avro      │ ──► [Partition Spec: date=2023-10-28, Bounds: id[5001..10000]]
+   └──────────────┬──────────────┘
+                  ▼
+              m0.avro (Manifest File)
+   ┌──────────────┴──────────────────────────────┐
+   │ Data File: part-00.parquet (Stats, Min/Max) │
+   │ Delete File: del-00.parquet (Positional)    │
+   └─────────────────────────────────────────────┘
+</code></pre>
+<h3>The Four Tiers of the Metadata Tree</h3>
+<h4>Tier 1: The Catalog Reference &amp; Table Metadata File (<code>v&lt;N&gt;.metadata.json</code>)</h4>
+<p>The catalog maintains an atomic pointer to the current <code>v&lt;N&gt;.metadata.json</code>. When a transaction commits, the catalog updates this pointer via an atomic compare-and-swap (CAS) operation.</p>
+<p>The table metadata file contains:
+- Complete table schema history and field ID mapping (ensuring safe column renames, drops, and reorders).
+- Partition specifications, tracking partition evolution without requiring data rewrites.
+- Sort order specifications.
+- A snapshot log tracking every commit with a timestamp and 64-bit integer snapshot ID.</p>
+<pre><code class="language-json">{
+  &quot;format-version&quot;: 2,
+  &quot;table-uuid&quot;: &quot;c3d9ef45-8c7a-4df2-a7f4-d57be91dfb12&quot;,
+  &quot;location&quot;: &quot;s3://lakehouse-gold-us-east-1/finance/ledger&quot;,
+  &quot;last-sequence-number&quot;: 42,
+  &quot;last-updated-ms&quot;: 1698422400000,
+  &quot;last-column-id&quot;: 8,
+  &quot;current-schema-id&quot;: 1,
+  &quot;schemas&quot;: [
+    {
+      &quot;type&quot;: &quot;struct&quot;,
+      &quot;schema-id&quot;: 1,
+      &quot;fields&quot;: [
+        {&quot;id&quot;: 1, &quot;name&quot;: &quot;transaction_id&quot;, &quot;required&quot;: true, &quot;type&quot;: &quot;string&quot;},
+        {&quot;id&quot;: 2, &quot;name&quot;: &quot;account_id&quot;, &quot;required&quot;: true, &quot;type&quot;: &quot;long&quot;},
+        {&quot;id&quot;: 3, &quot;name&quot;: &quot;amount&quot;, &quot;required&quot;: true, &quot;type&quot;: &quot;decimal(18, 4)&quot;},
+        {&quot;id&quot;: 4, &quot;name&quot;: &quot;event_timestamp&quot;, &quot;required&quot;: true, &quot;type&quot;: &quot;timestamptz&quot;}
+      ]
+    }
+  ],
+  &quot;default-spec-id&quot;: 0,
+  &quot;partition-specs&quot;: [
+    {
+      &quot;spec-id&quot;: 0,
+      &quot;fields&quot;: [
+        {&quot;source-id&quot;: 4, &quot;field-id&quot;: 1000, &quot;name&quot;: &quot;event_timestamp_day&quot;, &quot;transform&quot;: &quot;day&quot;}
+      ]
+    }
+  ],
+  &quot;current-snapshot-id&quot;: 8492049182301928371,
+  &quot;snapshots&quot;: [
+    {
+      &quot;sequence-number&quot;: 42,
+      &quot;snapshot-id&quot;: 8492049182301928371,
+      &quot;timestamp-ms&quot;: 1698422400000,
+      &quot;summary&quot;: {
+        &quot;operation&quot;: &quot;append&quot;,
+        &quot;spark.app.id&quot;: &quot;app-20231027160000-0001&quot;,
+        &quot;added-data-files&quot;: &quot;12&quot;,
+        &quot;added-records&quot;: &quot;450000&quot;,
+        &quot;total-data-files&quot;: &quot;240&quot;,
+        &quot;total-records&quot;: &quot;9200000&quot;
+      },
+      &quot;manifest-list&quot;: &quot;s3://lakehouse-gold-us-east-1/finance/ledger/metadata/snap-8492049182301928371-1-manifest-list.avro&quot;
+    }
+  ]
+}
+</code></pre>
+<h4>Tier 2: The Manifest List (<code>snap-&lt;snapshot_id&gt;.avro</code>)</h4>
+<p>Each snapshot references exactly one manifest list. The manifest list is an Avro file indexing the manifest files that comprise that specific snapshot. It stores:
+- Path to each manifest file.
+- Manifest file sequence number and added snapshot ID.
+- Partition spec ID used when writing the manifest.
+- The summary of added/existing/deleted data files and rows.
+- Partition field lower and upper bounds for each manifest file.</p>
+<p><strong>Query Optimization Mechanism:</strong> When a query engine reads an Iceberg table, it parses the manifest list first. If a query filters on <code>event_timestamp &gt;= '2023-10-27'</code>, the engine checks the partition boundaries in the manifest list. Manifest files outside this range are pruned immediately without reading their contents.</p>
+<h4>Tier 3: The Manifest File (<code>&lt;hash&gt;-m&lt;N&gt;.avro</code>)</h4>
+<p>A manifest file tracks individual data files and delete files. It provides:
+- The exact file system path to each Parquet/ORC/Avro data file.
+- File status: <code>0</code> (EXISTING), <code>1</code> (ADDED), or <code>2</code> (DELETED).
+- Sequence numbers: Data sequence number and file sequence number.
+- Column-level metrics: Non-null counts, null value counts, NaN counts, lower bounds, and upper bounds per column ID.</p>
+<pre><code>Manifest File Schema (Excerpt):
+├── status: int
+├── snapshot_id: long
+├── sequence_number: long
+├── file_sequence_number: long
+└── data_file: struct
+    ├── file_path: string (e.g., s3://.../data/00000-0-data.parquet)
+    ├── file_format: string
+    ├── partition: struct (values corresponding to partition spec)
+    ├── record_count: long
+    ├── file_size_in_bytes: long
+    ├── column_sizes: map&lt;int, long&gt;
+    ├── value_counts: map&lt;int, long&gt;
+    ├── null_value_counts: map&lt;int, long&gt;
+    ├── lower_bounds: map&lt;int, binary&gt;
+    └── upper_bounds: map&lt;int, binary&gt;
+</code></pre>
+<h4>Tier 4: Data &amp; Delete Files (Storage Layer)</h4>
+<p>The terminal nodes of the tree are the columnar data files (typically Apache Parquet with Snappy or ZSTD compression) and delete files (equality deletes or positional deletes). The files contain the raw data rows mapped strictly by Iceberg Field IDs rather than column names, enabling schema evolution without data corruption.</p>
+<hr />
+<h2>2. ACID Guarantees &amp; Optimistic Concurrency Control (OCC)</h2>
+<p>Apache Iceberg delivers full ACID transactions across multi-engine environments (Spark, Trino, Flink, DuckDB) using <strong>Snapshot Isolation</strong> and <strong>Optimistic Concurrency Control (OCC)</strong>.</p>
+<h3>The Linearizable Atomic Commit Algorithm</h3>
+<p>Every mutating operation follows an explicit, five-step lifecycle:</p>
+<pre><code>[1. Read Phase]    ──► Load current vN.metadata.json; record Base Snapshot ID
+[2. Write Phase]   ──► Write new Parquet data/delete files to storage
+[3. Stage Phase]   ──► Generate new Manifests and candidate Manifest List
+[4. Validate Phase]──► Execute conflict-detection logic against concurrent commits
+[5. Commit Phase]  ──► Atomic CAS in Catalog: Swap vN.metadata.json -&gt; vN+1.metadata.json
+</code></pre>
+<ol>
+<li><strong>Read &amp; Base Identification:</strong> The engine reads the catalog pointer, identifies the current snapshot (e.g., Snapshot <code>100</code>), and derives table schema and partition specs.</li>
+<li><strong>Execution &amp; Write:</strong> Data files, position delete files, or equality delete files are written to storage with unique UUID file names.</li>
+<li><strong>Metadata Assembly:</strong> New manifest files are written, and an in-memory candidate manifest list is assembled pointing to both new and existing manifests. A candidate <code>v101.metadata.json</code> is generated.</li>
+<li><strong>Validation (OCC):</strong> The engine checks if another transaction committed after Snapshot <code>100</code>. If Snapshot <code>100</code> is still current, step 5 executes immediately. If a new snapshot (e.g., Snapshot <code>101</code>) committed during step 2 or 3, a <strong>Conflict Detection Evaluation</strong> runs.</li>
+<li><strong>Atomic Commit via CAS:</strong> The engine instructs the catalog to point to <code>v101.metadata.json</code> conditional on the catalog currently pointing to <code>v100.metadata.json</code>. If the CAS operation succeeds, the transaction is durable and immediately visible. If the CAS fails, the engine retries steps 4 and 5 up to <code>commit.retry.num-retries</code>.</li>
+</ol>
+<h3>Commit Conflict Resolution Matrix</h3>
+<p>The validation phase determines whether a commit must abort or can be cleanly rebased on top of a concurrent commit:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attempted Operation (Tx 2)</th>
+<th style="text-align: left;">Concurrent Committed Operation (Tx 1)</th>
+<th style="text-align: left;">Conflict Condition</th>
+<th style="text-align: left;">Resolution / Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Append</strong></td>
+<td style="text-align: left;"><strong>Append</strong></td>
+<td style="text-align: left;">None</td>
+<td style="text-align: left;"><strong>Auto-Rebase:</strong> Tx 2 re-points its manifest list to include manifests from Tx 1; commits unconditionally.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Dynamic Overwrite</strong></td>
+<td style="text-align: left;"><strong>Append</strong></td>
+<td style="text-align: left;">Concurrent append wrote data to partitions targeted by Tx 2</td>
+<td style="text-align: left;"><strong>Conflict:</strong> Tx 2 aborts and raises <code>ValidationException</code> unless configured to isolate partitions cleanly.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row-Level Update / Delete (CoW)</strong></td>
+<td style="text-align: left;"><strong>Append</strong></td>
+<td style="text-align: left;">Tx 1 added files containing records that Tx 2 targeted for rewrite</td>
+<td style="text-align: left;"><strong>Conflict:</strong> Validates whether new files from Tx 1 match the predicate in Tx 2. If matched, Tx 2 retries; otherwise, rebase.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row-Level Update / Delete (MoR)</strong></td>
+<td style="text-align: left;"><strong>Append</strong></td>
+<td style="text-align: left;">None (Positional deletes apply to specific file offsets; appends produce new files)</td>
+<td style="text-align: left;"><strong>Auto-Rebase:</strong> Deletes apply only to target files existing at Tx 2 start time. Appended records remain unaffected.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row-Level Update / Delete (Any)</strong></td>
+<td style="text-align: left;"><strong>Row-Level Update / Delete</strong></td>
+<td style="text-align: left;">Tx 1 and Tx 2 modified the same data file</td>
+<td style="text-align: left;"><strong>Fatal Conflict:</strong> Cannot apply conflicting mutations to identical file offsets. Tx 2 aborts immediately.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Rewrite (Compaction)</strong></td>
+<td style="text-align: left;"><strong>Row-Level Update / Delete</strong></td>
+<td style="text-align: left;">Tx 2 deleted/updated rows inside a data file that Tx 1 compacted</td>
+<td style="text-align: left;"><strong>Commit Resolution:</strong> If compaction preserves commit validation (<code>rewrite.validate-data-files-exist=true</code>), compaction aborts; data update proceeds.</td>
+</tr>
+</tbody>
+</table>
+<h3>Isolation Levels</h3>
+<ul>
+<li><strong>Snapshot Isolation (Default):</strong> Readers observe a consistent snapshot of the table at the time the query engine planned the read. Concurrent writes do not affect ongoing reads. Readers never block writers, and writers never block readers.</li>
+<li><strong>Serializable Isolation:</strong> Applied when transactions must guarantee strict sequential execution. Iceberg enforces serializability by validating that no concurrently committed changes overlap with data read during the transaction. Enabled by setting <code>write.isolation-level = Serializable</code>.</li>
+</ul>
+<hr />
+<h2>3. Mutation Engines: Copy-on-Write (CoW) vs. Merge-on-Read (MoR)</h2>
+<p>Iceberg supports two mutation execution patterns for <code>UPDATE</code>, <code>DELETE</code>, and <code>MERGE INTO</code> SQL commands. Selecting the wrong engine results in either severe write amplification (degrading ingestion SLAs) or severe read amplification (increasing query latency).</p>
+<h3>Mechanics Comparison</h3>
+<pre><code>Copy-on-Write (CoW):
+Input Row ──► Scan entire Parquet File ──► Rewrite 100% of data with updates applied ──► New Parquet File
+
+Merge-on-Read (MoR):
+Input Row ──► Locate Target File &amp; Row Index ──► Write tiny Positional Delete File (.parquet)
+              (Data file remains completely untouched on storage)
+</code></pre>
+<h4>1. Copy-on-Write (CoW)</h4>
+<ul>
+<li><strong>Mechanism:</strong> Any row modification requires reading the entire existing Parquet data file, modifying the affected records in engine memory, and writing a completely new replacement Parquet file. The original file is marked as <code>DELETED</code> in the new snapshot manifest.</li>
+<li><strong>Trade-off:</strong> High write latency and significant storage I/O, but reads remain optimal because no file reconstruction is needed at query runtime.</li>
+</ul>
+<h4>2. Merge-on-Read (MoR)</h4>
+<ul>
+<li><strong>Mechanism:</strong> When a row is modified or deleted, the original data file remains completely untouched. The engine writes a supplemental <strong>Delete File</strong>. During read operations, the query engine scans the base data file and reconciles the delete file on the fly.</li>
+<li><strong>Trade-off:</strong> Minimal write latency and minimal storage I/O during ingestion, but higher query-time compute costs (read amplification) until background compaction consolidates the files.</li>
+</ul>
+<h3>Delete File Architectures: Positional vs. Equality</h3>
+<p>Iceberg v2 tables support two distinct delete file implementations:</p>
+<pre><code>Positional Delete File Layout:
+┌────────────────────────────────────────────────────────┬─────────────┐
+│ file_path (string)                                     │ pos (long)  │
+├────────────────────────────────────────────────────────┼─────────────┤
+│ s3://.../data/00000-2-c9a8df71-data.parquet            │ 42          │
+│ s3://.../data/00000-2-c9a8df71-data.parquet            │ 108         │
+│ s3://.../data/00001-3-b1f4ee23-data.parquet            │ 7           │
+└────────────────────────────────────────────────────────┴─────────────┘
+
+Equality Delete File Layout:
+┌───────────────────────┬─────────────────────────┐
+│ id (field_id: 1)      │ tenant_id (field_id: 2) │
+├───────────────────────┼─────────────────────────┤
+│ &quot;TX-892301&quot;           │ &quot;ENT-9901&quot;              │
+│ &quot;TX-892302&quot;           │ &quot;ENT-9901&quot;              │
+└───────────────────────┴─────────────────────────┘
+</code></pre>
+<ol>
+<li><strong>Positional Deletes:</strong> Contains the absolute file path and the zero-based record index (row ordinal <code>pos</code>) of the deleted row within that specific Parquet file.</li>
+<li><em>Advantage:</em> Highly optimized for readers. Query engines use vectorized bit-masks or anti-joins on <code>file_path</code> + <code>pos</code> to drop deleted rows at memory-bus speeds.</li>
+<li><strong>Equality Deletes:</strong> Contains one or more column values specifying that any row in any data file matching those values must be dropped at read time (e.g., <code>WHERE tenant_id = 'ENT-9901'</code>).</li>
+<li><em>Advantage:</em> Fast streaming writes (e.g., CDC streams from Kafka via Apache Flink) that emit deletes by primary key without looking up existing files.</li>
+<li><em>Disadvantage:</em> Extreme read amplification. Readers must perform distributed hash joins between <em>all</em> equality delete records and <em>all</em> incoming data records across the entire dataset.</li>
+</ol>
+<h3>Engine Tradeoff &amp; Production Sizing Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric / Dimension</th>
+<th style="text-align: left;">Copy-on-Write (CoW)</th>
+<th style="text-align: left;">Merge-on-Read (MoR - Positional)</th>
+<th style="text-align: left;">Merge-on-Read (MoR - Equality)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Write SLA / Latency</strong></td>
+<td style="text-align: left;">High (Seconds to Minutes)</td>
+<td style="text-align: left;">Ultra-Low (Sub-second to Seconds)</td>
+<td style="text-align: left;">Lowest (Streaming native)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Write Amplification</strong></td>
+<td style="text-align: left;">Extreme ($O(\text{File Size})$)</td>
+<td style="text-align: left;">Minimal ($O(\text{Mutated Rows})$)</td>
+<td style="text-align: left;">Zero ($O(\text{Mutated Rows})$)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Read Amplification</strong></td>
+<td style="text-align: left;">None ($1.0\times$)</td>
+<td style="text-align: left;">Low-to-Moderate ($1.1\times - 1.5\times$)</td>
+<td style="text-align: left;">Severe ($2.0\times - 10.0\times+$)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Vectorized Reader Support</strong></td>
+<td style="text-align: left;">Full native Parquet vectorization</td>
+<td style="text-align: left;">Supported in modern Spark/Trino</td>
+<td style="text-align: left;">Often degrades to non-vectorized scan</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compaction Urgency</strong></td>
+<td style="text-align: left;">Low (Occasional small-file merges)</td>
+<td style="text-align: left;">High (Mandatory hourly/daily runs)</td>
+<td style="text-align: left;">Critical (Run continuously or avoid)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Ideal Workload Profile</strong></td>
+<td style="text-align: left;">Batch nightly ETL, GDPR/CCPA purges</td>
+<td style="text-align: left;">Micro-batch (1-5 min) CDC upserts</td>
+<td style="text-align: left;">High-throughput streaming ingest</td>
+</tr>
+</tbody>
+</table>
+<h3>Table Configuration Blueprint for CoW vs. MoR</h3>
+<p>To configure these behaviors in your table schema, apply these table properties via Spark SQL:</p>
+<pre><code class="language-sql">-- Pattern A: High-Throughput CDC Streaming Ingestion (Merge-on-Read Optimized)
+ALTER TABLE lakehouse.telemetry.events SET TBLPROPERTIES (
+    'format-version' = '2',
+    'write.delete.mode' = 'merge-on-read',
+    'write.update.mode' = 'merge-on-read',
+    'write.merge.mode' = 'merge-on-read',
+    'write.delete.isolation-level' = 'snapshot',
+    'write.parquet.compression-codec' = 'zstd',
+    'write.parquet.compression-level' = '7'
+);
+
+-- Pattern B: Analytics Gold Layer / Regulatory Reporting (Copy-on-Write Optimized)
+ALTER TABLE lakehouse.finance.general_ledger SET TBLPROPERTIES (
+    'format-version' = '2',
+    'write.delete.mode' = 'copy-on-write',
+    'write.update.mode' = 'copy-on-write',
+    'write.merge.mode' = 'copy-on-write',
+    'write.isolation-level' = 'serializable',
+    'write.parquet.compression-codec' = 'snappy'
+);
+</code></pre>
+<hr />
+<h2>4. Enterprise Catalog Selection &amp; Architecture Matrix</h2>
+<p>The catalog is the single source of truth for the active metadata pointer. A failure or performance bottleneck in the catalog degrades all query engines reading from or writing to the lakehouse.</p>
+<pre><code>                              ┌────────────────────────────────────────┐
+                              │           Engine Tier                  │
+                              │     (PySpark / Trino / Flink)          │
+                              └──────────────────┬─────────────────────┘
+                                                 │
+                                 Iceberg REST Catalog Protocol
+                                                 │
+                 ┌───────────────────────────────┴───────────────────────────────┐
+                 ▼                                                               ▼
+┌─────────────────────────────────┐                             ┌─────────────────────────────────┐
+│         Project Nessie          │                             │         Apache Polaris          │
+├─────────────────────────────────┤                             ├─────────────────────────────────┤
+│ • Git-like Branch/Merge/Tag     │                             │ • Native Apache REST Standard   │
+│ • Zero-copy isolated testing    │                             │ • Enterprise Cross-Engine RBAC  │
+│ • Fast distributed CAS backing  │                             │ • Multi-Cloud Storage IAM Vending│
+└─────────────────────────────────┘                             └─────────────────────────────────┘
+</code></pre>
+<h3>Detailed Catalog Architecture Comparison</h3>
+<h4>1. Project Nessie</h4>
+<p>Nessie brings Git-like semantics (branch, tag, commit, merge) to the lakehouse metadata tree. It acts as an Iceberg REST Catalog, using a transactional key-value store (e.g., DynamoDB, RocksDB, PostgreSQL) as its commit log. Nessie allows multi-table transactions: you can branch a catalog, execute an ETL pipeline across ten tables, validate data quality, and merge back to <code>main</code> atomically.</p>
+<h4>2. Apache Polaris</h4>
+<p>Polaris is an open-source implementation of the Iceberg REST Catalog specification, originated by Snowflake. It provides fine-grained, cross-engine Role-Based Access Control (RBAC) and credential vending. Instead of granting wide cloud IAM permissions to query engines, Polaris dispenses short-lived, down-scoped credentials tied directly to specific table subpaths.</p>
+<h4>3. AWS Glue Data Catalog</h4>
+<p>AWS Glue is a fully managed catalog that supports Iceberg by storing the current metadata location inside a Glue Table parameter (<code>metadata_location</code>). Concurrency control relies on AWS Glue's internal optimistic locking APIs.
+- <em>Limitations:</em> Concurrency scale is bounded by Glue API rate limits (<code>UpdateTable</code> throttle limits), and it does not support advanced Git-like branching workflows.</p>
+<h4>4. Hive Metastore (HMS)</h4>
+<p>HMS stores the metadata location in a relational database (<code>TABLE_PARAMS</code> table) and coordinates atomic updates using Hive locks or relational transactions.
+- <em>Verdict:</em> Legacy option. Prone to connection pooling bottlenecks, lacks credential vending, lacks multi-table transactions, and introduces unnecessary operational overhead for cloud-native deployments.</p>
+<h3>Catalog Evaluation Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Capability / Attribute</th>
+<th style="text-align: left;">Project Nessie</th>
+<th style="text-align: left;">Apache Polaris</th>
+<th style="text-align: left;">AWS Glue Catalog</th>
+<th style="text-align: left;">Hive Metastore (HMS)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Protocol Standard</strong></td>
+<td style="text-align: left;">Custom / Nessie REST API</td>
+<td style="text-align: left;">Official Iceberg REST API</td>
+<td style="text-align: left;">Proprietary AWS API</td>
+<td style="text-align: left;">Thrift RPC Interface</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Concurrency Mechanism</strong></td>
+<td style="text-align: left;">Commit Log (Key-Value)</td>
+<td style="text-align: left;">Backend DB CAS / DynamoDB</td>
+<td style="text-align: left;">Glue <code>UpdateTable</code> Optimistic Lock</td>
+<td style="text-align: left;">Relational DB Lock (<code>METASTORE_DB</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Max Concurrent Writers</strong></td>
+<td style="text-align: left;">Very High (&gt; 100 concurrent/s)</td>
+<td style="text-align: left;">Very High (&gt; 100 concurrent/s)</td>
+<td style="text-align: left;">Moderate (AWS API quotas apply)</td>
+<td style="text-align: left;">Low-to-Moderate (DB connection bound)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Git-for-Data Branching</strong></td>
+<td style="text-align: left;"><strong>Native</strong> (First-class feature)</td>
+<td style="text-align: left;">Not native (Snapshot tags only)</td>
+<td style="text-align: left;">Unsupported</td>
+<td style="text-align: left;">Unsupported</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Credential Vending</strong></td>
+<td style="text-align: left;">Limited / Basic</td>
+<td style="text-align: left;"><strong>Native &amp; Comprehensive</strong></td>
+<td style="text-align: left;">Native (AWS IAM Integration)</td>
+<td style="text-align: left;">Unsupported</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cross-Engine Support</strong></td>
+<td style="text-align: left;">High (Spark, Trino, Flink)</td>
+<td style="text-align: left;">Maximum (Any REST-compatible client)</td>
+<td style="text-align: left;">High (Spark, Trino, Athena, EMR)</td>
+<td style="text-align: left;">Universal (Legacy compatibility)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Operational Footprint</strong></td>
+<td style="text-align: left;">Containerized Service</td>
+<td style="text-align: left;">Containerized Service</td>
+<td style="text-align: left;">Zero (Serverless Managed)</td>
+<td style="text-align: left;">High (Requires DB + HMS fleet)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. Production SparkSession &amp; Catalog Connection Blueprints</h2>
+<p>The following complete, copy-paste PySpark blueprints configure production runtimes for AWS Glue and Project Nessie. Both scripts use the Iceberg Spark runtime dependencies and set production-tuned memory, shuffle, and object-storage retry configurations.</p>
+<h3>Configuration 1: PySpark with AWS Glue Catalog &amp; Amazon S3</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: spark_iceberg_glue_catalog.py
+Production-grade PySpark configuration template for AWS Glue Catalog + Amazon S3.
+Requirements:
+  - org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.2
+  - software.amazon.awssdk:bundle:2.20.18
+  - software.amazon.awssdk:url-connection-client:2.20.18
+&quot;&quot;&quot;
+
+import sys
+from pyspark.sql import SparkSession
+from pyspark.sql.types import StructType, StructField, StringType, LongType, DecimalType, TimestampType
+
+def build_glue_iceberg_session(app_name: str, warehouse_s3_uri: str) -&gt; SparkSession:
+    &quot;&quot;&quot;
+    Initializes a production-tuned SparkSession using Iceberg and AWS Glue Catalog.
+    &quot;&quot;&quot;
+    return (
+        SparkSession.builder
+        .appName(app_name)
+        # Load necessary Iceberg and AWS JAR bundles
+        .config(
+            &quot;spark.jars.packages&quot;,
+            &quot;org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.2,&quot;
+            &quot;software.amazon.awssdk:bundle:2.20.18,&quot;
+            &quot;software.amazon.awssdk:url-connection-client:2.20.18&quot;
+        )
+        # Enable Iceberg SQL Extensions
+        .config(
+            &quot;spark.sql.extensions&quot;,
+            &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;
+        )
+        # Register the catalog as 'glue_catalog'
+        .config(&quot;spark.sql.catalog.glue_catalog&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(&quot;spark.sql.catalog.glue_catalog.catalog-impl&quot;, &quot;org.apache.iceberg.aws.glue.GlueCatalog&quot;)
+        .config(&quot;spark.sql.catalog.glue_catalog.warehouse&quot;, warehouse_s3_uri)
+        .config(&quot;spark.sql.catalog.glue_catalog.io-impl&quot;, &quot;org.apache.iceberg.aws.s3.S3FileIO&quot;)
+        # AWS S3 and Glue Optimizations
+        .config(&quot;spark.sql.catalog.glue_catalog.s3.sse.type&quot;, &quot;s3&quot;)
+        .config(&quot;spark.sql.catalog.glue_catalog.glue.skip-archive&quot;, &quot;true&quot;)
+        # Commit Concurrency and Retry Configurations
+        .config(&quot;spark.sql.catalog.glue_catalog.client.retries&quot;, &quot;10&quot;)
+        .config(&quot;spark.sql.catalog.glue_catalog.client.retry-backoff-ms&quot;, &quot;100&quot;)
+        .config(&quot;spark.sql.catalog.glue_catalog.client.max-retry-backoff-ms&quot;, &quot;5000&quot;)
+        # Engine Performance &amp; Adaptive Execution
+        .config(&quot;spark.sql.adaptive.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.adaptive.coalescePartitions.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.sources.v2.bucketing.enabled&quot;, &quot;true&quot;)
+        .getOrCreate()
+    )
+
+if __name__ == &quot;__main__&quot;:
+    WAREHOUSE_URI = &quot;s3://lakehouse-prod-warehouse-us-east-1/iceberg-data&quot;
+    spark = build_glue_iceberg_session(&quot;GlueIcebergProductionPipeline&quot;, WAREHOUSE_URI)
+
+    # 1. Create Iceberg Database and Table
+    spark.sql(&quot;&quot;&quot;
+        CREATE DATABASE IF NOT EXISTS glue_catalog.finance
+    &quot;&quot;&quot;)
+
+    spark.sql(&quot;&quot;&quot;
+        CREATE TABLE IF NOT EXISTS glue_catalog.finance.gl_transactions (
+            transaction_id STRING NOT NULL,
+            account_id BIGINT NOT NULL,
+            amount DECIMAL(18, 4) NOT NULL,
+            currency STRING NOT NULL,
+            event_timestamp TIMESTAMP NOT NULL
+        )
+        USING iceberg
+        PARTITIONED BY (days(event_timestamp))
+        TBLPROPERTIES (
+            'format-version' = '2',
+            'write.delete.mode' = 'copy-on-write',
+            'write.parquet.compression-codec' = 'zstd',
+            'write.parquet.compression-level' = '7',
+            'commit.retry.num-retries' = '10',
+            'commit.retry.min-wait-ms' = '200',
+            'commit.retry.max-wait-ms' = '10000'
+        )
+    &quot;&quot;&quot;)
+
+    # 2. Insert Test Record to Verify Commit Pipeline
+    spark.sql(&quot;&quot;&quot;
+        INSERT INTO glue_catalog.finance.gl_transactions VALUES
+        ('TX-20231027-001', 100928, CAST(15234.5000 AS DECIMAL(18,4)), 'USD', TIMESTAMP '2023-10-27 10:30:00')
+    &quot;&quot;&quot;)
+
+    # 3. Read Metadata Inspection Tables
+    snapshots_df = spark.sql(&quot;SELECT * FROM glue_catalog.finance.gl_transactions.snapshots&quot;)
+    snapshots_df.select(&quot;snapshot_id&quot;, &quot;parent_id&quot;, &quot;operation&quot;, &quot;manifest_list&quot;).show(truncate=False)
+
+    spark.stop()
+</code></pre>
+<hr />
+<h3>Configuration 2: PySpark with Project Nessie Catalog (REST Protocol) &amp; S3/MinIO</h3>
+<p>```python
+"""
+Filename: spark_iceberg_nessie_catalog.py
+Production-grade PySpark configuration template for Project Nessie Catalog with Git-like Branching.
+Requirements:
+  - org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.2
+  - org.projectnessie.nessie-integrations:nessie-spark-extensions-3.4_2.12:0.74.0
+  - software.amazon.awssdk:bundle:2.20.18
+"""</p>
+<p>import sys
+from pyspark.sql import SparkSession</p>
+<p>def build_nessie_iceberg_session(
+    app_name: str,
+    nessie_uri: str,
+    warehouse_s3_uri: str,
+    nessie_ref: str = "main",
+    s3_endpoint: str = "http://minio:9000"
+) -&gt; SparkSession:
+    """
+    Initializes a production-tuned SparkSession pointing to a Nessie REST Catalog.
+    Supports MinIO or AWS S3 as the storage provider.
+    """
+    return (
+        SparkSession.builder
+        .appName(app_name)
+        # Packages: Iceberg, Nessie Extensions, AWS Bundle
+        .config(
+            "spark.jars.packages",
+            "org.apache.iceberg:iceberg-spark-runtime-3.4_2.12:1.4.2,"
+            "org.projectnessie.nessie-integrations:nessie-spark-extensions-3.4_2.12:0.74.0,"
+            "software.amazon.awssdk:bundle:2.20.18"
+        )
+        # Load Extensions for both Iceberg and Nessie SQL Syntax
+        .config(
+            "spark.sql.extensions",
+            "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions,"
+            "org.projectnessie.spark.extensions.NessieSparkSessionExtensions"
+        )
+        # Configure Nessie Catalog
+        .config("spark.sql.catalog.nessie", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.nessie.catalog-impl", "org.apache.iceberg.nessie.NessieCatalog")
+        .config("spark.sql.catalog.nessie.uri", nessie_uri)
+        .config("spark.sql.catalog.nessie.ref", nessie_ref)
+        .config("spark.sql.catalog.nessie.warehouse", warehouse_s3_uri)
+        .config("spark.sql.catalog.nessie.io-impl", "org.apache.iceberg.aws.s3.S3FileIO")
+        # S3 / MinIO Storage Configuration
+        .config("spark.sql.catalog.nessie.s3.endpoint", s3_endpoint)
+        .config("spark.sql.catalog.nessie.s3.path-style-access", "true")
+        .config("spark.sql.catalog.nessie.s3.ssl.enabled", "false")
+        # Advanced Commit Settings
+        .config("spark.sql.catalog.nessie.cache-enabled", "false")  # Prevent staleness in multi-branch setups
+        .config("spark.sql.catalog.nessie.commit.retry.num-retries", "10")
+        .getOrCreate()
+    )</p>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    NESSIE_ENDPOINT = "http://nessie-server:1912</p>
+</body>
+</html>

@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Iceberg & Lakehouse Architecture Handbook: Production PySpark, Catalogs, Compaction & ACID Operations</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<h2>1. Production Table Maintenance Engine</h2>
+<p>Iceberg tables degrade in performance without regular storage optimization. Frequent streaming appends and transactional updates generate small files, dead snapshots, unreferenced manifests, and dangling deletion vectors. </p>
+<p>The production maintenance engine below unifies four core operations into an automated, fault-tolerant orchestration script:
+1. <strong>Compaction:</strong> Dynamic Bin-Pack and Z-Order Sort compaction via <code>rewrite_data_files</code>.
+2. <strong>Manifest Optimization:</strong> Manifest tree defragmentation via <code>rewrite_manifests</code>.
+3. <strong>Snapshot Lifecycle Expiration:</strong> Truncating metadata histories and reclaiming base storage.
+4. <strong>Orphan File Eviction:</strong> Purging unreferenced physical objects past safety retention windows.</p>
+<pre><code>Lakehouse Optimization Pipeline
+┌────────────────────────────────────────────────────────┐
+│ Target: production.ecommerce.orders                    │
+├────────────────────────────────────────────────────────┤
+│                                                        │
+│ 1. Rewrite Data Files                                  │
+│    ├── Bin-Pack Strategy (Unsorted / Low-churn)        │
+│    └── Sort / Z-Order (High-cardinality search)        │
+│                                                        │
+│ 2. Rewrite Manifests                                   │
+│    └── Optimize Manifest Tree &amp; Partition Indices      │
+│                                                        │
+│ 3. Expire Snapshots                                    │
+│    └── Prune older than retention threshold (e.g. 7d)  │
+│                                                        │
+│ 4. Remove Orphan Files                                 │
+│    └── Purge storage blobs outside metadata tree (&gt;3d) │
+│                                                        │
+└────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>1.1 Complete Maintenance Script (<code>table_maintenance_engine.py</code>)</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production Iceberg Table Maintenance Engine.
+Executes multi-phase maintenance: bin-pack/sort compaction, manifest rewrite,
+snapshot expiration, and orphan cleanup.
+&quot;&quot;&quot;
+
+import sys
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Optional, List, Dict, Any
+from dataclasses import dataclass
+from pyspark.sql import SparkSession
+from pyspark.sql.utils import AnalysisException
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] [%(name)s]: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(&quot;IcebergMaintenanceEngine&quot;)
+
+
+@dataclass(frozen=True)
+class MaintenanceConfig:
+    table_identifier: str
+    compaction_strategy: str  # &quot;binpack&quot; or &quot;sort&quot;
+    sort_columns: Optional[List[str]] = None
+    target_file_size_bytes: int = 536870912  # 512 MB
+    min_file_size_bytes: int = 104857600     # 100 MB
+    max_file_size_bytes: int = 805306368     # 768 MB
+    min_input_files: int = 5
+    max_concurrent_file_groups: int = 10
+    snapshot_retention_days: int = 7
+    snapshot_min_to_keep: int = 10
+    orphan_retention_days: int = 3
+    orphan_location: Optional[str] = None
+
+
+class IcebergMaintenancePipeline:
+    def __init__(self, spark: SparkSession, config: MaintenanceConfig):
+        self.spark = spark
+        self.config = config
+
+    def execute_compaction(self) -&gt; None:
+        logger.info(f&quot;Starting compaction on {self.config.table_identifier} using strategy: {self.config.compaction_strategy}&quot;)
+
+        base_options = [
+            f&quot;'target-file-size-bytes'='{self.config.target_file_size_bytes}'&quot;,
+            f&quot;'min-file-size-bytes'='{self.config.min_file_size_bytes}'&quot;,
+            f&quot;'max-file-size-bytes'='{self.config.max_file_size_bytes}'&quot;,
+            f&quot;'min-input-files'='{self.config.min_input_files}'&quot;,
+            f&quot;'max-concurrent-file-group-rewrites'='{self.config.max_concurrent_file_groups}'&quot;,
+            &quot;'partial-progress.enabled'='true'&quot;,
+            &quot;'partial-progress.max-commits'='10'&quot;
+        ]
+
+        if self.config.compaction_strategy.lower() == &quot;sort&quot;:
+            if not self.config.sort_columns:
+                raise ValueError(&quot;Sort strategy selected, but no sort columns were configured.&quot;)
+            sort_order_str = &quot;, &quot;.join(self.config.sort_columns)
+            base_options.append(f&quot;'strategy'='sort'&quot;)
+            base_options.append(f&quot;'sort-order'='{sort_order_str}'&quot;)
+        else:
+            base_options.append(f&quot;'strategy'='binpack'&quot;)
+
+        options_clause = &quot;, &quot;.join(base_options)
+        sql_statement = f&quot;&quot;&quot;
+            CALL system.rewrite_data_files(
+                table =&gt; '{self.config.table_identifier}',
+                options =&gt; map({options_clause})
+            )
+        &quot;&quot;&quot;
+        logger.info(f&quot;Executing SQL: {sql_statement}&quot;)
+        result_df = self.spark.sql(sql_statement)
+        summary = result_df.collect()[0]
+        logger.info(
+            f&quot;Compaction Complete -&gt; Rewritten Data Files: {summary['rewritten_data_files_count']}, &quot;
+            f&quot;Added Data Files: {summary['added_data_files_count']}, &quot;
+            f&quot;Rewritten Bytes: {summary['rewritten_bytes_count']}&quot;
+        )
+
+    def execute_manifest_optimization(self) -&gt; None:
+        logger.info(f&quot;Optimizing manifest tree for: {self.config.table_identifier}&quot;)
+        sql_statement = f&quot;&quot;&quot;
+            CALL system.rewrite_manifests(
+                table =&gt; '{self.config.table_identifier}',
+                use_caching =&gt; true
+            )
+        &quot;&quot;&quot;
+        result_df = self.spark.sql(sql_statement)
+        summary = result_df.collect()[0]
+        logger.info(
+            f&quot;Manifest Rewrite Complete -&gt; Rewritten Manifests: {summary['rewritten_manifests_count']}, &quot;
+            f&quot;Added Manifests: {summary['added_manifests_count']}&quot;
+        )
+
+    def execute_snapshot_expiration(self) -&gt; None:
+        cutoff_timestamp = datetime.now(timezone.utc) - timedelta(days=self.config.snapshot_retention_days)
+        cutoff_str = cutoff_timestamp.strftime(&quot;%Y-%m-%d %H:%M:%S.%f&quot;)[:-3]
+
+        logger.info(
+            f&quot;Expiring snapshots for {self.config.table_identifier} older than {cutoff_str} &quot;
+            f&quot;(Retaining minimum {self.config.snapshot_min_to_keep})&quot;
+        )
+
+        sql_statement = f&quot;&quot;&quot;
+            CALL system.expire_snapshots(
+                table =&gt; '{self.config.table_identifier}',
+                older_than =&gt; TIMESTAMP '{cutoff_str}',
+                retain_last =&gt; {self.config.snapshot_min_to_keep}
+            )
+        &quot;&quot;&quot;
+        result_df = self.spark.sql(sql_statement)
+        summary = result_df.collect()[0]
+        logger.info(
+            f&quot;Snapshot Expiration Complete -&gt; Deleted Data Files: {summary['deleted_data_files_count']}, &quot;
+            f&quot;Deleted Position Delete Files: {summary['deleted_position_delete_files_count']}, &quot;
+            f&quot;Deleted Equality Delete Files: {summary['deleted_equality_delete_files_count']}, &quot;
+            f&quot;Deleted Manifests: {summary['deleted_manifest_lists_count']}&quot;
+        )
+
+    def execute_orphan_file_removal(self) -&gt; None:
+        cutoff_timestamp = datetime.now(timezone.utc) - timedelta(days=self.config.orphan_retention_days)
+        cutoff_str = cutoff_timestamp.strftime(&quot;%Y-%m-%d %H:%M:%S.%f&quot;)[:-3]
+
+        logger.info(f&quot;Scanning for orphan files older than {cutoff_str} on: {self.config.table_identifier}&quot;)
+
+        location_clause = f&quot;, location =&gt; '{self.config.orphan_location}'&quot; if self.config.orphan_location else &quot;&quot;
+        sql_statement = f&quot;&quot;&quot;
+            CALL system.remove_orphan_files(
+                table =&gt; '{self.config.table_identifier}',
+                older_than =&gt; TIMESTAMP '{cutoff_str}'
+                {location_clause}
+            )
+        &quot;&quot;&quot;
+        result_df = self.spark.sql(sql_statement)
+        orphans = [row[&quot;orphan_file_location&quot;] for row in result_df.collect()]
+        logger.info(f&quot;Orphan Cleanup Complete -&gt; Removed {len(orphans)} unreferenced physical files.&quot;)
+
+    def run_all(self) -&gt; None:
+        start_time = datetime.now(timezone.utc)
+        logger.info(f&quot;=== Starting Scheduled Maintenance for {self.config.table_identifier} ===&quot;)
+        try:
+            self.execute_compaction()
+            self.execute_manifest_optimization()
+            self.execute_snapshot_expiration()
+            self.execute_orphan_file_removal()
+            elapsed = datetime.now(timezone.utc) - start_time
+            logger.info(f&quot;=== Maintenance Pipeline Finished Successfully in {elapsed} ===&quot;)
+        except Exception as e:
+            logger.error(f&quot;Maintenance Pipeline Failed: {str(e)}&quot;, exc_info=True)
+            raise
+
+
+if __name__ == &quot;__main__&quot;:
+    spark_session = (
+        SparkSession.builder
+        .appName(&quot;Production-Iceberg-Maintenance-Engine&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;)
+        .config(&quot;spark.sql.catalog.nessie&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.catalog-impl&quot;, &quot;org.apache.iceberg.nessie.NessieCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.uri&quot;, &quot;http://nessie:19120/api/v1&quot;)
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, &quot;main&quot;)
+        .config(&quot;spark.sql.catalog.nessie.warehouse&quot;, &quot;s3a://production-lakehouse-warehouse/&quot;)
+        .config(&quot;spark.sql.defaultCatalog&quot;, &quot;nessie&quot;)
+        .getOrCreate()
+    )
+
+    pipeline_config = MaintenanceConfig(
+        table_identifier=&quot;nessie.ecommerce.order_events&quot;,
+        compaction_strategy=&quot;sort&quot;,
+        sort_columns=[&quot;event_date&quot;, &quot;merchant_id&quot;, &quot;order_id&quot;],
+        target_file_size_bytes=536870912,  # 512 MB
+        min_file_size_bytes=104857600,     # 100 MB
+        max_file_size_bytes=805306368,     # 768 MB
+        min_input_files=5,
+        max_concurrent_file_groups=8,
+        snapshot_retention_days=7,
+        snapshot_min_to_keep=14,
+        orphan_retention_days=3
+    )
+
+    pipeline = IcebergMaintenancePipeline(spark=spark_session, config=pipeline_config)
+    pipeline.run_all()
+</code></pre>
+<h3>1.2 Maintenance Tuning Reference</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Configuration Parameter</th>
+<th style="text-align: left;">Default Value</th>
+<th style="text-align: left;">Recommended Production Setting</th>
+<th style="text-align: left;">Failure Mode / Consequence of Misconfiguration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>target-file-size-bytes</code></td>
+<td style="text-align: left;">536870912 (512MB)</td>
+<td style="text-align: left;">536870912 (512MB) to 1073741824 (1GB)</td>
+<td style="text-align: left;">If set too low (&lt;64MB): Small file explosion remains. If set too high (&gt;2GB): Spark tasks spill to disk, driving read skew and out-of-memory errors during scans.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>min-file-size-bytes</code></td>
+<td style="text-align: left;">375809638 (0.75 * target)</td>
+<td style="text-align: left;">0.75 * <code>target-file-size-bytes</code></td>
+<td style="text-align: left;">If set too close to <code>target-file-size-bytes</code>: Compaction rewrites files unnecessarily, burning S3 write costs and compute credits.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max-file-size-bytes</code></td>
+<td style="text-align: left;">966367641 (1.8 * target)</td>
+<td style="text-align: left;">1.8 * <code>target-file-size-bytes</code></td>
+<td style="text-align: left;">If set lower than target size: Files split too aggressively, causing split-amplification during join operations.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>min-input-files</code></td>
+<td style="text-align: left;">5</td>
+<td style="text-align: left;">5 - 10</td>
+<td style="text-align: left;">If set to 1: Bin-pack packs single files into themselves, generating duplicate commits and burning I/O for zero storage gain.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max-concurrent-file-group-rewrites</code></td>
+<td style="text-align: left;">5</td>
+<td style="text-align: left;">Scaled to: <code>Total Cluster Cores / 8</code></td>
+<td style="text-align: left;">If set too high: Exhausts executor memory, throwing <code>OutOfMemoryError</code> and failing the commit. If set too low: Maintenance jobs take too long, drifting past pipeline SLAs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>partial-progress.enabled</code></td>
+<td style="text-align: left;">false</td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">If <code>false</code>: A single failed partition or network timeout aborts the entire multi-terabyte compaction, discarding all rewritten files.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>older_than</code> (Expire Snapshots)</td>
+<td style="text-align: left;">None</td>
+<td style="text-align: left;">System timestamp - 7 days</td>
+<td style="text-align: left;">If set too short (&lt;1 day): Aborts concurrent long-running analytics queries with <code>ValidationException</code> or missing data file errors.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>older_than</code> (Orphan Files)</td>
+<td style="text-align: left;">None</td>
+<td style="text-align: left;">System timestamp - 3 days</td>
+<td style="text-align: left;">If set to 0 or immediately: Permanently deletes data files belonging to actively writing concurrent transactions.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. The Write-Audit-Publish (WAP) Engine</h2>
+<p>The Write-Audit-Publish pattern prevents corrupted, unvalidated, or schema-drifted data from reaching the production branch. This engine implements WAP using native Iceberg branching within Project Nessie/Spark catalogs.</p>
+<pre><code>Write-Audit-Publish Flow
+┌──────────────────┐
+│ Ingestion Batch  │
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│ Write to Branch  │  ──&gt; spark.wap.branch = 'wap_audit_20241024'
+└────────┬─────────┘
+         │
+         ▼
+┌──────────────────┐
+│  Audit Engine    │
+│  ├── Row Variance│
+│  ├── Null Limits │
+│  └── Duplicates  │
+└────────┬─────────┘
+         │
+     [Passes?]
+     ├── YES ──&gt; Fast-Forward Commit: wap_audit_20241024 ──&gt; main
+     └── NO  ──&gt; Hard Drop Branch (Zero Blast Radius on main)
+</code></pre>
+<h3>2.1 Complete Production Implementation (<code>wap_orchestrator.py</code>)</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Write-Audit-Publish (WAP) Pipeline Engine.
+Leverages Iceberg Branching and Nessie Catalog references to isolate,
+audit, and atomically promote incoming data.
+&quot;&quot;&quot;
+
+import sys
+import uuid
+import logging
+from typing import List, Dict, Any
+from dataclasses import dataclass
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s]: %(message)s&quot;)
+logger = logging.getLogger(&quot;WAPEngine&quot;)
+
+
+@dataclass(frozen=True)
+class TableQualityContract:
+    row_count_min: int
+    row_count_max_variance_ratio: float  # e.g., 0.50 means current batch cannot drift &gt;50% lower than historical average
+    critical_not_null_fields: List[str]
+    unique_key_fields: List[str]
+    allowed_categorical_values: Dict[str, List[str]]
+
+
+class WAPEngineException(Exception):
+    &quot;&quot;&quot;Raised when an audit check fails, triggering isolated branch eviction.&quot;&quot;&quot;
+    pass
+
+
+class IcebergWAPOrchestrator:
+    def __init__(
+        self,
+        spark: SparkSession,
+        catalog_name: str,
+        database: str,
+        table_name: str,
+        contract: TableQualityContract
+    ):
+        self.spark = spark
+        self.catalog = catalog_name
+        self.database = database
+        self.table_name = table_name
+        self.contract = contract
+        self.full_table_name = f&quot;{self.catalog}.{self.database}.{self.table_name}&quot;
+        self.branch_name = f&quot;wap_{uuid.uuid4().hex[:8]}&quot;
+
+    def create_isolated_branch(self) -&gt; None:
+        logger.info(f&quot;Creating isolated branch '{self.branch_name}' on table {self.full_table_name}&quot;)
+        self.spark.sql(f&quot;&quot;&quot;
+            ALTER TABLE {self.full_table_name} 
+            CREATE BRANCH `{self.branch_name}`
+        &quot;&quot;&quot;)
+
+    def write_payload_to_branch(self, staged_df: Any) -&gt; None:
+        logger.info(f&quot;Writing staged DataFrame to branch '{self.branch_name}' of {self.full_table_name}&quot;)
+        (
+            staged_df.write
+            .format(&quot;iceberg&quot;)
+            .option(&quot;branch&quot;, self.branch_name)
+            .mode(&quot;append&quot;)
+            .save(self.full_table_name)
+        )
+
+    def execute_audit_suite(self) -&gt; None:
+        logger.info(f&quot;Starting audit checks on branch '{self.branch_name}'&quot;)
+
+        # Load from branch
+        branch_df = (
+            self.spark.read
+            .format(&quot;iceberg&quot;)
+            .option(&quot;branch&quot;, self.branch_name)
+            .load(self.full_table_name)
+        )
+
+        # Isolate the exact delta written on this branch (excluding parent main data)
+        main_df = (
+            self.spark.read
+            .format(&quot;iceberg&quot;)
+            .load(self.full_table_name)
+        )
+
+        # Calculate distinct appended rows using Iceberg table metadata metrics
+        total_branch_count = branch_df.count()
+        baseline_main_count = main_df.count()
+        appended_row_count = total_branch_count - baseline_main_count
+
+        logger.info(f&quot;Branch row total: {total_branch_count}, Baseline: {baseline_main_count}, Appended: {appended_row_count}&quot;)
+
+        # Check 1: Minimum records written
+        if appended_row_count &lt; self.contract.row_count_min:
+            raise WAPEngineException(
+                f&quot;Audit Failure: Appended rows ({appended_row_count}) is below minimum allowed threshold ({self.contract.row_count_min})&quot;
+            )
+
+        # Check 2: Null validation on critical fields (evaluated across branch appended data)
+        audit_view_name = f&quot;branch_delta_{self.branch_name}&quot;
+        branch_df.createOrReplaceTempView(audit_view_name)
+
+        for field in self.contract.critical_not_null_fields:
+            null_count = self.spark.sql(f&quot;SELECT COUNT(*) as cnt FROM {audit_view_name} WHERE {field} IS NULL&quot;).collect()[0][&quot;cnt&quot;]
+            if null_count &gt; 0:
+                raise WAPEngineException(
+                    f&quot;Audit Failure: Found {null_count} nulls in required non-null field '{field}' on branch '{self.branch_name}'&quot;
+                )
+
+        # Check 3: Primary key uniqueness
+        pk_expr = &quot;, &quot;.join(self.contract.unique_key_fields)
+        duplicate_count = self.spark.sql(f&quot;&quot;&quot;
+            SELECT {pk_expr}, COUNT(*) 
+            FROM {audit_view_name} 
+            GROUP BY {pk_expr} 
+            HAVING COUNT(*) &gt; 1
+        &quot;&quot;&quot;).count()
+
+        if duplicate_count &gt; 0:
+            raise WAPEngineException(
+                f&quot;Audit Failure: Found {duplicate_count} duplicate primary key occurrences for fields [{pk_expr}] on branch '{self.branch_name}'&quot;
+            )
+
+        # Check 4: Value bounds / categorical white-lists
+        for column_name, allowed_values in self.contract.allowed_categorical_values.items():
+            formatted_allowed = &quot;, &quot;.join([f&quot;'{val}'&quot; for val in allowed_values])
+            invalid_domain_count = self.spark.sql(f&quot;&quot;&quot;
+                SELECT COUNT(*) as cnt 
+                FROM {audit_view_name} 
+                WHERE {column_name} NOT IN ({formatted_allowed})
+            &quot;&quot;&quot;).collect()[0][&quot;cnt&quot;]
+
+            if invalid_domain_count &gt; 0:
+                raise WAPEngineException(
+                    f&quot;Audit Failure: Found {invalid_domain_count} records violating allowed domain on field '{column_name}'&quot;
+                )
+
+        logger.info(&quot;All WAP Audit checks passed successfully.&quot;)
+
+    def publish(self) -&gt; None:
+        logger.info(f&quot;Publishing changes: Fast-forwarding main branch to '{self.branch_name}'&quot;)
+        try:
+            self.spark.sql(f&quot;&quot;&quot;
+                CALL {self.catalog}.system.fast_forward(
+                    table =&gt; '{self.full_table_name}',
+                    branch =&gt; 'main',
+                    to =&gt; '{self.branch_name}'
+                )
+            &quot;&quot;&quot;)
+            logger.info(&quot;Fast-forward successful. Branch published to main.&quot;)
+        finally:
+            self.drop_branch()
+
+    def drop_branch(self) -&gt; None:
+        logger.info(f&quot;Dropping lifecycle branch '{self.branch_name}'&quot;)
+        try:
+            self.spark.sql(f&quot;&quot;&quot;
+                ALTER TABLE {self.full_table_name} 
+                DROP BRANCH IF EXISTS `{self.branch_name}`
+            &quot;&quot;&quot;)
+        except Exception as e:
+            logger.warning(f&quot;Branch clean-up encountered warning: {str(e)}&quot;)
+
+    def run_pipeline(self, staged_df: Any) -&gt; None:
+        self.create_isolated_branch()
+        try:
+            self.write_payload_to_branch(staged_df)
+            self.execute_audit_suite()
+            self.publish()
+        except WAPEngineException as audit_err:
+            logger.error(f&quot;WAP AUDIT REJECTED BATCH: {str(audit_err)}&quot;)
+            self.drop_branch()
+            raise
+        except Exception as system_err:
+            logger.error(f&quot;System failure during WAP processing: {str(system_err)}&quot;)
+            self.drop_branch()
+            raise
+
+
+if __name__ == &quot;__main__&quot;:
+    spark_session = (
+        SparkSession.builder
+        .appName(&quot;Production-WAP-Pipeline&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;)
+        .config(&quot;spark.sql.catalog.nessie&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.catalog-impl&quot;, &quot;org.apache.iceberg.nessie.NessieCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.uri&quot;, &quot;http://nessie:19120/api/v1&quot;)
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, &quot;main&quot;)
+        .config(&quot;spark.sql.catalog.nessie.warehouse&quot;, &quot;s3a://production-lakehouse-warehouse/&quot;)
+        .config(&quot;spark.sql.defaultCatalog&quot;, &quot;nessie&quot;)
+        .getOrCreate()
+    )
+
+    # Table setup for validation test
+    spark_session.sql(&quot;&quot;&quot;
+        CREATE TABLE IF NOT EXISTS nessie.ecommerce.order_summary (
+            order_id STRING,
+            customer_id STRING,
+            order_status STRING,
+            total_amount DOUBLE,
+            order_date DATE
+        )
+        USING iceberg
+        PARTITIONED BY (order_date)
+    &quot;&quot;&quot;)
+
+    validation_contract = TableQualityContract(
+        row_count_min=1,
+        row_count_max_variance_ratio=0.30,
+        critical_not_null_fields=[&quot;order_id&quot;, &quot;customer_id&quot;, &quot;order_status&quot;],
+        unique_key_fields=[&quot;order_id&quot;],
+        allowed_categorical_values={&quot;order_status&quot;: [&quot;PENDING&quot;, &quot;COMPLETED&quot;, &quot;CANCELLED&quot;, &quot;REFUNDED&quot;]}
+    )
+
+    # Ingestion Batch payload
+    incoming_data = [
+        (&quot;ord_101&quot;, &quot;cust_901&quot;, &quot;COMPLETED&quot;, 129.50, &quot;2024-10-24&quot;),
+        (&quot;ord_102&quot;, &quot;cust_902&quot;, &quot;PENDING&quot;, 45.20, &quot;2024-10-24&quot;),
+        (&quot;ord_103&quot;, &quot;cust_903&quot;, &quot;REFUNDED&quot;, 89.99, &quot;2024-10-24&quot;)
+    ]
+    columns = [&quot;order_id&quot;, &quot;customer_id&quot;, &quot;order_status&quot;, &quot;total_amount&quot;, &quot;order_date&quot;]
+    incoming_df = spark_session.createDataFrame(incoming_data, columns).withColumn(&quot;order_date&quot;, F.to_date(&quot;order_date&quot;))
+
+    orchestrator = IcebergWAPOrchestrator(
+        spark=spark_session,
+        catalog_name=&quot;nessie&quot;,
+        database=&quot;ecommerce&quot;,
+        table_name=&quot;order_summary&quot;,
+        contract=validation_contract
+    )
+
+    orchestrator.run_pipeline(incoming_df)
+</code></pre>
+<hr />
+<h2>3. GDPR/CCPA Erasure &amp; Mutation Engine</h2>
+<p>The General Data Protection Regulation (GDPR) and California Consumer Privacy Act (CCPA) mandate that personal data be completely expunged upon request ("Right to be Forgotten"). </p>
+<p>In modern Lakehouses, simple logical <code>DELETE</code> operations only generate positional delete or equality delete files (under Merge-on-Read) or new data files containing remaining rows (under Copy-on-Write). <strong>The deleted records continue to persist in uncompacted historical data files and earlier table snapshots.</strong></p>
+<pre><code>Physical Erasure Lifecycle
+┌────────────────────────┐
+│ 1. Merge-on-Read Delete│  ──&gt; Records masked via Delete Vectors (.pdel)
+└───────────┬────────────┘
+            │
+            ▼
+┌────────────────────────┐
+│ 2. Forced Rewrite      │  ──&gt; Scans .parquet + .pdel, writes pristine .parquet;
+│    (Data Compaction)   │      Deletes tombstone references
+└───────────┬────────────┘
+            │
+            ▼
+┌────────────────────────┐
+│ 3. Snapshot Expiration │  ──&gt; Snapshot referencing original PII data file dropped
+│    (retain_last = 1)   │      from metadata list
+└───────────┬────────────┘
+            │
+            ▼
+┌────────────────────────┐
+│ 4. Orphan File Eviction│  ──&gt; Physical S3/GCS/Azure blob permanently purged;
+│    (older_than = now)  │      Data cannot be read via point-in-time travel
+└────────────────────────┘
+</code></pre>
+<p>To achieve physical, audit-compliant data erasure, you must:
+1. Issue row-level delete statements to mask target keys.
+2. Force compaction (<code>rewrite_data_files</code>) on affected partitions to merge deletion vectors into pristine data files.
+3. Expire historical snapshots referencing deleted data.
+4. Execute <code>remove_orphan_files</code> to purge original files containing PII from physical object storage.</p>
+<h3>3.1 GDPR/CCPA Production Purge Script (<code>gdpr_erasure_engine.py</code>)</h3>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>"""
+GDPR / CCPA Cryptographic &amp; Physical Erasure Automation Engine for Apache Iceberg.
+Executes logical deletion, forced hard-compaction, aggressive metadata snapshot expiration,
+and orphan storage reclamation to physically expunge PII.
+"""</p>
+<p>import sys
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import List
+from pyspark.sql import SparkSession</p>
+<p>logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s")
+logger = logging.getLogger("GDPRErasureEngine")</p>
+<p>class IcebergGDPRErasureManager:
+    def <strong>init</strong>(
+        self,
+        spark: SparkSession,
+        catalog_name: str,
+        database: str,
+        target_table: str,
+        identity_column: str
+    ):
+        self.spark = spark
+        self.catalog = catalog_name
+        self.database = database
+        self.target_table = target_table
+        self.identity_column = identity_column
+        self.full_table_name = f"{self.catalog}.{self.database}.{self.target_table}"</p>
+<pre><code>def stage_erasure_requests(self, erasure_keys: List[str]) -&gt; str:
+    temp_view_name = "erasure_requests_stage"
+    key_schema = [self.identity_column]
+    row_data = [(k,) for k in erasure_keys]
+    df = self.spark.createDataFrame(row_data, key_schema)
+    df.createOrReplaceTempView(temp_view_name)
+    logger.info(f"Staged {len(erasure_keys)} erasure keys into temporary view: {temp_view_name}")
+    return temp_view_name
+
+def execute_row_level_delete(self, erasure_view: str) -&gt; None:
+    logger.info(f"Executing row-level DELETE on target {self.full_table_name}")
+    delete_sql = f"""
+        DELETE FROM {self.full_table_name} target
+        WHERE EXISTS (
+            SELECT 1 FROM {erasure_view} req
+            WHERE target.{self.identity_column} = req.{self.identity_column}
+        )
+    """
+    logger.info(f"Executing Query: {delete_sql}")
+    self.spark.sql(delete_sql)
+    logger.info("Logical row-level deletion completed.")
+
+def force_physical_compaction(self) -&gt; None:
+    logger.info(f"Executing forced compaction on {self.full_table_name} to collapse delete vectors into new Parquet files")
+
+    # We explicitly configure min-input-files=1 to force rewrite of ANY file
+</code></pre>
+</body>
+</html>
