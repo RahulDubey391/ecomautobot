@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Production Apache Spark Tuning Engine: PySpark Memory Optimization, AQE, Skew Joins & Streaming Architecture</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master OOM Triage Checklist, Spark UI Audit Rubric &amp; Swipe File</h1>
+<hr />
+<h2>1. The Production OOM Triage Decision Tree</h2>
+<p>When an Apache Spark job fails due to an Out Of Memory (OOM) event or node eviction, standard logs often display vague exceptions (<code>ExecutorLostFailure</code>, <code>Exit code 137</code>, or <code>Connection reset by peer</code>). Use this structured triage engine to pinpoint the precise failure domain within 5 minutes.</p>
+<pre><code>                                [ Spark Job Failure ]
+                                          |
+                     Is the failure on the Driver or Executor?
+                                    /           \
+                           Driver  /             \ Executor
+                                  /               \
+            +------------------------+      +------------------------+
+            | Check Driver Logfiles  |      | Identify Exit Code     |
+            +------------------------+      +------------------------+
+                        |                                |
+            Is &quot;Java heap space&quot; present?       +--------+--------+
+                    /        \                  |                 |
+             YES   /          \  NO         Exit Code 137     Exit Code 1
+                  v            v           (SIGKILL / OOM)    (JVM Error)
+         [Pattern D1]     [Pattern D2]          |                 |
+         Uncapped         Metastore/RPC   Is container       Is &quot;Java heap space&quot;
+         Collect/Broadcast Flood          killed by YARN/K8s? in executor stderr?
+                                               /     \             /     \
+                                         YES  /       \ NO     YES/       \ NO
+                                             v         v         v         v
+                                        [Pattern E1] [Pattern E2] [Pattern E3] [Pattern E4]
+                                        Off-Heap /   OS Memory    On-Heap Data PySpark
+                                        PyArrow      Starvation   Skew / Spill UDF Leak
+</code></pre>
+<h3>OOM Triage Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Error Signature</th>
+<th style="text-align: left;">Fault Domain</th>
+<th style="text-align: left;">Immediate Diagnostic Commands</th>
+<th style="text-align: left;">Definitive Resolution Configuration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>java.lang.OutOfMemoryError: Java heap space</code> (Driver logs)</td>
+<td style="text-align: left;"><strong>Driver On-Heap</strong></td>
+<td style="text-align: left;"><code>grep -i "collect\|toPandas" src/</code> <br> <code>grep -i "BroadcastExchangeExec" plan.txt</code></td>
+<td style="text-align: left;"><code>spark.driver.memory</code> $\uparrow$ <br> <code>spark.sql.autoBroadcastJoinThreshold = -1</code> (test) <br> Replace <code>.collect()</code> with <code>.toLocalIterator()</code> or storage write</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Container killed by YARN for exceeding memory limits</code> / K8s <code>ExitCode: 137 (OOMKilled)</code></td>
+<td style="text-align: left;"><strong>Executor Off-Heap / Native Memory</strong></td>
+<td style="text-align: left;"><code>kubectl describe pod &lt;pod_name&gt;</code> <br> Check: <code>Memory Overhead Exceeded</code> vs <code>cgroup limit</code></td>
+<td style="text-align: left;"><code>spark.executor.memoryOverhead</code> $\uparrow$ <br> Calculate: $\max(384\text{MB}, 0.10 \times \text{ExecMemory})$ <br> Set: <code>spark.executor.memoryOverheadFactor = 0.20</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>java.lang.OutOfMemoryError: Java heap space</code> (Executor logs)</td>
+<td style="text-align: left;"><strong>Executor On-Heap (Data Skew / Spill Failure)</strong></td>
+<td style="text-align: left;">Inspect Spark UI Stages $\rightarrow$ Max vs. 75th percentile Task Deserialization/Shuffle Read</td>
+<td style="text-align: left;"><code>spark.sql.shuffle.partitions</code> $\uparrow$ <br> Enable AQE: <code>spark.sql.adaptive.skewJoin.enabled = true</code> <br> <code>spark.memory.fraction = 0.80</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>org.apache.spark.api.python.PythonException: Python worker exited unexpectedly</code></td>
+<td style="text-align: left;"><strong>PySpark Worker Native Memory</strong></td>
+<td style="text-align: left;"><code>top -b -n 1 -u spark</code> inside container <br> Scan for Arrow streaming fragmentation</td>
+<td style="text-align: left;"><code>spark.python.worker.memory = 512m</code> <br> Set: <code>spark.executorEnv.ARROW_DEFAULT_MEMORY_POOL = system</code> <br> Batch iterate UDFs (<code>@pandas_udf</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>ExecutorLostFailure: Remote RPC client disassociated</code> / <code>Heartbeat missing</code></td>
+<td style="text-align: left;"><strong>GC Pauses / Thread Starvation</strong></td>
+<td style="text-align: left;">Inspect Executor Logs: <code>grep -i "Total GC time" stdout</code> <br> Check if GC time $&gt; 10\%$ of Task Duration</td>
+<td style="text-align: left;">Transition to G1GC: <code>-XX:+UseG1GC</code> <br> <code>-XX:InitiatingHeapOccupancyPercent=35</code> <br> Reduce executor cores to 4 or 5</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Step-by-Step Triage Execution Commands</h3>
+<h4>1. Confirm Kubernetes or YARN CGroup Termination</h4>
+<p>Run this diagnostic command directly against your cluster control plane to extract the hardware termination event:</p>
+<pre><code class="language-bash"># Kubernetes: Inspect if container was terminated by node OOM killer (exit code 137)
+kubectl get pods -l spark-app-selector=your-app-id \
+  -o jsonpath='{range .items[*]}{.metadata.name}{&quot;\t&quot;}{.status.containerStatuses[*].lastState.terminated.reason}{&quot;\tExitCode:&quot;}{.status.containerStatuses[*].lastState.terminated.exitCode}{&quot;\n&quot;}{end}' \
+  | grep -E &quot;OOMKilled|137&quot;
+
+# YARN: Extract container diagnostics from Resource Manager CLI
+yarn logs -applicationId application_1699999999999_0001 | \
+  grep -E -C 3 &quot;Container killed by YARN for exceeding memory limits&quot;
+</code></pre>
+<h4>2. Verify Off-Heap vs. On-Heap Deficits via Executor JMX/Process Dumps</h4>
+<p>If the container was killed by Exit Code 137, execute a live thread and memory diagnostic within a reproduction pod:</p>
+<pre><code class="language-bash"># Target the active Spark executor PID
+SPARK_PID=$(jps | grep CoarseGrainedExecutorBackend | awk '{print $1}')
+
+# 1. Print current JVM Heap configuration vs used memory
+jcmd $SPARK_PID VM.flags -all | grep -E &quot;MaxHeapSize|InitialHeapSize&quot;
+jstat -gcutil $SPARK_PID 1000 5
+
+# 2. Extract Linux native process memory mapping (inspect [anon] blocks = off-heap/PyArrow/JNI allocations)
+pmap -x $SPARK_PID | sort -k 3 -n -r | head -n 30
+</code></pre>
+<hr />
+<h2>2. Spark UI Deep-Dive Audit Rubric</h2>
+<p>When auditing an active or completed Spark application, run every stage through this quantitative audit checklist.</p>
+<pre><code>                          [ SPARK UI STAGE TAB ]
+                                    |
+          +-------------------------+-------------------------+
+          |                                                   |
+[ Task Metric Distribution ]                        [ Aggregate Metrics ]
+          |                                                   |
+Are Max metrics &gt; 3x 75th percentile?           Check &quot;Spill (Memory)&quot; vs
+          |                                         &quot;Spill (Disk)&quot;
+     +----+----+                                              |
+     |         |                                      +-------+-------+
+    YES        NO                                     |               |
+     |         |                                 Spill &gt; 0      Spill == 0
+     v         v                                      |               |
+Severe Data  Homogeneous                         High Memory    Check Shuffle
+Skew         Distribution                        Starvation     Read / Network
+</code></pre>
+<h3>Spark UI Quantitative Inspection Protocol</h3>
+<pre><code>+-----------------------------------------------------------------------------------------+
+| STEP 1: STAGE SUMMARY METRICS TABLE                                                     |
+|                                                                                         |
+| Metric               Min      25th %ile   Median   75th %ile   95th %ile   Max          |
+| Duration             1.2 s    1.4 s       1.5 s    1.8 s       12.1 s      4.2 min  &lt;-- [!] SKEW |
+| Task Deserialization 12 ms    15 ms       14 ms    18 ms       22 ms       45 ms        |
+| GC Time              40 ms    52 ms       55 ms    61 ms       1.2 s       38.4 s   &lt;-- [!] GC LOCK |
+| Spill (Memory)       0 B      0 B         0 B      0 B         1.2 GB      14.8 GB  &lt;-- [!] SPILL |
+| Spill (Disk)         0 B      0 B         0 B      0 B         240 MB      3.1 GB       |
++-----------------------------------------------------------------------------------------+
+</code></pre>
+<h3>Spark UI Red-Flag Audit Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">UI Location</th>
+<th style="text-align: left;">Observed Metric / Visual Pattern</th>
+<th style="text-align: left;">Quantitative Condition</th>
+<th style="text-align: left;">Root Cause Diagnostic</th>
+<th style="text-align: left;">Direct Configuration Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Stages Tab</strong> $\rightarrow$ Metric Distribution</td>
+<td style="text-align: left;">Max Duration $\gg$ 75th Percentile Duration</td>
+<td style="text-align: left;">$\frac{\text{Max Duration}}{\text{Median Duration}} &gt; 3.0$</td>
+<td style="text-align: left;"><strong>Severe Data Skew</strong>: Single partition processes orders of magnitude more records than sibling tasks.</td>
+<td style="text-align: left;"><code>spark.sql.adaptive.enabled = true</code><br><code>spark.sql.adaptive.skewJoin.enabled = true</code><br><code>spark.sql.adaptive.skewJoin.skewedPartitionFactor = 3</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Stages Tab</strong> $\rightarrow$ Aggregate Metrics</td>
+<td style="text-align: left;">Spill (Memory) and Spill (Disk) are visible</td>
+<td style="text-align: left;">$\text{Spill (Disk)} &gt; 0$</td>
+<td style="text-align: left;"><strong>Execution Memory Starvation</strong>: Working set (Sort/Aggregate) exceeds available execution space in <code>spark.memory.fraction</code>.</td>
+<td style="text-align: left;">Double partition count via <code>repartition()</code> or configure:<br><code>spark.sql.shuffle.partitions = (InputDataBytes / 134217728)</code><br><code>spark.memory.fraction = 0.80</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Executors Tab</strong></td>
+<td style="text-align: left;">GC Time / Task Time Ratio</td>
+<td style="text-align: left;">$\frac{\sum \text{Task GC Time}}{\sum \text{Task Time}} &gt; 0.10$</td>
+<td style="text-align: left;"><strong>Garbage Collection Thrashing</strong>: Millions of short-lived Java objects causing frequent Stop-The-World mark-sweep events.</td>
+<td style="text-align: left;">Switch to G1GC.<br><code>-XX:G1HeapRegionSize=32m</code><br><code>-XX:InitiatingHeapOccupancyPercent=35</code><br>Check for <code>.map(row -&gt; new Object())</code> patterns.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SQL/AQE Tab</strong></td>
+<td style="text-align: left;"><code>SortMergeJoin</code> with large <code>Exchange hashpartitioning</code></td>
+<td style="text-align: left;">Data size of one side $&lt; 100\text{MB}$</td>
+<td style="text-align: left;"><strong>Inefficient Join Strategy</strong>: Engine elected a full shuffle join instead of broadcasting a lightweight lookup table.</td>
+<td style="text-align: left;"><code>spark.sql.autoBroadcastJoinThreshold = 67108864</code> (64MB)<br>Use explicit Hint: <code>/*+ BROADCAST(small_table) */</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Stages Tab</strong></td>
+<td style="text-align: left;">Task Deserialization Time is elevated</td>
+<td style="text-align: left;">$\text{Task Deser} &gt; 1.0\text{ s}$</td>
+<td style="text-align: left;"><strong>Bloated Task Closures</strong>: A massive Python/Java object or un-broadcast dictionary was serialized into every task configuration.</td>
+<td style="text-align: left;">Run <code>sys.getsizeof()</code> on serialized objects.<br>Explicitly broadcast state using <code>sc.broadcast()</code>. Avoid referencing local driver dataframes inside maps.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Executors Tab</strong></td>
+<td style="text-align: left;">Disk Usage on Executors approaches Capacity</td>
+<td style="text-align: left;">Disk fills up during Sort/Shuffle stages</td>
+<td style="text-align: left;"><strong>Shuffle Amplification / Explosion</strong>: Cartesian joins or inadequate compression causing multi-terabyte uncompressed shuffle output.</td>
+<td style="text-align: left;">Check join predicates for cartesian explosion.<br>Set: <code>spark.shuffle.compress = true</code><br><code>spark.io.compression.codec = lz4</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. Low-Pause Garbage Collection (G1GC) Production Cheat Sheet</h2>
+<p>Standard parallel garbage collection (<code>ParallelGC</code>) causes significant Stop-the-World (STW) pauses when executor heaps scale past 16 GB. For Spark heaps between 16 GB and 64 GB, standardizing on G1GC with proactive pause targets prevents connection drops, unblocks heartbeat listeners, and mitigates <code>ExecutorLostFailure</code>.</p>
+<pre><code>        SPARK EXECUTOR HEAP SPACE (e.g. 32 GB TOTAL)
++-------------------------------------------------------------+
+|                     G1 Heap Regions (32MB Each)             |
+|  +-------+  +-------+  +-------+  +-------+  +-------+     |
+|  | Eden  |  | Surv  |  | Free  |  | Old   |  | Old   |     |
+|  +-------+  +-------+  +-------+  +-------+  +-------+     |
+|  +-------+  +-------+  +-------+  +-------+  +-------+     |
+|  | Old   |  | Free  |  | Humong|  | Eden  |  | Surv  |     |
+|  +-------+  +-------+  +-------+  +-------+  +-------+     |
++-------------------------------------------------------------+
+        ^
+        |-- Humongous Allocation Trap: Objects &gt; 50% Region Size (16MB)
+            bypass young gen and write directly to Old Gen, 
+            triggering concurrent mark cycles and premature STW GC!
+</code></pre>
+<h3>Production G1GC Flag Parameters</h3>
+<pre><code class="language-bash"># ==============================================================================
+# SPARK PRODUCTION G1GC CONFIGURATION (Executors: 16 GB - 64 GB Heap)
+# Append this verbatim to: spark.executor.extraJavaOptions
+# ==============================================================================
+-XX:+UseG1GC \
+-XX:InitiatingHeapOccupancyPercent=35 \
+-XX:MaxGCPauseMillis=200 \
+-XX:G1ReservePercent=15 \
+-XX:G1HeapRegionSize=32m \
+-XX:+ParallelRefProcEnabled \
+-XX:+UnlockDiagnosticVMOptions \
+-XX:G1SummarizeRSetStatsPeriod=0
+</code></pre>
+<h3>G1GC Configuration Rationale &amp; Tuning Levers</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">JVM Flag</th>
+<th style="text-align: left;">Recommended Value</th>
+<th style="text-align: left;">Engineering Purpose</th>
+<th style="text-align: left;">Failure Mode if Misconfigured</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>-XX:+UseG1GC</code></td>
+<td style="text-align: left;">Active</td>
+<td style="text-align: left;">Selects the Garbage-First collector designed for multi-gigabyte partitioned heaps.</td>
+<td style="text-align: left;">Deprecated <code>ParallelGC</code> pauses cluster for minutes during OldGen mark-sweep on heaps $&gt;16\text{GB}$.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>-XX:InitiatingHeapOccupancyPercent</code></td>
+<td style="text-align: left;"><code>35</code> (Default: 45)</td>
+<td style="text-align: left;">Triggers the concurrent marking cycle earlier at 35% Old Generation occupancy.</td>
+<td style="text-align: left;">If set too high (e.g., $&gt;60$), allocation rate outpaces GC cycle, inducing catastrophic <strong>To-space Exhaustion</strong> (Full STW GC).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>-XX:MaxGCPauseMillis</code></td>
+<td style="text-align: left;"><code>200</code></td>
+<td style="text-align: left;">Target ceiling for STW pauses during young-generation evacuations.</td>
+<td style="text-align: left;">Setting too low ($&lt;50\text{ms}$) causes G1 to run continuously, starving the CPU of application execution cycles.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>-XX:G1ReservePercent</code></td>
+<td style="text-align: left;"><code>15</code> (Default: 10)</td>
+<td style="text-align: left;">Headroom buffer held unallocated to prevent spillover during concurrent evacuations.</td>
+<td style="text-align: left;">Setting $&lt;10$ with heavy object instantiation causes immediate promotion failures and synchronous full garbage collections.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>-XX:G1HeapRegionSize</code></td>
+<td style="text-align: left;"><code>32m</code></td>
+<td style="text-align: left;">Sets logical chunk region size. Must be a power of 2 ($1\text{m}$ to $32\text{m}$). Max is 32MB.</td>
+<td style="text-align: left;">If left at default ($1\text{m}-4\text{m}$), any Spark partition/buffer $&gt;16\text{MB}$ becomes a <strong>Humongous Object</strong>, forcing premature Old Gen allocations.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>-XX:+ParallelRefProcEnabled</code></td>
+<td style="text-align: left;">Active</td>
+<td style="text-align: left;">Parallelizes the processing of Weak, Soft, and Phantom references via multiple GC worker threads.</td>
+<td style="text-align: left;">Single-threaded reference processing leads to multi-second delays after massive shuffle operations.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Cloud Infrastructure &amp; Cost Reduction Formulas</h2>
+<p>Eliminate cloud overprovisioning using deterministic physical sizing calculations rather than arbitrary node selections.</p>
+<h3>Instance Rightsizing Mathematical Framework</h3>
+<p>Calculate your target executor memory, overhead, and core layouts using the following system of equations:</p>
+<h4>1. Core Allocation Rule</h4>
+<p>Assign 4 to 5 vCPUs per executor to balance I/O throughput with GC parallelization limits:
+$$\text{ExecCores} \in [4, 5]$$</p>
+<h4>2. Node Usable Core Constraint</h4>
+<p>Given a raw VM with $C_{\text{node}}$ physical cores, reserve 1 core for Node Agent/OS Daemon processes:
+$$C_{\text{usable}} = C_{\text{node}} - 1$$
+$$\text{ExecutorsPerNode} = \lfloor \frac{C_{\text{usable}}}{\text{ExecCores}} \rfloor$$</p>
+<h4>3. Memory Allocation Split</h4>
+<p>For total node RAM $M_{\text{node}}$, allocate $M_{\text{system}} = \max(2\text{GB}, 0.05 \times M_{\text{node}})$ for the OS and daemons:
+$$M_{\text{usable}} = M_{\text{node}} - M_{\text{system}}$$
+$$M_{\text{total_exec}} = \frac{M_{\text{usable}}}{\text{ExecutorsPerNode}}$$</p>
+<h4>4. Overhead vs. Heap Partitioning</h4>
+<p>Balance the execution memory budget with safe off-heap headroom ($M_{\text{overhead}}$) using an explicit allocation:
+$$M_{\text{overhead}} = \max(384\text{MB}, \ 0.15 \times M_{\text{total_exec}})$$
+$$M_{\text{heap}} = M_{\text{total_exec}} - M_{\text{overhead}}$$</p>
+<pre><code>[ PHYSICAL HOST MEMORY LAYOUT (e.g. AWS r5.4xlarge: 16 vCPU, 128 GB RAM) ]
++-------------------------------------------------------------------------+
+| OS / Daemon Headroom: 4 GB RAM + 1 vCPU Dedicated                      |
++-------------------------------------------------------------------------+
+| [Executor 1] 5 vCPUs | [Executor 2] 5 vCPUs | [Executor 3] 5 vCPUs     |
+| 35 GB JVM Heap       | 35 GB JVM Heap       | 35 GB JVM Heap           |
+| 6 GB Memory Overhead | 6 GB Memory Overhead | 6 GB Memory Overhead     |
++-------------------------------------------------------------------------+
+</code></pre>
+<h3>Spot / Preemptible Instance Resiliency Formula</h3>
+<p>When operating on Spot (AWS), Preemptible (GCP), or Spot (Azure) nodes, worker termination without shuffle replication causes cascaded stage recalculation storms. Use these production configurations to eliminate recomputation cascades:</p>
+<pre><code class="language-ini"># Decommissioning Protection Pipeline
+spark.decommission.enabled=true
+spark.storage.decommission.enabled=true
+spark.storage.decommission.shuffleBlocks.enabled=true
+spark.storage.decommission.rddBlocks.enabled=true
+
+# Dynamic Migration Flags
+spark.network.timeout=800s
+spark.stage.maxConsecutiveAttempts=8
+spark.blacklist.enabled=true
+spark.blacklist.speculation.maxFailedExecutorsPerNode=2
+
+# AQE Adaptive Partition Merging (Prevents fetch failures post-eviction)
+spark.sql.adaptive.coalescePartitions.enabled=true
+spark.sql.adaptive.coalescePartitions.minPartitionSize=16777216
+</code></pre>
+<hr />
+<h2>5. Production Configuration Swipe File (The "Golden Configs")</h2>
+<p>Deploy these fully resolved, enterprise-grade configuration profiles directly to your <code>spark-defaults.conf</code> or application submission pipelines.</p>
+<h3>Profile A: Heavy Shuffle / Large-Scale Join Engine</h3>
+<p>Use this template for multi-terabyte ETL workloads performing intensive transformations, large groupings, and wide joins prone to data skew.</p>
+<pre><code class="language-ini"># ==============================================================================
+# PROFILE A: LARGE-SCALE SHUFFLE &amp; ANTI-SKEW (Batch Size: &gt; 1 TB)
+# Architecture: Core ETL, Large-Scale Joins, Aggregations
+# ==============================================================================
+
+# Resource Allocations (Tuned for 8-core, 64GB VM Nodes)
+spark.executor.instances=40
+spark.executor.cores=5
+spark.executor.memory=28g
+spark.executor.memoryOverhead=6g
+spark.driver.cores=4
+spark.driver.memory=16g
+spark.driver.maxResultSize=8g
+
+# Adaptive Query Execution (AQE) Engine
+spark.sql.adaptive.enabled=true
+spark.sql.adaptive.coalescePartitions.enabled=true
+spark.sql.adaptive.coalescePartitions.initialPartitionNum=2000
+spark.sql.adaptive.advisoryPartitionSizeInBytes=134217728
+spark.sql.adaptive.skewJoin.enabled=true
+spark.sql.adaptive.skewJoin.skewedPartitionFactor=3
+spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes=268435456
+
+# Memory Optimization &amp; Unified Storage Management
+spark.memory.fraction=0.75
+spark.memory.storageFraction=0.20
+spark.cleaner.periodicGC.interval=15min
+
+# Shuffle Pipeline &amp; Network Resiliency
+spark.shuffle.compress=true
+spark.shuffle.file.buffer=1m
+spark.sql.shuffle.partitions=1200
+spark.io.compression.codec=zstd
+spark.io.compression.zstd.level=3
+spark.reducer.maxSizeInFlight=128m
+spark.reducer.maxReqsInFlight=32
+spark.core.connection.ack.wait.timeout=600s
+spark.network.timeout=800s
+
+# G1GC Garbage Collection Configuration
+spark.executor.extraJavaOptions=-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35 -XX:MaxGCPauseMillis=200 -XX:G1ReservePercent=15 -XX:G1HeapRegionSize=32m -XX:+ParallelRefProcEnabled
+spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35 -XX:MaxGCPauseMillis=200 -XX:G1ReservePercent=15 -XX:G1HeapRegionSize=32m
+</code></pre>
+<hr />
+<h3>Profile B: Low-Latency Structured Streaming Engine</h3>
+<p>Use this template for continuous 24/7 Spark Structured Streaming pipelines reading from event streams (e.g., Apache Kafka) writing into storage formats like Delta Lake or Apache Iceberg with micro-batch intervals between 500ms and 10s.</p>
+<pre><code class="language-ini"># ==============================================================================
+# PROFILE B: HIGH-THROUGHPUT STRUCTURED STREAMING
+# Architecture: 24/7 Continuous / Micro-batch (Kafka -&gt; Delta/Iceberg)
+# ==============================================================================
+
+# Deterministic Executor Allocation (Dynamic Allocation OFF for Streaming)
+spark.dynamicAllocation.enabled=false
+spark.executor.instances=12
+spark.executor.cores=4
+spark.executor.memory=14g
+spark.executor.memoryOverhead=3g
+spark.driver.cores=4
+spark.driver.memory=8g
+
+# Streaming Performance &amp; State Management
+spark.sql.streaming.checkpointLocation=/mnt/lake/checkpoints/active_stream
+spark.sql.streaming.minBatchesToRetain=30
+spark.sql.streaming.stopTimeout=60s
+spark.streaming.kafka.consumer.cache.enabled=true
+spark.streaming.kafka.maxRatePerPartition=50000
+
+# Off-Heap Execution to Eliminate Micro-Batch GC Invocations
+spark.memory.offHeap.enabled=true
+spark.memory.offHeap.size=4294967296
+
+# Micro-Batch Shuffle Rules
+spark.sql.shuffle.partitions=48
+spark.sql.adaptive.enabled=false
+
+# Aggressive Object Recovery Engine
+spark.cleaner.referenceTracking=true
+spark.cleaner.referenceTracking.blocking=false
+spark.cleaner.referenceTracking.cleanCheckpoints=true
+
+# Low-Pause Garbage Collector (100ms Target Ceiling)
+spark.executor.extraJavaOptions=-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=30 -XX:MaxGCPauseMillis=100 -XX:G1ReservePercent=20 -XX:G1HeapRegionSize=16m -XX:+ParallelRefProcEnabled
+</code></pre>
+<hr />
+<h3>Profile C: High-Performance Vectorized PySpark Engine</h3>
+<p>Use this template for large-scale data science and feature engineering workloads using Pandas UDFs, PyArrow tabular transfers, and distributed ML pipelines.</p>
+<pre><code class="language-ini"># ==============================================================================
+# PROFILE C: PYSPARK VECTORIZED ANALYTICS / ARROW / ML
+# Architecture: Heavy Pandas UDFs, Native ML, Arrow Transformations
+# ==============================================================================
+
+# Balanced Compute Framework
+spark.executor.instances=20
+spark.executor.cores=4
+spark.executor.memory=16g
+# Heavy native memory overhead for off-heap PyArrow allocations
+spark.executor.memoryOverhead=8g
+spark.driver.memory=16g
+
+# Python Worker and IPC Vectorization Settings
+spark.sql.execution.arrow.pyspark.enabled=true
+spark.sql.execution.arrow.pyspark.fallback.enabled=false
+spark.sql.execution.arrow.maxRecordsPerBatch=20000
+spark.python.worker.reuse=true
+spark.python.worker.memory=2g
+
+# System Environment Pass-Through for Memory Safety
+spark.executorEnv.ARROW_DEFAULT_MEMORY_POOL=system
+spark.executorEnv.PYTHONHASHSEED=0
+spark.executorEnv.MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:1000
+
+# AQE Feature Acceleration
+spark.sql.adaptive.enabled=true
+spark.sql.adaptive.coalescePartitions.enabled=true
+
+# Garbage Collection
+spark.executor.extraJavaOptions=-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35 -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m
+</code></pre>
+<hr />
+<h2>6. Spark UI Anomaly Diagnostic Playbook</h2>
+<p>Use this systematic workflow to isolate and fix performance issues flagged in the Spark UI.</p>
+<pre><code>Stage Failure / Task Slowness Identified
+  │
+  ├─► Check Task Metrics in Spark UI
+  │     │
+  │     ├─► Problem: Skew (Max duration &gt; 3x 75th percentile)
+  │     │     │
+  │     │     ├─► Resolution 1: Check join keys for nulls or high-frequency sentinel values.
+  │     │     │     Salt key or null-filter before join:
+  │     │     │     df = df.withColumn(&quot;join_key&quot;, when(col(&quot;k&quot;).isNull(), concat(lit(&quot;null_&quot;), rand())).otherwise(col(&quot;k&quot;)))
+  │     │     │
+  │     │     └─► Resolution 2: Enable AQE Skew Join:
+  │     │           spark.conf.set(&quot;spark.sql.adaptive.skewJoin.enabled&quot;, &quot;true&quot;)
+  │     │           spark.conf.set(&quot;spark.sql.adaptive.skewJoin.skewedPartitionFactor&quot;, &quot;3&quot;)
+  │     │
+  │     ├─► Problem: High Disk Spill (Spill (Memory) &gt; 0, Spill (Disk) &gt; 0)
+  │     │     │
+  │     │     ├─► Resolution 1: Increase target shuffle partition count:
+  │     │     │     spark.conf.set(&quot;spark.sql.shuffle.partitions&quot;, str(current_partitions * 3))
+  │     │     │
+  │     │     └─► Resolution 2: Adjust memory manager fraction for execution:
+  │     │           spark.conf.set(&quot;spark.memory.fraction&quot;, &quot;0.80&quot;)
+  │     │           spark.conf.set(&quot;spark.memory.storageFraction&quot;, &quot;0.15&quot;)
+  │     │
+  │     └─► Problem: High GC Overhead (GC Time &gt; 10% of total task duration)
+  │           │
+  │           ├─► Resolution 1: Switch from parallel collections to G1GC with 32MB regions.
+  │           │     Add JVM Options: -XX:+UseG1GC -XX:G1HeapRegionSize=32m
+  │           │
+  │           └─► Resolution 2: Ensure broadcast variables are used instead of large object closures.
+  │                 broadcast_dict = sc.broadcast(large_lookup_dictionary)
+  │
+  └─► Check Stage Event Timeline
+        │
+        ├─► Problem: Extended Scheduler Delay (Tasks wait seconds before launch)
+        │     └─► Resolution: Worker core saturation or driver event queue blocked.
+        │           Reduce driver metrics frequency: spark.ui.retainedStages=1000 -&gt; 200
+        │
+        └─► Problem: High Task Deserialization (&gt; 1-2 seconds per task)
+              └─► Resolution: Serialized code contains outer class instances or huge collection definitions.
+                    Decouple functions into top-level modules; broadcast read-only references.
+</code></pre>
+<hr />
+<h2>7. Master Production Deployment Checklist</h2>
+<p>Execute this checklist before running production pipelines with new data volumes or infrastructure profiles.</p>
+<p>```markdown</p>
+<h3>Pre-Flight Production Validation Checklist</h3>
+<h4>1. Cluster Topology &amp; Physical Infrastructure</h4>
+<ul>
+<li>[ ] vCPU-to-Executor mapping matches the [4, 5] golden ratio (<code>spark.executor.cores=4</code> or <code>5</code>).</li>
+<li>[ ] Explicit memory headroom calculated: <code>spark.executor.memoryOverhead</code> set to &gt;= 15% of total executor memory.</li>
+<li>[ ] Dynamic Allocation bounds locked: <code>spark.dynamicAllocation.minExecutors</code> and <code>spark.dynamicAllocation.maxExecutors</code> defined (no unbounded autoscale).</li>
+<li>[ ] Decommissioning flags enabled if running on spot or preemptible instances (<code>spark.decommission.enabled=true</code>).</li>
+</ul>
+<h4>2. Engine Memory Allocation</h4>
+<ul>
+<li>[ ] G1GC collector active with 32MB logical region sizing (<code>-XX:+UseG1GC -XX:G1HeapRegionSize=32m</code>).</li>
+<li>[ ] <code>spark.memory.fraction</code> configured to 0.75 or 0.80 for high-shuffle workloads.</li>
+<li>[ ] <code>spark.memory.storageFraction</code> dropped to 0.15–0.20 unless explicit caching is required.</li>
+<li>[ ] Off-Heap memory provisioned if using heavy native/Arrow vectorized logic (<code>spark.memory.offHeap.enabled=true</code>).</li>
+</ul>
+<h4>3. Adaptive Query Execution (AQE) Validation</h4>
+<ul>
+<li>[ ] <code>spark.sql.adaptive.enabled</code> set to <code>true</code>.</li>
+<li>[ ] <code>spark.sql.adaptive.skewJoin.enabled</code> active with a fallback factor of 3 (<code>spark.sql.adaptive.skewJoin.skewedPartitionFactor=3</code>).</li>
+<li>[ ] `spark.sql.adaptive.coalescePartitions</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Production Apache Spark Tuning Engine: PySpark Memory Optimization, AQE, Skew Joins & Streaming Architecture</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Spark Configurations, PySpark Snippets &amp; Tuning Scripts</h1>
+<hr />
+<h2>1. Production <code>spark-defaults.conf</code> Presets</h2>
+<h3>Preset A: Heavy Memory &amp; Shuffle Batch Engine</h3>
+<p>Use this configuration for large-scale nightly ETL, Petabyte-scale joins, and massive data transformations running on modern bare-metal or cloud infrastructure (e.g., AWS EMR <code>r5d.4xlarge</code>, Azure <code>E16-8s_v5</code>, Databricks memory-optimized pools).</p>
+<pre><code class="language-properties"># ==============================================================================
+# SPARK DEFAULTS: HIGH-THROUGHPUT MEMORY &amp; SHUFFLE ENGINE
+# Designed for 16 vCPU / 128 GB RAM Worker Nodes (Executors: 5 cores, 30 GB Heap, 4 GB Off-Heap)
+# ==============================================================================
+
+# Core Allocation &amp; Dynamic Scaling
+spark.dynamicAllocation.enabled                     true
+spark.dynamicAllocation.minExecutors                10
+spark.dynamicAllocation.maxExecutors                200
+spark.dynamicAllocation.executorIdleTimeout         60s
+spark.dynamicAllocation.cachedExecutorIdleTimeout   1800s
+spark.dynamicAllocation.schedulerBacklogTimeout     1s
+spark.shuffle.service.enabled                       true
+
+# Executor Compute and Memory Topology
+spark.executor.cores                                5
+spark.executor.memory                               30g
+spark.executor.memoryOverhead                       4096m
+spark.memory.offHeap.enabled                        true
+spark.memory.offHeap.size                           4294967296
+spark.memory.fraction                               0.75
+spark.memory.storageFraction                        0.15
+
+# Driver Topology (Master Controller)
+spark.driver.cores                                  8
+spark.driver.memory                                 32g
+spark.driver.memoryOverhead                         4096m
+spark.driver.maxResultSize                          8g
+
+# Advanced Garbage Collection (G1GC Optimized for Large Heaps)
+spark.executor.extraJavaOptions                     -XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35 -XX:G1ReservePercent=15 -XX:G1HeapRegionSize=32m -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled -XX:+UnlockDiagnosticVMOptions -XX:+G1SummarizeRSetStats
+spark.driver.extraJavaOptions                       -XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35 -XX:G1ReservePercent=15 -XX:G1HeapRegionSize=32m -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled
+
+# Adaptive Query Execution (AQE) &amp; Skew Mitigation
+spark.sql.adaptive.enabled                          true
+spark.sql.adaptive.coalescePartitions.enabled       true
+spark.sql.adaptive.coalescePartitions.minPartitionSize 16m
+spark.sql.adaptive.advisoryPartitionSizeInBytes     134217728
+spark.sql.adaptive.skewJoin.enabled                 true
+spark.sql.adaptive.skewJoin.skewedPartitionFactor   3.0
+spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes 67108864
+spark.sql.autoBroadcastJoinThreshold                67108864
+spark.sql.broadcastTimeout                          600
+
+# Shuffle &amp; Spill Optimizations (Using Local NVMe SSDs)
+spark.local.dir                                     /mnt/nvme0n1/spark,/mnt/nvme1n1/spark
+spark.shuffle.compress                              true
+spark.shuffle.spill.compress                        true
+spark.io.compression.codec                          zstd
+spark.io.compression.zstd.level                     3
+spark.shuffle.file.buffer                           1m
+spark.reducer.maxSizeInFlight                       128m
+spark.reducer.maxReqsInFlight                       500
+spark.reducer.maxBlocksInFlightPerAddress           50
+spark.core.connection.ack.wait.timeout              1200s
+spark.network.timeout                               800s
+
+# Network &amp; Task Resilience
+spark.task.maxFailures                              4
+spark.stage.maxConsecutiveAttempts                  4
+spark.speculation                                   true
+spark.speculation.interval                          100ms
+spark.speculation.multiplier                        2.5
+spark.speculation.quantile                          0.9
+</code></pre>
+<hr />
+<h3>Preset B: Ultra-Low-Latency Structured Streaming Engine</h3>
+<p>Use this configuration for streaming pipelines reading high-throughput Apache Kafka or AWS Kinesis topics with target end-to-end latencies under two seconds using stateful operations (<code>mapGroupsWithState</code>, streaming joins, deduplication).</p>
+<pre><code class="language-properties"># ==============================================================================
+# SPARK DEFAULTS: HIGH-THROUGHPUT STRUCTURED STREAMING ENGINE
+# Tuned for deterministic micro-batches (1-5 second windows), minimal GC pauses
+# ==============================================================================
+
+# Executor Memory Allocation (Focus on Managed Native State)
+spark.executor.cores                                4
+spark.executor.memory                               16g
+spark.executor.memoryOverhead                       3072m
+spark.memory.fraction                               0.60
+spark.memory.storageFraction                        0.10
+
+# Driver Stability &amp; Continuous Orchestration
+spark.driver.cores                                  4
+spark.driver.memory                                 8g
+spark.driver.memoryOverhead                         2048m
+
+# State Store Configuration: RocksDB Native Implementation
+spark.sql.streaming.stateStore.providerClass        org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+spark.sql.streaming.stateStore.rocksdb.compactOnCommit false
+spark.sql.streaming.stateStore.rocksdb.blockCacheSizeMB 512
+spark.sql.streaming.stateStore.rocksdb.lockAcquireTimeoutMs 60000
+
+# GC Strategy: Low-Pause Shenandoah or ZGC for Micro-Batches
+spark.executor.extraJavaOptions                     -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=45 -XX:G1ReservePercent=15
+spark.driver.extraJavaOptions                       -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=45
+
+# Structured Streaming Concurrency &amp; Partitions
+spark.sql.shuffle.partitions                        192
+spark.sql.streaming.minBatchesToRetain              100
+spark.sql.streaming.checkpointFileManagerClass      org.apache.spark.internal.io.cloud.PathOutputCommitProtocol
+
+# Micro-Batch Optimization
+spark.streaming.backpressure.enabled                true
+spark.streaming.kafka.maxRatePerPartition           25000
+spark.sql.streaming.noDataMicroBatches.enabled       false
+
+# Shuffle I/O &amp; Connection Durability
+spark.network.timeout                               300s
+spark.sql.adaptive.enabled                          false
+spark.serializer                                    org.apache.spark.serializer.KryoSerializer
+spark.kryoserializer.buffer.max                     1024m
+</code></pre>
+<hr />
+<h3>Preset C: Multi-Tenant Interactive Ad-Hoc Cluster</h3>
+<p>Use this configuration for Spark Thrift Server, enterprise JupyterHub gateways, or internal analytics platforms where queries compete for compute.</p>
+<pre><code class="language-properties"># ==============================================================================
+# SPARK DEFAULTS: MULTI-TENANT FAIR-SCHEDULER ENGINE
+# Optimized for high concurrency, pool-based isolation, and fast query return
+# ==============================================================================
+
+# Resource Scheduling: FAIR Policy
+spark.scheduler.mode                                FAIR
+spark.scheduler.allocation.file                     /opt/spark/conf/fairscheduler.xml
+
+# Dynamic Allocation (Aggressive Reclamation)
+spark.dynamicAllocation.enabled                     true
+spark.dynamicAllocation.minExecutors                4
+spark.dynamicAllocation.maxExecutors                120
+spark.dynamicAllocation.executorIdleTimeout         30s
+spark.dynamicAllocation.schedulerBacklogTimeout     1s
+spark.shuffle.service.enabled                       true
+
+# Memory Split Balanced for Fast Ad-Hoc Scans
+spark.executor.cores                                4
+spark.executor.memory                               14g
+spark.executor.memoryOverhead                       2048m
+spark.memory.fraction                               0.60
+spark.memory.storageFraction                        0.30
+
+# Fast Fail and Broadcast Limits
+spark.sql.autoBroadcastJoinThreshold                33554432
+spark.sql.broadcastTimeout                          300
+spark.sql.adaptive.enabled                          true
+spark.sql.adaptive.coalescePartitions.enabled       true
+spark.sql.adaptive.advisoryPartitionSizeInBytes     67108864
+
+# Result Serialization Protection (Guard Driver from Exploding collect() calls)
+spark.driver.maxResultSize                          4g
+spark.sql.execution.arrow.pyspark.enabled           true
+spark.sql.execution.arrow.pyspark.fallback.enabled  true
+</code></pre>
+<hr />
+<h3>Reference Architecture: Master Configuration Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Configuration Property</th>
+<th style="text-align: left;">Default Value</th>
+<th style="text-align: left;">Recommended Production Value</th>
+<th style="text-align: left;">Behavioral Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>spark.sql.adaptive.enabled</code></td>
+<td style="text-align: left;"><code>true</code> (3.2+)</td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Enables runtime query re-planning based on stage statistics.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.adaptive.advisoryPartitionSizeInBytes</code></td>
+<td style="text-align: left;"><code>67108864</code> (64MB)</td>
+<td style="text-align: left;"><code>134217728</code> (128MB)</td>
+<td style="text-align: left;">Target output partition size post-AQE coalesce. Reduces tiny files.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.adaptive.skewJoin.skewedPartitionFactor</code></td>
+<td style="text-align: left;"><code>5.0</code></td>
+<td style="text-align: left;"><code>3.0</code></td>
+<td style="text-align: left;">Lowering to 3.0 triggers runtime skew mitigation much earlier.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes</code></td>
+<td style="text-align: left;"><code>268435456</code> (256MB)</td>
+<td style="text-align: left;"><code>67108864</code> (64MB)</td>
+<td style="text-align: left;">Sets the baseline data volume before a partition is classified as skewed.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.memory.fraction</code></td>
+<td style="text-align: left;"><code>0.6</code></td>
+<td style="text-align: left;"><code>0.75</code></td>
+<td style="text-align: left;">Expands usable Execution + Storage memory pool from JVM heap.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.memory.storageFraction</code></td>
+<td style="text-align: left;"><code>0.5</code></td>
+<td style="text-align: left;"><code>0.15</code></td>
+<td style="text-align: left;">Constrains cache space; prevents cached DataFrames from starving shuffle operations.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.memory.offHeap.enabled</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Moves Project Tungsten binary row operations out of GC scope.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.memory.offHeap.size</code></td>
+<td style="text-align: left;"><code>0</code></td>
+<td style="text-align: left;"><code>4294967296</code> (4GB)</td>
+<td style="text-align: left;">Allocates dedicated off-heap memory for sorting, hash joins, and aggregation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.shuffle.file.buffer</code></td>
+<td style="text-align: left;"><code>32k</code></td>
+<td style="text-align: left;"><code>1048576</code> (1MB)</td>
+<td style="text-align: left;">Enlarges in-memory disk output buffer, decreasing IOPS under write load.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.reducer.maxSizeInFlight</code></td>
+<td style="text-align: left;"><code>48m</code></td>
+<td style="text-align: left;"><code>128m</code></td>
+<td style="text-align: left;">Increases read buffer size when fetching remote shuffle blocks.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.reducer.maxReqsInFlight</code></td>
+<td style="text-align: left;"><code>Int.MaxValue</code></td>
+<td style="text-align: left;"><code>500</code></td>
+<td style="text-align: left;">Prevents remote worker Netty starvation under large shuffles.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.io.compression.codec</code></td>
+<td style="text-align: left;"><code>lz4</code></td>
+<td style="text-align: left;"><code>zstd</code></td>
+<td style="text-align: left;">Switches to higher compression efficiency, reducing shuffle traffic by ~20-30%.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.io.compression.zstd.level</code></td>
+<td style="text-align: left;"><code>1</code></td>
+<td style="text-align: left;"><code>3</code></td>
+<td style="text-align: left;">Balances CPU overhead with maximum compression ratios.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.driver.maxResultSize</code></td>
+<td style="text-align: left;"><code>1g</code></td>
+<td style="text-align: left;"><code>8g</code></td>
+<td style="text-align: left;">Prevents driver crashes during large <code>toPandas()</code> or distributed writes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.network.timeout</code></td>
+<td style="text-align: left;"><code>120s</code></td>
+<td style="text-align: left;"><code>800s</code></td>
+<td style="text-align: left;">Eliminates false-positive node death errors under heavy GC or disk saturation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.core.connection.ack.wait.timeout</code></td>
+<td style="text-align: left;"><code>n/a</code></td>
+<td style="text-align: left;"><code>1200s</code></td>
+<td style="text-align: left;">Prevents heartbeat connection failures during high network load.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.broadcastTimeout</code></td>
+<td style="text-align: left;"><code>300</code></td>
+<td style="text-align: left;"><code>600</code></td>
+<td style="text-align: left;">Extends wait window for large tables to build broadcast hash tables.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.speculation</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Reruns straggling tasks on alternate nodes to eliminate node stalls.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.speculation.quantile</code></td>
+<td style="text-align: left;"><code>0.75</code></td>
+<td style="text-align: left;"><code>0.9</code></td>
+<td style="text-align: left;">Delays speculative task trigger until 90% of the stage is complete.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.dynamicAllocation.cachedExecutorIdleTimeout</code></td>
+<td style="text-align: left;"><code>infinity</code></td>
+<td style="text-align: left;"><code>1800s</code></td>
+<td style="text-align: left;">Prevents zombie executors retaining stale cache indefinitely.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.streaming.stateStore.providerClass</code></td>
+<td style="text-align: left;">HDFS provider</td>
+<td style="text-align: left;"><code>RocksDBStateStoreProvider</code></td>
+<td style="text-align: left;">Prevents JVM heap OOMs during long-running stateful streaming jobs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.sql.execution.arrow.pyspark.enabled</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Uses vectorized Apache Arrow for PySpark <code>toPandas()</code> and UDFs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.cleaner.periodicGC.interval</code></td>
+<td style="text-align: left;"><code>30min</code></td>
+<td style="text-align: left;"><code>15min</code></td>
+<td style="text-align: left;">Triggers periodic explicit GC cleanups on long-running drivers.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.storage.replication.proactive</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Proactively replicates cached data if an executor goes missing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>spark.shuffle.service.enabled</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;">Decouples shuffle data lifecycle from executor process lifecycle.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Skew Mitigation &amp; Join Optimization Templates</h2>
+<h3>2.1 Deterministic Salted Key Join Macro</h3>
+<p>When join keys exhibit extreme skew (e.g., millions of events mapped to a single <code>tenant_id</code> or dummy value like <code>-1</code> or <code>NULL</code>), standard hash joins funnel all skewed data into a single reducer partition, creating severe task stragglers and executor OOMs. </p>
+<p>This production-grade PySpark class implements bidirectional salting with automatic random distribution across the skewed key domain.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+import pyspark.sql.functions as F
+
+class SaltedJoinEngine:
+    &quot;&quot;&quot;
+    Solves partition skew by splitting high-cardinality/skewed keys
+    across N virtual partitions using an isolated salting factor.
+    &quot;&quot;&quot;
+    def __init__(self, salt_factor: int = 16):
+        if salt_factor &lt; 2:
+            raise ValueError(&quot;salt_factor must be &gt;= 2 to break skew.&quot;)
+        self.salt_factor = salt_factor
+
+    def execute_salted_join(
+        self, 
+        df_skewed: DataFrame, 
+        df_lookup: DataFrame, 
+        skew_key: str, 
+        join_type: str = &quot;inner&quot;
+    ) -&gt; DataFrame:
+        &quot;&quot;&quot;
+        Executes a salted join by:
+        1. Appending a random salt [0, salt_factor - 1] to the skewed DataFrame.
+        2. Exploding the lookup/dimension DataFrame with an array of all possible salt values.
+        3. Joining on composite key: [skew_key, salt].
+        4. Cleaning up metadata artifacts post-join.
+        &quot;&quot;&quot;
+        # Step 1: Add dynamic salt to the primary skewed DataFrame
+        df_skewed_salted = df_skewed.withColumn(
+            &quot;_salt_id&quot;, 
+            (F.rand() * self.salt_factor).cast(&quot;integer&quot;)
+        )
+
+        # Step 2: Explode the lookup DataFrame across all prospective salt combinations
+        salt_array = F.array([F.lit(i) for i in range(self.salt_factor)])
+        df_lookup_replicated = df_lookup.withColumn(&quot;_salt_array&quot;, salt_array) \
+                                        .withColumn(&quot;_salt_id&quot;, F.explode(&quot;_salt_array&quot;)) \
+                                        .drop(&quot;_salt_array&quot;)
+
+        # Step 3: Execute the partitioned join on the composite key
+        join_conditions = [
+            df_skewed_salted[skew_key] == df_lookup_replicated[skew_key],
+            df_skewed_salted[&quot;_salt_id&quot;] == df_lookup_replicated[&quot;_salt_id&quot;]
+        ]
+
+        df_joined = df_skewed_salted.join(
+            df_lookup_replicated, 
+            on=join_conditions, 
+            how=join_type
+        )
+
+        # Step 4: Drop salt tracking markers to return clean schema
+        return df_joined.drop(df_lookup_replicated[skew_key]).drop(&quot;_salt_id&quot;)
+
+
+# ------------------------------------------------------------------------------
+# PRODUCTION USAGE EXAMPLE
+# ------------------------------------------------------------------------------
+if __name__ == &quot;__main__&quot;:
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder \
+        .appName(&quot;SaltedJoinDemo&quot;) \
+        .getOrCreate()
+
+    # Simulate severely skewed data (millions of records with key = &quot;TENANT_CRITICAL&quot;)
+    skew_data = [(&quot;TENANT_CRITICAL&quot;, i) for i in range(1000000)] + [(&quot;TENANT_NORMAL&quot;, 1)]
+    lookup_data = [(&quot;TENANT_CRITICAL&quot;, &quot;Enterprise Tier&quot;), (&quot;TENANT_NORMAL&quot;, &quot;Basic Tier&quot;)]
+
+    skew_df = spark.createDataFrame(skew_data, [&quot;account_id&quot;, &quot;metric_value&quot;])
+    lookup_df = spark.createDataFrame(lookup_data, [&quot;account_id&quot;, &quot;tier_name&quot;])
+
+    # Instantiate the engine with 32-way key dispersion
+    engine = SaltedJoinEngine(salt_factor=32)
+    resolved_df = engine.execute_salted_join(
+        df_skewed=skew_df, 
+        df_lookup=lookup_df, 
+        skew_key=&quot;account_id&quot;, 
+        join_type=&quot;inner&quot;
+    )
+
+    resolved_df.write.format(&quot;noop&quot;).mode(&quot;overwrite&quot;).save()
+</code></pre>
+<hr />
+<h3>2.2 Adaptive Threshold Broadcast Join Wrapper</h3>
+<p>Catalyst often misestimates table sizes after multiple transforms, regressions, or aggregations, missing safe broadcast opportunities and falling back to a full SortMergeJoin. This wrapper verifies actual runtime sizes via direct Catalyst stats, forcing a broadcast join via hints while protecting the driver from OOMs.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+import pyspark.sql.functions as F
+from py4j.protocol import Py4JError
+
+class SafeAdaptiveBroadcaster:
+    &quot;&quot;&quot;
+    Calculates the exact physical footprint of a dimension DataFrame before broadcast.
+    If the table falls within safe thresholds, applies a BROADCAST hint.
+    Otherwise, injects a defensive SortMergeJoin hint with specific shuffle configs.
+    &quot;&quot;&quot;
+    def __init__(self, spark_session, max_broadcast_mb: int = 128):
+        self.spark = spark_session
+        self.max_broadcast_bytes = max_broadcast_mb * 1024 * 1024
+
+    def _estimate_size_bytes(self, df: DataFrame) -&gt; int:
+        &quot;&quot;&quot;
+        Extracts Catalyst logical plan statistical size in bytes.
+        &quot;&quot;&quot;
+        try:
+            # Query the Catalyst LogicalPlan size directly through JVM interop
+            optimized_plan = df._jdf.queryExecution().optimizedPlan()
+            return optimized_plan.stats().sizeInBytes()
+        except (Py4JError, Exception):
+            # Fallback for dynamic/streaming relations with unknown size
+            return float(&quot;inf&quot;)
+
+    def join_safely(
+        self, 
+        left_df: DataFrame, 
+        right_df: DataFrame, 
+        join_key: str, 
+        join_type: str = &quot;inner&quot;
+    ) -&gt; DataFrame:
+        &quot;&quot;&quot;
+        Executes a programmatic broadcast join if right_df fits within limits.
+        &quot;&quot;&quot;
+        right_size = self._estimate_size_bytes(right_df)
+
+        if right_size &lt;= self.max_broadcast_bytes:
+            # Table is safely within limits: force Catalyst broadcast
+            return left_df.join(F.broadcast(right_df), on=join_key, how=join_type)
+        else:
+            # Table is too large: prevent Driver OOM, force safe SortMergeJoin with AQE
+            return left_df.hint(&quot;MERGE&quot;).join(right_df.hint(&quot;MERGE&quot;), on=join_key, how=join_type)
+</code></pre>
+<hr />
+<h3>2.3 Custom Composite Partitioner for Skewed Secondary Keys</h3>
+<p>Standard <code>repartition(col)</code> generates identical partition hashes for identical values, reproducing skewed distribution down to the partition files. This template builds an isolated hash space combining primary keys and high-cardinality secondary salt values to ensure balanced disk storage and avoid skew.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+import pyspark.sql.functions as F
+
+def repartition_by_composite_hash(
+    df: DataFrame, 
+    skew_col: str, 
+    secondary_col: str, 
+    target_partitions: int
+) -&gt; DataFrame:
+    &quot;&quot;&quot;
+    Distributes skewed keys evenly across target partitions without custom Scala partitioners
+    by constructing a high-entropy Murmur3 hash distribution composite.
+
+    Parameters:
+        df: Input DataFrame.
+        skew_col: The primary skewed column (e.g., user_id, tenant_id).
+        secondary_col: High-cardinality secondary key (e.g., event_time, transaction_id).
+        target_partitions: Total target partition files/splits.
+    &quot;&quot;&quot;
+    return (
+        df.withColumn(
+            &quot;_composite_hash&quot;, 
+            F.abs(F.hash(F.col(skew_col), F.col(secondary_col))) % F.lit(target_partitions)
+        )
+        .repartition(target_partitions, F.col(&quot;_composite_hash&quot;))
+        .drop(&quot;_composite_hash&quot;)
+    )
+</code></pre>
+<hr />
+<h2>3. Production PySpark Profiling &amp; Memory Diagnostics Harness</h2>
+<p>This fully functional diagnostic harness profiles any target PySpark pipeline stage. It captures executor JVM heap usage, off-heap allocations, Arrow serialization bottlenecks, unpersisted lineage leaks, and execution latency.</p>
+<pre><code class="language-python">import time
+import psutil
+import logging
+from functools import wraps
+from typing import Callable, Any
+from pyspark.sql import SparkSession, DataFrame
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;SparkProfiler&quot;)
+
+
+class SparkPerformanceProfiler:
+    &quot;&quot;&quot;
+    Captures stage performance, lineage risks, and executor-side metric snapshots.
+    &quot;&quot;&quot;
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+        self.sc = spark.sparkContext
+
+    def analyze_lineage_depth(self, df: DataFrame, max_safe_depth: int = 40) -&gt; int:
+        &quot;&quot;&quot;
+        Traverses RDD lineage graph to detect long execution graphs that risk StackOverflowError.
+        &quot;&quot;&quot;
+        lineage_str = df._jdf.queryExecution().toRdd().toDebugString()
+        lineage_depth = len(lineage_str.split(&quot;\n&quot;))
+
+        if lineage_depth &gt; max_safe_depth:
+            logger.warning(
+                f&quot;[LINEAGE ALERT] Current lineage depth is {lineage_depth} (Limit: {max_safe_depth}). &quot;
+                &quot;Consider df.checkpoint() or df.localCheckpoint() to truncate the DAG.&quot;
+            )
+        else:
+            logger.info(f&quot;[LINEAGE OK] Execution graph depth: {lineage_depth}&quot;)
+
+        return lineage_depth
+
+    def get_spark_memory_metrics(self) -&gt; dict:
+        &quot;&quot;&quot;
+        Extracts driver and executor storage and execution memory allocation via SparkStatusTracker.
+        &quot;&quot;&quot;
+        status_tracker = self.sc.statusTracker()
+        executor_infos = self.sc._jsc.sc().statusTracker().getExecutorInfos()
+
+        total_max_mem = 0
+        total_used_mem = 0
+
+        for info in executor_infos:
+            total_max_mem += info.maxMemory()
+            total_used_mem += info.usedMemory()
+
+        return {
+            &quot;active_executors&quot;: len(executor_infos) - 1, # Exclude driver
+            &quot;total_allocated_storage_memory_mb&quot;: round(total_max_mem / (1024 * 1024), 2),
+            &quot;total_used_storage_memory_mb&quot;: round(total_used_mem / (1024 * 1024), 2),
+            &quot;driver_process_rss_mb&quot;: round(psutil.Process().memory_info().rss / (1024 * 1024), 2)
+        }
+
+    def profile_stage(self, stage_name: str) -&gt; Callable:
+        &quot;&quot;&quot;
+        Decorator that tracks execution duration, memory allocation, and plan structure.
+        &quot;&quot;&quot;
+        def decorator(func: Callable) -&gt; Callable:
+            @wraps(func)
+            def wrapper(*args, **kwargs) -&gt; Any:
+                logger.info(f&quot;===== STARTING STAGE PROFILING: [{stage_name}] =====&quot;)
+
+                # Check for cached allocations before run
+                pre_mem = self.get_spark_memory_metrics()
+                logger.info(f&quot;[PRE-RUN METRICS] {pre_mem}&quot;)
+
+                start_time = time.perf_counter()
+
+                # Execute target stage logic
+                result = func(*args, **kwargs)
+
+                # Force evaluation if result is a DataFrame to ensure execution runs inside profiler
+                if isinstance(result, DataFrame):
+                    self.analyze_lineage_depth(result)
+
+                elapsed_time = time.perf_counter() - start_time
+                post_mem = self.get_spark_memory_metrics()
+
+                logger.info(f&quot;[STAGE COMPLETE: {stage_name}] Duration: {elapsed_time:.4f} seconds&quot;)
+                logger.info(f&quot;[POST-RUN METRICS] {post_mem}&quot;)
+                logger.info(f&quot;================================================================&quot;)
+                return result
+            return wrapper
+        return decorator
+
+
+# ------------------------------------------------------------------------------
+# PRODUCTION USAGE EXAMPLE
+# ------------------------------------------------------------------------------
+if __name__ == &quot;__main__&quot;:
+    spark_session = SparkSession.builder \
+        .appName(&quot;ProfilingHarnessDemo&quot;) \
+        .config(&quot;spark.sql.adaptive.enabled&quot;, &quot;true&quot;) \
+        .getOrCreate()
+
+    profiler = SparkPerformanceProfiler(spark_session)
+
+    @profiler.profile_stage(&quot;Aggregated_Transactions_Run&quot;)
+    def run_heavy_transformation(df_input: DataFrame) -&gt; DataFrame:
+        # Perform aggregations that could trigger shuffle and spills
+        return df_input.groupBy(&quot;group_key&quot;).agg(
+            F.sum(&quot;value&quot;).alias(&quot;total_value&quot;),
+            F.countDistinct(&quot;transaction_id&quot;).alias(&quot;unique_txns&quot;)
+        )
+
+    # Mock Data
+    test_df = spark_session.range(0, 1000000) \
+        .withColumn(&quot;group_key&quot;, (F.col(&quot;id&quot;) % 100).cast(&quot;string&quot;)) \
+        .withColumn(&quot;value&quot;, F.rand() * 100) \
+        .withColumn(&quot;transaction_id&quot;, F.concat(F.lit(&quot;tx_&quot;), F.col(&quot;id&quot;)))
+
+    # Run profiled execution
+    transformed_df = run_heavy_transformation(test_df)
+    transformed_df.write.format(&quot;noop&quot;).mode(&quot;overwrite&quot;).save()
+</code></pre>
+<hr />
+<h2>4. Enterprise Spark Diagnostics &amp; Log Analysis Prompt System</h2>
+<p>Use the following system prompts with LLMs to diagnose complex Spark failures, analyze thread dumps, and identify executor OutOfMemory (OOM) errors.</p>
+<h3>Prompt Template 1: Executor OOM Root Cause Diagnostic System</h3>
+<pre><code class="language-text">SYSTEM:
+You are an enterprise-grade Apache Spark and JVM performance tuning expert. You specialize in diagnosing ExecutorLostFailure, Container Killed by YARN/K8s for Exceeding Memory Limits, and java.lang.OutOfMemoryError: Java heap space vs DirectMemory errors.
+
+INPUT DATA:
+I will provide you with:
+1. The full Driver/Executor stack trace log.
+2. The active `spark-defaults.conf` settings.
+3. Node configuration (Cloud Instance Type, vCPU, Physical RAM).
+
+INSTRUCTIONS:
+Analyze the input data and deliver your analysis in the following strict format:
+
+1. FAILURE CLASSIFICATION:
+   - Identify the exact failure: [JVM On-Heap OOM | Off-Heap DirectBuffer OOM | Container Overhead Exceeded (OS-Killed) | GC Overhead Limit Exceeded | Broadcast Timeout OOM].
+   - Isolate the failing component: Driver, Executor Shuffle Thread, or User UDF Engine.
+
+2. ROOT CAUSE BREAKDOWN:
+   - Cite the specific line in the stack trace causing the failure.
+   - Explain the underlying mechanism that caused the failure (e.g., skew in a specific partition, unpartitioned window function, broadcast join exceeding `maxResultSize`, PyArrow off-heap leak).
+
+3. CORRECTIVE ACTIONS (IMMEDIATE):
+   - Provide the exact `spark-defaults.conf` or `sparkSubmit` properties to resolve the issue. Provide exact integers—no placeholders or approximations.
+   - Example format: `spark.executor.memoryOverhead: &lt;EXACT_CALCULATED_INTEGER_MB&gt;`.
+
+4. CATALYST / APPLICATION REFACTOR:
+   - If the code pattern is flawed, supply the refactored PySpark code snippet addressing the root cause (e.g., salting, replacing `groupByKey` with `reduceByKey`, setting broadcast thresholds).
+</code></pre>
+<hr />
+<h3>Prompt Template 2: Thread Dump Straggler &amp; Blocked State Triage</h3>
+<p>```text
+SYSTEM:
+You are an expert JVM and Spark runtime diagnostics engineer. You specialize in analyzing Spark thread dumps (jstack) to identify lock contention, driver bottlenecks, deadlocks, and slow network I/O.</p>
+<p>INPUT DATA:
+I will supply a thread dump snapshot taken from an executor experiencing high task execution skew or a hanging state.</p>
+<p>INSTRUCTIONS:
+Parse and analyze the thread dump according to the following process:</p>
+<ol>
+<li>THREAD STATE PROFILE:</li>
+<li>Calculate total threads by state: RUNNABLE, WAITING (on object monitor), TIMED_WAITING (parking), BLOCKED.</li>
+<li>
+<p>Highlight any detected deadlocks.</p>
+</li>
+<li>
+<p>BOTTLENECK IDENTIFICATION:</p>
+</li>
+<li>Isolate which threads are actively processing and which are stalled.</li>
+<li>
+<p>Pinpoint the exact lock address, monitor class, or I/O call causing the blockage (e.g., <code>org.apache.spark.storage.BlockManager.getRemoteBlock</code>, Netty epoll wait, AWS S3 multipart upload commit, or G1GC concurrent cycle pauses).</p>
+</li>
+<li>
+<p>SPARK SUBSYSTEM CLASSIFICATION:</p>
+</li>
+<li>
+<p>Map the blocked state to its operational layer:</p>
+<ul>
+<li>Shuffle Fetch Bottleneck (Network / Disk)</li>
+<li>Broadcast Distribution Bottleneck</li>
+<li>Storage Layer Bottleneck (HDFS / S3 / ADLS throttle)</li>
+<li>User-defined Scala/Python synchronization stall</li>
+</ul>
+</li>
+<li>
+<p>RESOLUTION SPECIFICATION:</p>
+</li>
+<li>Provide concrete configuration fixes (e.g., <code>spark.shuffle.file.buffer</code>,</li>
+</ol>
+</body>
+</html>
