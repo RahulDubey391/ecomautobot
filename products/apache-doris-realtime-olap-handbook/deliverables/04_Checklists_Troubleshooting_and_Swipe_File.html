@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Doris & Real-Time OLAP Handbook: Sub-Second Analytics, Stream Ingestion & Lakehouse Queries</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, OOM Prevention &amp; Query Optimization Rubric</h1>
+<hr />
+<h2>1. Backend (BE) Memory Architecture &amp; OOM Prevention Rubric</h2>
+<p>Apache Doris utilizes Jemalloc alongside an internal hierarchical <code>MemTracker</code> tree to govern heap allocations across query executions, caching, compaction, and schema changes. When physical memory consumption crosses safety thresholds, the Backend (BE) triggers process-level terminations or aggressive query cancellations.</p>
+<h3>Memory Hierarchy Breakdown</h3>
+<pre><code>Physical Host RAM
+└── Doris BE Process (mem_limit = e.g., 85%)
+    ├── Cache Tracker (page_cache, inverted_index_cache, chunk_allocator)
+    ├── Query Pool Tracker (Sum of all concurrent execution fragments)
+    │   ├── Query_1 (query_mem_limit)
+    │   └── Query_N (query_mem_limit)
+    ├── Load / Ingestion Tracker (MemTable flushes, DeltaWriter)
+    ├── Compaction Tracker (Base &amp; Cumulative compaction tasks)
+    └── Engine / Metadata Tracker (Tablet schemas, Rowset metadata)
+</code></pre>
+<h3>Production <code>be.conf</code> Memory Optimization Template</h3>
+<p>Paste these parameters directly into <code>/opt/apache-doris/be/conf/be.conf</code> on bare-metal or VM deployments with 64GB–256GB RAM:</p>
+<pre><code class="language-properties"># ==============================================================================
+# MEMORY CONFIGURATION: Target Node RAM: 128 GB
+# ==============================================================================
+
+# Total memory limit percentage available to BE process
+mem_limit = 85%
+
+# Memory tracker update and synchronization interval (ms)
+memory_tracker_logging_interval_ms = 1000
+
+# Aggressive memory reclamation triggers
+# If memory exceeds warning watermark (default 85%), non-essential tasks throttle
+memory_high_watermark_warning_soft_percentage = 85
+memory_high_watermark_warning_hard_percentage = 95
+
+# Buffer &amp; Cache limits
+# Data Page Cache: 20% of mem_limit
+storage_page_cache_limit = 20%
+
+# Inverted Index Searcher Cache: 10% of mem_limit (Required if utilizing full-text indices)
+inverted_index_searcher_cache_limit = 10%
+
+# Point Query Lookup Key Cache
+pk_index_point_query_cache_limit = 5%
+
+# Jemalloc background dirty page purging
+# Set dirty page decay time to 0 to prevent RSS bloat from fragmentation
+jemalloc_conf = dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:true
+
+# Ingestion write buffer allocation per tablet writer
+write_buffer_size = 1073741824
+max_tablet_version_num = 2000
+</code></pre>
+<h3>Runaway Query Detection &amp; Execution Interruption</h3>
+<p>Run this query directly from any MySQL client connected to the Frontend (FE) to identify memory-hogging sessions:</p>
+<pre><code class="language-sql">SELECT 
+    query_id,
+    user,
+    client_ip,
+    database_name,
+    time / 1000 AS execution_time_seconds,
+    memory_usage / 1024 / 1024 AS memory_used_mb,
+    LEFT(query_text, 100) AS truncated_query
+FROM information_schema.active_queries
+WHERE memory_usage &gt; 5368709120 -- Threshold: &gt; 5GB
+ORDER BY memory_usage DESC;
+</code></pre>
+<p>Kill the target query using the retrieved <code>query_id</code>:</p>
+<pre><code class="language-sql">-- Replace '580b85ea84014f3b-8716503b0d463870' with actual query_id
+KILL QUERY &quot;580b85ea84014f3b-8716503b0d463870&quot;;
+</code></pre>
+<h3>BE Memory Diagnostic Bash Script</h3>
+<p>Run this script on a suspected BE node to identify the exact subsystem driving up allocations:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -eo pipefail
+
+BE_HTTP_PORT=8040
+TRACKER_ENDPOINT=&quot;http://127.0.0.1:${BE_HTTP_PORT}/api/mem_tracker&quot;
+
+echo &quot;=== TOP 10 MEMORY CONSUMING TRACKERS ===&quot;
+curl -s &quot;${TRACKER_ENDPOINT}&quot; | jq -r '.[] | [.name, .type, .current_consumption] | @tsv' \
+  | awk '{ printf &quot;%-40s %-15s %12.2f MB\n&quot;, $1, $2, $3/1024/1024 }' \
+  | sort -k3 -n -r \
+  | head -n 10
+
+echo &quot;&quot;
+echo &quot;=== JEMALLOC STATS SUMMARY ===&quot;
+curl -s &quot;http://127.0.0.1:${BE_HTTP_PORT}/api/jemalloc_profile/dump&quot; || true
+</code></pre>
+<hr />
+<h2>2. Compaction Backlog Triage &amp; Remediation Workflow</h2>
+<p>A high tablet version count leads directly to query latency spikes and triggers the critical ingestion failure:
+<code>[CANCELLED] tablet [id] has too many versions: 1001, limit: 1000</code>.</p>
+<h3>Version Compaction Architecture</h3>
+<pre><code>Small Appends (CDC, Stream Loads)
+      │
+      ▼
+Rowsets: [v1] [v2] [v3] [v4] ... [vN]  &lt;-- Version Count Bloat (&gt;1000 causes write fail)
+      │
+      ├── Cumulative Compaction (Merges small Delta Rowsets into larger chunks)
+      ▼
+Cumulative Rowsets: [v1-100] [v101-200]
+      │
+      ├── Base Compaction (Merges Cumulative Rowsets into Base Data)
+      ▼
+Base Rowset: [v0-200]
+</code></pre>
+<h3>Compaction Emergency Tuning Parameters (<code>be.conf</code>)</h3>
+<p>Add or adjust these parameters to accelerate compaction throughput during backlog recovery:</p>
+<pre><code class="language-properties"># Maximum threads dedicated to Cumulative Compaction per data directory
+max_cumulative_compaction_threads = 8
+
+# Maximum threads dedicated to Base Compaction per data directory
+max_base_compaction_threads = 4
+
+# Total cumulative compaction runs allowed per disk concurrently
+compaction_task_num_per_disk = 16
+
+# Accelerate rowset selection rate
+cumulative_compaction_rounds_for_each_rowsets = 10
+
+# Maximum single batch rowsets to merge in one run
+max_compaction_bundle_size = 10737418240  # 10GB
+max_cumulative_compaction_num_singleton_deltas = 500
+
+# Minimum rowsets to trigger cumulative compaction
+min_cumulative_compaction_num_singleton_deltas = 5
+</code></pre>
+<h3>Tablet Version Inspection Script</h3>
+<p>Save as <code>audit_compaction_backlog.sh</code>:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -eo pipefail
+
+BE_HOST=&quot;127.0.0.1&quot;
+BE_WEB_PORT=&quot;8040&quot;
+THRESHOLD=200
+
+echo &quot;Querying BE storage engine for compaction metrics...&quot;
+TABLET_JSON=$(curl -s &quot;http://${BE_HOST}:${BE_WEB_PORT}/api/compaction/show_highest_version_tablet&quot;)
+
+TABLET_ID=$(echo &quot;$TABLET_JSON&quot; | jq -r '.tablet_id // empty')
+VERSION_COUNT=$(echo &quot;$TABLET_JSON&quot; | jq -r '.version_count // 0')
+
+if [ -z &quot;$TABLET_ID&quot; ]; then
+    echo &quot;No high-version tablets returned by storage engine API. Checking manual status.&quot;
+    exit 0
+fi
+
+echo &quot;Critical Tablet ID: ${TABLET_ID} with ${VERSION_COUNT} versions.&quot;
+
+if [ &quot;$VERSION_COUNT&quot; -gt &quot;$THRESHOLD&quot; ]; then
+    echo &quot;CRITICAL: Tablet ${TABLET_ID} exceeds threshold of ${THRESHOLD}. Fetching detailed info...&quot;
+    curl -s &quot;http://${BE_HOST}:${BE_WEB_PORT}/api/compaction/show?tablet_id=${TABLET_ID}&quot; | jq .
+fi
+</code></pre>
+<h3>Triggering Manual Compaction via REST API</h3>
+<p>When a specific tablet is blocked by the version limit, bypass the internal task queue schedule by invoking compaction directly via curl:</p>
+<pre><code class="language-bash"># 1. Inspect tablet versions and schema_hash
+TABLET_ID=1004523
+METADATA=$(curl -s &quot;http://127.0.0.1:8040/api/compaction/show?tablet_id=${TABLET_ID}&quot;)
+SCHEMA_HASH=$(echo &quot;$METADATA&quot; | jq -r '.schema_hash')
+
+echo &quot;Running Cumulative Compaction on Tablet: ${TABLET_ID}, Schema Hash: ${SCHEMA_HASH}&quot;
+
+# 2. Trigger Cumulative Compaction
+curl -X POST &quot;http://127.0.0.1:8040/api/compaction/run?tablet_id=${TABLET_ID}&amp;schema_hash=${SCHEMA_HASH}&amp;compact_type=cumulative&quot;
+
+# 3. If versions remain high, trigger Base Compaction
+curl -X POST &quot;http://127.0.0.1:8040/api/compaction/run?tablet_id=${TABLET_ID}&amp;schema_hash=${SCHEMA_HASH}&amp;compact_type=base&quot;
+
+# 4. Check Compaction Status
+curl -s &quot;http://127.0.0.1:8040/api/compaction/run_status?tablet_id=${TABLET_ID}&quot;
+</code></pre>
+<hr />
+<h2>3. EXPLAIN Query Plan Audit Checklist &amp; Optimization Rubric</h2>
+<h3>6-Point EXPLAIN Audit Checklist</h3>
+<ol>
+<li><strong>Partition &amp; Bucket Pruning</strong>: Does the <code>VScanNode</code> prune partitions and tablets down to the bare minimum, or is it scanning the whole table?</li>
+<li><strong>Runtime Filter Type &amp; Pushdown</strong>: Is <code>runtime_filters</code> present? Are they pushed down to storage as <code>BLOOM_FILTER</code> or <code>IN_OR_BLOOM_FILTER</code>?</li>
+<li><strong>Join Distribution Strategy</strong>: Is the plan executing a high-cardinality <code>BROADCAST</code> join (OOM risk) instead of <code>HASH_PARTITIONED</code> (Shuffle)?</li>
+<li><strong>Colocate Join Alignment</strong>: Are identical distribution keys using Colocate Join groups to eliminate network shuffles entirely?</li>
+<li><strong>Pre-Aggregation Validation</strong>: For Aggregate tables, does the scan node state <code>PREAGGREGATION: ON</code> or <code>OFF</code>?</li>
+<li><strong>Streaming vs. Buffer Aggregation</strong>: Are massive <code>GROUP BY</code> aggregations streaming or spilling, and is the Pipeline Engine enabled?</li>
+</ol>
+<h3>Comprehensive Query Profile Inspection Workflow</h3>
+<p>Set session diagnostic variables prior to running the query:</p>
+<pre><code class="language-sql">-- Enable real-time detailed profile capturing
+SET enable_profile = true;
+SET profile_level = 2;
+
+-- Force modern pipeline engine
+SET enable_pipeline_engine = true;
+SET enable_pipeline_x_engine = true;
+
+-- Ensure optimal join dynamic reordering
+SET enable_nereids_planner = true;
+SET enable_nereids_rules = true;
+
+-- Execute the problematic query
+SELECT 
+    o.order_date,
+    c.customer_segment,
+    SUM(o.total_amount) AS revenue
+FROM orders o
+JOIN [broadcast] customers c ON o.customer_id = c.customer_id
+WHERE o.order_date &gt;= '2024-01-01'
+GROUP BY o.order_date, c.customer_segment;
+</code></pre>
+<p>Analyze the plan using <code>EXPLAIN VERBOSE</code>:</p>
+<pre><code class="language-sql">EXPLAIN VERBOSE
+SELECT 
+    o.order_date,
+    c.customer_segment,
+    SUM(o.total_amount) AS revenue
+FROM orders o
+JOIN customers c ON o.customer_id = c.customer_id
+WHERE o.order_date &gt;= '2024-01-01'
+GROUP BY o.order_date, c.customer_segment;
+</code></pre>
+<h3>Annotated Problematic Plan vs. Optimized Production Plan</h3>
+<h4>Anti-Pattern Plan (Broadcast Join, Pre-agg Disabled, Unpruned Scan)</h4>
+<pre><code class="language-text">+--------------------------------------------------------------------------------------------------+
+| Explain String (Nereids Planner)                                                                 |
++--------------------------------------------------------------------------------------------------+
+| PLAN FRAGMENT 0                                                                                  |
+|   OUTPUT EXPRS: ...                                                                              |
+|   VAGGREGATE (merge finalize)                                                                    |
+|   |  streaming: false                                                                            |
+|   VHASH JOIN [BROADCAST]                                   &lt;-- CRITICAL WARNING: Large table broadcasted |
+|   |  join op: INNER JOIN(PARTITIONED)                                                            |
+|   |  equal join conjunct: (o.customer_id = c.customer_id)                                        |
+|   |  runtime filters: RF000[in_or_bloom] &lt;- c.customer_id                                        |
+|   |----VSCAN (customers c)                                                                       |
+|   |       table: customers, rollup: customers                                                    |
+|   |       partitions=1/1, tablets=32/32                    &lt;-- No bucket pruning                 |
+|   |       cardinality=50000000                             &lt;-- 50M rows broadcasted (OOM risk!)  |
+|   VSCAN (orders o)                                                                               |
+|      table: orders, rollup: orders                                                               |
+|      PREAGGREGATION: OFF. Reason: No Aggregate Key         &lt;-- Degraded to detail scan           |
+|      partitions=365/365, tablets=11680/11680               &lt;-- Unpruned Scan: 100% of data read  |
+|      runtime filters: RF000[in_or_bloom] -&gt; o.customer_id                                        |
++--------------------------------------------------------------------------------------------------+
+</code></pre>
+<h4>Optimized Target Plan</h4>
+<pre><code class="language-text">+--------------------------------------------------------------------------------------------------+
+| Explain String (Nereids Planner)                                                                 |
++--------------------------------------------------------------------------------------------------+
+| PLAN FRAGMENT 0                                                                                  |
+|   OUTPUT EXPRS: ...                                                                              |
+|   VAGGREGATE (merge finalize)                                                                    |
+|   |  streaming: true                                       &lt;-- Pipelined streaming aggregation   |
+|   VHASH JOIN [HASH_PARTITIONED]                            &lt;-- Network shuffle over distributed buckets |
+|   |  join op: INNER JOIN(PARTITIONED)                                                            |
+|   |  equal join conjunct: (o.customer_id = c.customer_id)                                        |
+|   |  runtime filters: RF000[bloom] &lt;- c.customer_id                                              |
+|   |----VEXCHANGE 01                                                                              |
+|   VSCAN (orders o)                                                                               |
+|      table: orders, rollup: orders                                                               |
+|      partitions=1/365, tablets=16/11680                    &lt;-- Partition and Bucket Pruning effective |
+|      runtime filters: RF000[bloom] -&gt; o.customer_id        &lt;-- Filter pushed down to storage scan|
++--------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>Production Session Triage Variables (Copy-Paste Calibration)</h3>
+<pre><code class="language-sql">-- Fix 1: Runtime Filter Optimization (Wait for small build-side tables)
+SET runtime_filter_type = 'BLOOM_FILTER,IN_OR_BLOOM_FILTER';
+SET runtime_filter_wait_time_ms = 1000;
+
+-- Fix 2: Prevent Runaway Broadcast Joins across high-cardinality dimensions
+SET broadcast_row_limit = 1500000;
+
+-- Fix 3: Memory limits per query instance (16GB limit per query fragment)
+SET exec_mem_limit = 17179869184;
+
+-- Fix 4: Force Parallel Scan Instance generation matching BE physical cores
+SET parallel_pipeline_task_num = 8;
+</code></pre>
+<hr />
+<h2>4. Tablet Repair, Metadata Inconsistency &amp; Storage Disaster Recovery</h2>
+<h3>Tablet State Health Commands</h3>
+<p>Execute from MySQL client:</p>
+<pre><code class="language-sql">-- Identify global cluster-level unbalanced, unhealthy, or missing replicas
+SHOW PROC '/statistic';
+
+-- Check tablets currently marked under failure states across a database
+ADMIN SHOW REPLICA STATUS FROM prod_db.orders WHERE STATUS = &quot;VERSION_MISSING&quot;;
+
+-- Find dead replicas awaiting background garbage collection
+ADMIN SHOW REPLICA STATUS FROM prod_db.orders WHERE STATUS = &quot;DEAD&quot;;
+</code></pre>
+<h3>Tablet Recovery Workflow</h3>
+<pre><code>[Replica Error Detected: VERSION_MISSING or CORRUPTED]
+                        │
+                        ▼
+       Set Replica Status to BAD Manually
+                        │
+                        ▼
+      Trigger Tablet Background Clone Engine
+                        │
+                        ▼
+   FE identifies healthy peer replica on other BE
+                        │
+                        ▼
+      Cloned snapshot pulled to target/new BE
+                        │
+                        ▼
+               Replica Status -&gt; OK
+</code></pre>
+<h4>Step 1: Force a broken replica into BAD state to trigger self-healing</h4>
+<pre><code class="language-sql">-- ADMIN SET REPLICA STATUS PROPERTIES(&quot;key&quot; = &quot;value&quot;);
+-- Args: tablet_id, backend_id, status
+ADMIN SET REPLICA STATUS PROPERTIES(
+    &quot;tablet_id&quot; = &quot;1004523&quot;,
+    &quot;backend_id&quot; = &quot;10003&quot;,
+    &quot;status&quot; = &quot;bad&quot;
+);
+</code></pre>
+<h4>Step 2: Prioritize tablet background cloning</h4>
+<pre><code class="language-sql">ADMIN REPAIR TABLET 1004523;
+</code></pre>
+<h4>Step 3: Monitor repair progress</h4>
+<pre><code class="language-sql">SHOW PROC '/cluster_balance/running_tablets';
+SHOW PROC '/cluster_balance/history_tablets';
+</code></pre>
+<h3>BE Decommissioning / Dead Node Eviction Playbook</h3>
+<p>When a Backend hardware node crashes permanently (unrecoverable disk/motherboard failure), safely balance and drop it without data loss.</p>
+<h4>Case A: The BE node is permanently dead (Drop immediately)</h4>
+<pre><code class="language-sql">-- Drop node immediately. Warning: Surviving replicas MUST satisfy quorum (&gt;= 2 on a 3-replica table)
+ALTER SYSTEM DROPP_BACKEND(&quot;192.168.10.45:9050&quot;);
+</code></pre>
+<h4>Case B: Graceful decommissioning (Data automatically re-replicated to healthy nodes)</h4>
+<pre><code class="language-sql">-- 1. Issue decommission command
+ALTER SYSTEM DECOMMISSION BACKEND(&quot;192.168.10.45:9050&quot;);
+
+-- 2. Validate data migration status
+-- Under 'SystemInfo', check 'Decommission' column changes to 'true'.
+-- The 'TabletNum' on the decommissioning BE must steadily decrease to 0.
+SHOW BACKENDS;
+
+-- 3. Confirm decommission has completed
+SELECT 
+    BackendId, 
+    Host, 
+    Alive, 
+    TabletNum 
+FROM information_schema.backends 
+WHERE Host = '192.168.10.45';
+</code></pre>
+<h3>Frontend (FE) Metadata Snapshot Disaster Recovery</h3>
+<p>If FE metadata is corrupted and the leader cannot form a quorum via BDB JE, restore from the latest snapshot image.</p>
+<h4>Metadata Emergency Recovery Playbook</h4>
+<ol>
+<li>
+<p><strong>Halt all FE processes immediately across all master/observer nodes:</strong>
+   <code>bash
+   /opt/apache-doris/fe/bin/stop_fe.sh</code></p>
+</li>
+<li>
+<p><strong>Locate the latest consistent image on the Master FE:</strong>
+   <code>bash
+   cd /opt/apache-doris/fe/doris-meta/image
+   ls -lt image.*
+   # Example output: image.154238</code></p>
+</li>
+<li>
+<p><strong>Backup corrupted metadata storage:</strong>
+   <code>bash
+   cp -r /opt/apache-doris/fe/doris-meta /opt/apache-doris/fe/doris-meta.corrupted.$(date +%s)</code></p>
+</li>
+<li>
+<p><strong>Verify the valid image integrity using the FE Image Tool:</strong>
+   <code>bash
+   java -cp /opt/apache-doris/fe/lib/* org.apache.doris.common.util.CheckStorage image.154238</code></p>
+</li>
+<li>
+<p><strong>Start single Master node in non-voting recovery metadata mode:</strong>
+   Add configuration to <code>/opt/apache-doris/fe/conf/fe.conf</code>:
+   <code>properties
+   metadata_failure_recovery = true</code></p>
+</li>
+<li>
+<p><strong>Start Master FE:</strong>
+   <code>bash
+   /opt/apache-doris/fe/bin/start_fe.sh --daemon</code></p>
+</li>
+<li>
+<p><strong>Verify metadata catalog is loaded:</strong>
+   <code>bash
+   mysql -h 127.0.0.1 -P 9030 -u root -e "SHOW DATABASES; SHOW FRONTENDS;"</code></p>
+</li>
+<li>
+<p><strong>Revert configuration:</strong>
+   Remove <code>metadata_failure_recovery = true</code> from <code>fe.conf</code>, clean directory structures on secondary Observer/Follower FEs, re-add them using <code>ALTER SYSTEM ADD FOLLOWER/OBSERVER</code>, and start them sequentially with the <code>--helper</code> flag:
+   <code>bash
+   /opt/apache-doris/fe/bin/start_fe.sh --helper 192.168.10.11:9010 --daemon</code></p>
+</li>
+</ol>
+<hr />
+<h2>5. Senior SRE &amp; DBA Production Incident Swipe File</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Incident / Error String</th>
+<th style="text-align: left;">Immediate Root Cause</th>
+<th style="text-align: left;">Immediate Intervention (Copy-Paste)</th>
+<th style="text-align: left;">Permanent Hardening Resolution</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>Memory limit exceeded: [Allocated: X, Limit: Y]</code></td>
+<td style="text-align: left;">Single query fragment exceeded <code>exec_mem_limit</code> or entire BE hit <code>mem_limit</code>.</td>
+<td style="text-align: left;"><code>SET exec_mem_limit = 34359738368;</code> (32GB) or cancel query via <code>KILL QUERY "id";</code></td>
+<td style="text-align: left;">Tune bucket count to match data size; add high-selectivity predicates; switch broadcast join to shuffle join.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>tablet [id] has too many versions: 1001</code></td>
+<td style="text-align: left;">High-frequency single-row stream inserts created rowset backlog; compaction cannot keep up.</td>
+<td style="text-align: left;"><code>curl -X POST "http://BE:8040/api/compaction/run?tablet_id=X&amp;schema_hash=Y&amp;compact_type=cumulative"</code></td>
+<td style="text-align: left;">Micro-batch writes (buffer 5–10s minimum); increase <code>compaction_task_num_per_disk</code> and <code>max_cumulative_compaction_threads</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Failed to get scan range, no alive backend</code></td>
+<td style="text-align: left;">All target tablet replicas reside on offline or unresponsive BE nodes.</td>
+<td style="text-align: left;"><code>SHOW BACKENDS;</code> Check host reachability, JVM crash logs, and Jemalloc OOM kills via <code>dmesg -T</code>.</td>
+<td style="text-align: left;">Set <code>replication_num = 3</code> globally; configure auto-restart in <code>systemd</code>; set up cross-rack fault domains.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>fe/log/fe.log: BDBJE error: Insufficient log files</code></td>
+<td style="text-align: left;">FE transaction log files broken, deleted, or metadata disk reached 100% full.</td>
+<td style="text-align: left;">Disk space clean; start FE with <code>metadata_failure_recovery = true</code> on the primary leader node.</td>
+<td style="text-align: left;">Isolate <code>doris-meta</code> on its own dedicated NVMe mount; configure monitoring for metadata disk capacity at 70%.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>all partitions have no load data</code></td>
+<td style="text-align: left;">Stream Load or Broker Load received source files where all records were filtered out.</td>
+<td style="text-align: left;">Check the error URL returned in the load response payload: <code>curl -s "&lt;ErrorURL&gt;"</code></td>
+<td style="text-align: left;">Correct CSV mapping syntax, date format strings (<code>%Y-%m-%d %H:%i:%s</code>), or strict-mode configurations in load script.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>reach max connections</code></td>
+<td style="text-align: left;">Client connection leak; application connection pool misconfigured or saturated.</td>
+<td style="text-align: left;"><code>SET GLOBAL max_connections = 5000;</code> and execute <code>SHOW PROCESSLIST;</code> to identify and terminate orphaned client connections.</td>
+<td style="text-align: left;">Configure connection pool timeouts (<code>maxIdleTime</code>, <code>testOnBorrow</code>); ensure microservices close connections cleanly.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Wait schema change finish timeout</code></td>
+<td style="text-align: left;">Table alter operation blocked by active, high-volume ingestion streams.</td>
+<td style="text-align: left;">Check alter status: <code>SHOW ALTER TABLE COLUMN;</code> Cancel blocking job: <code>CANCEL ALTER TABLE COLUMN FROM tbl;</code></td>
+<td style="text-align: left;">Run schema evolution during low-traffic maintenance windows; tune <code>lake_enable_schema_change_optimize = true</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Internal Error: VExprContext evaluate failed</code></td>
+<td style="text-align: left;">Cast expression error (e.g., malformed JSON parsing or invalid cast to non-nullable type).</td>
+<td style="text-align: left;"><code>SET send_clear_stats_cache = true;</code> identify problematic row data using <code>CAST(col AS target_type)</code>.</td>
+<td style="text-align: left;">Update schema to make destination column <code>NULLABLE</code>; implement strict data validation in upstream pipelines.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Failed to commit txn: transaction already aborted</code></td>
+<td style="text-align: left;">Ingestion pipeline transaction timed out before reaching write completion.</td>
+<td style="text-align: left;">In stream load invocation, increase the timeout parameter: <code>-H "timeout: 3600"</code></td>
+<td style="text-align: left;">Check BE write bandwidth; increase <code>write_buffer_size</code> and IO thread counts; balance cluster storage across disks.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Tablet lost quorum, alive replicas: 1/3</code></td>
+<td style="text-align: left;">Two out of three BE storage nodes dropped offline simultaneously, dropping below write quorum.</td>
+<td style="text-align: left;">If nodes are unrecoverable: <code>ADMIN SET REPLICA STATUS</code> to force surviving replica active, then lower required quorum.</td>
+<td style="text-align: left;">Ensure proper anti-affinity rules in Kubernetes or deploy physical nodes across separated, distinct power racks.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>6. End-to-End Systemd Production Service Files</h2>
+<p>Standardize host configurations by managing Doris FE and BE processes via <code>systemd</code>.</p>
+<h3>Frontend Service File (<code>/etc/systemd/system/doris-fe.service</code>)</h3>
+<pre><code class="language-ini">[Unit]
+Description=Apache Doris Frontend (FE)
+After=network.target remote-fs.target
+
+[Service]
+Type=forking
+User=doris
+Group=doris
+LimitNOFILE=655360
+LimitNPROC=655360
+LimitMEMLOCK=infinity
+Environment=&quot;JAVA_HOME=/usr/lib/jvm/java-17-openjdk&quot;
+ExecStart=/opt/apache-doris/fe/bin/start_fe.sh --daemon
+ExecStop=/opt/apache-doris/fe/bin/stop_fe.sh
+Restart=on-failure
+RestartSec=10s
+TimeoutSec=300
+
+[Install]
+WantedBy=multi-user.target
+</code></pre>
+<h3>Backend Service File (<code>/etc/systemd/system/doris-be.service</code>)</h3>
+<pre><code class="language-ini">[Unit]
+Description=Apache Doris Backend (BE)
+After=network.target remote-fs.target
+
+[Service]
+Type=forking
+User=doris
+Group=doris
+LimitNOFILE=655360
+LimitNPROC=655360
+LimitMEMLOCK=infinity
+LimitCORE=infinity
+TasksMax=infinity
+ExecStart=/opt/apache-doris/be/bin/start_be.sh --daemon
+ExecStop=/opt/apache-doris/be/bin/stop_be.sh
+Restart=on-failure
+RestartSec=10s
+TimeoutSec=300
+
+[Install]
+WantedBy=multi-user.target
+</code></pre>
+<h3>Reload and Enable Services</h3>
+<p>```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now doris-fe
+sudo systemctl enable --now doris-be</p>
+</body>
+</html>

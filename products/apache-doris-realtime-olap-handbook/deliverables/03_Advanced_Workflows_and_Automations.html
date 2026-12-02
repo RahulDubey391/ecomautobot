@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Doris & Real-Time OLAP Handbook: Sub-Second Analytics, Stream Ingestion & Lakehouse Queries</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Lakehouse Catalogs, Vector Indexing &amp; Inverted Search</h1>
+<p>This module provides the architecture, production configurations, and query patterns required to run Apache Doris as an enterprise Lakehouse query engine and high-throughput log analytics platform. You will implement federated catalog connections to Apache Iceberg, Apache Hudi, and Apache Paimon, build inverted and bitmap indexes for sub-second retrieval over billions of records, and tune the vectorized execution pipeline for high-concurrency workloads.</p>
+<hr />
+<h2>1. Multi-Catalog Lakehouse Architecture (Iceberg, Hudi, Paimon)</h2>
+<p>Apache Doris Multi-Catalog separates storage metadata from internal tablet storage, enabling zero-copy federated queries across modern open table formats (OTFs) with automatic metadata synchronization and intelligent file-level caching.</p>
+<pre><code>+-----------------------------------------------------------------------------+
+|                               Apache Doris FE                               |
+|   +-------------------+  +-------------------+  +-----------------------+   |
+|   | Metadata Cache    |  | Query Optimizer   |  | Cost-Based Optimizer  |   |
+|   | (TTL-driven Sync) |  | (Pruning &amp; Stats) |  | (Runtime Filters)     |   |
++---+---------+---------+--+---------+---------+--+-----------+-----------+---+
+              |                      |                        |
+              v                      v                        v
++-----------------------------------------------------------------------------+
+|                               Apache Doris BE                               |
+| +-------------------------------------------------------------------------+ |
+| | File Scan Cache (Local NVMe Disk Buffer)                                | |
+| | Parquet / ORC Vectorized Reader + SIMD Predicate Pushdown              | |
+| +-------------------------------------------------------------------------+ |
++------+------------------------------+-------------------------------+-------+
+       |                              |                               |
+       v                              v                               v
++--------------+              +---------------+               +---------------+
+| Apache       |              | Apache        |               | Apache        |
+| Iceberg      |              | Hudi          |               | Paimon        |
+| (REST / HMS) |              | (COW / MOR)   |               | (Filesystem)  |
++--------------+              +---------------+               +---------------+
+</code></pre>
+<h3>1.1 FE Metadata Cache Tuning</h3>
+<p>To prevent metadata fetch latency from degrading ad-hoc analytical queries against external catalogs, tune the Frontend (FE) caching layers in <code>fe/conf/fe.conf</code>.</p>
+<pre><code class="language-properties"># fe/conf/fe.conf - Lakehouse Metadata Cache Configuration
+# Cache expiration time for external catalog metadata (tables, partitions)
+external_cache_expire_time_minutes_after_access=1440
+
+# Maximum number of external table schemas retained in FE memory
+max_external_table_cache_num=100000
+
+# Background thread interval for checking dropped/altered remote partitions (seconds)
+external_cache_refresh_interval_seconds=60
+
+# Maximum threads dedicated to parallel remote partition listing
+max_external_schema_fetch_threads=32
+
+# Enable partition-level statistics caching to improve CBO join ordering
+enable_external_table_stats=true
+</code></pre>
+<p>Apply these settings dynamically without a cluster restart using the administrative command:</p>
+<pre><code class="language-sql">ADMIN SET FRONTEND CONFIG (&quot;external_cache_expire_time_minutes_after_access&quot; = &quot;1440&quot;);
+ADMIN SET FRONTEND CONFIG (&quot;max_external_cache_num&quot; = &quot;100000&quot;);
+</code></pre>
+<hr />
+<h3>1.2 Apache Iceberg Catalog Integration</h3>
+<p>Create an Iceberg catalog connected to an AWS Glue or Hive Metastore catalog with S3 object storage:</p>
+<pre><code class="language-sql">CREATE CATALOG iceberg_production PROPERTIES (
+    &quot;type&quot; = &quot;iceberg&quot;,
+    &quot;iceberg.catalog.type&quot; = &quot;rest&quot;,
+    &quot;uri&quot; = &quot;https://iceberg-rest.us-east-1.amazonaws.com&quot;,
+    &quot;s3.endpoint&quot; = &quot;s3.us-east-1.amazonaws.com&quot;,
+    &quot;s3.region&quot; = &quot;us-east-1&quot;,
+    &quot;s3.access_key&quot; = &quot;AKIAEXAMPLEKEYPRODUCTION&quot;,
+    &quot;s3.secret_key&quot; = &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;,
+    &quot;iceberg.table.filter&quot; = &quot;analytics.*,finance.*&quot;
+);
+</code></pre>
+<h4>Iceberg with Hive Metastore and MinIO (Self-Hosted Architecture)</h4>
+<pre><code class="language-sql">CREATE CATALOG iceberg_minio PROPERTIES (
+    &quot;type&quot; = &quot;iceberg&quot;,
+    &quot;iceberg.catalog.type&quot; = &quot;hms&quot;,
+    &quot;hive.metastore.uris&quot; = &quot;thrift://hms-master.internal:9083&quot;,
+    &quot;s3.endpoint&quot; = &quot;http://minio.internal:9000&quot;,
+    &quot;s3.access_key&quot; = &quot;doris_admin&quot;,
+    &quot;s3.secret_key&quot; = &quot;SecureMinioPassword123!&quot;,
+    &quot;s3.region&quot; = &quot;us-east-1&quot;,
+    &quot;s3.connection.path.style.access&quot; = &quot;true&quot;
+);
+</code></pre>
+<hr />
+<h3>1.3 Apache Hudi Catalog Integration</h3>
+<p>Doris provides native vectorized decoding for both Copy-On-Write (COW) and Merge-On-Read (MOR) Hudi tables.</p>
+<pre><code class="language-sql">CREATE CATALOG hudi_production PROPERTIES (
+    &quot;type&quot; = &quot;hudi&quot;,
+    &quot;hive.metastore.uris&quot; = &quot;thrift://hms-master.internal:9083&quot;,
+    &quot;hudi.mor.read.optimized&quot; = &quot;false&quot;, -- Set false to read real-time merged data; set true for ultra-fast RO snapshot
+    &quot;s3.endpoint&quot; = &quot;s3.us-east-1.amazonaws.com&quot;,
+    &quot;s3.region&quot; = &quot;us-east-1&quot;,
+    &quot;s3.access_key&quot; = &quot;AKIAEXAMPLEKEYPRODUCTION&quot;,
+    &quot;s3.secret_key&quot; = &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+);
+</code></pre>
+<hr />
+<h3>1.4 Apache Paimon Catalog Integration</h3>
+<p>Connect directly to an Apache Paimon filesystem-based repository hosted on Amazon S3 or Ceph:</p>
+<pre><code class="language-sql">CREATE CATALOG paimon_production PROPERTIES (
+    &quot;type&quot; = &quot;paimon&quot;,
+    &quot;paimon.catalog.type&quot; = &quot;filesystem&quot;,
+    &quot;warehouse&quot; = &quot;s3://production-lakehouse-bucket/paimon_data/&quot;,
+    &quot;s3.endpoint&quot; = &quot;s3.us-east-1.amazonaws.com&quot;,
+    &quot;s3.region&quot; = &quot;us-east-1&quot;,
+    &quot;s3.access_key&quot; = &quot;AKIAEXAMPLEKEYPRODUCTION&quot;,
+    &quot;s3.secret_key&quot; = &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+);
+</code></pre>
+<hr />
+<h3>1.5 Cross-Catalog Accelerated Queries &amp; Dynamic Caching</h3>
+<p>Execute complex analytical queries directly across catalogs, joining real-time internal tables with historical Lakehouse partitions:</p>
+<pre><code class="language-sql">-- Query joining native real-time transaction state with historical Iceberg data
+SELECT 
+    internal_orders.order_id,
+    internal_orders.user_id,
+    internal_orders.amount,
+    historical.payment_method,
+    historical.credit_risk_tier
+FROM internal_db.orders internal_orders
+INNER JOIN iceberg_production.finance.historical_settlements historical
+    ON internal_orders.order_id = historical.order_id
+WHERE internal_orders.created_date &gt;= CURRENT_DATE()
+  AND historical.settlement_year = 2024;
+</code></pre>
+<h4>Creating an Asynchronous Materialized View for Lakehouse Acceleration</h4>
+<p>Materialize cold lakehouse data directly into Doris BE columnar storage on an automatic schedule:</p>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW mv_accelerated_sales
+BUILD DEFERRED
+REFRESH COMPLETE
+START WITH (&quot;2024-01-01 02:00:00&quot;) EVERY (INTERVAL 1 DAY)
+DISTRIBUTED BY HASH(region) BUCKETS 32
+PROPERTIES (
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;storage_medium&quot; = &quot;SSD&quot;
+)
+AS
+SELECT 
+    region,
+    DATE_TRUNC(order_timestamp, 'day') AS order_day,
+    SUM(sale_amount) AS total_revenue,
+    COUNT(DISTINCT customer_id) AS active_customers
+FROM iceberg_production.analytics.global_sales
+GROUP BY region, DATE_TRUNC(order_timestamp, 'day');
+</code></pre>
+<hr />
+<h2>2. Inverted Indexes for Multi-Terabyte Log Analytics</h2>
+<p>Doris uses an integrated, vectorized inverted index architecture directly inside its columnar segment format (<code>.idx</code> files), bypassing external Elasticsearch/OpenSearch clusters.</p>
+<pre><code>Columnar Segment (.dat)                 Inverted Index File (.idx)
++------------------------+             +------------------------------------+
+| Row 0: &quot;POST 404 /err&quot; |             | &quot;404&quot;    -&gt; [Row 0, Row 3]         |
+| Row 1: &quot;GET 200 /ok&quot;   |   ======&gt;   | &quot;POST&quot;   -&gt; [Row 0]                |
+| Row 2: &quot;GET 500 /fail&quot; |             | &quot;500&quot;    -&gt; [Row 2]                |
+| Row 3: &quot;GET 404 /miss&quot; |             | &quot;GET&quot;    -&gt; [Row 1, Row 2, Row 3]  |
++------------------------+             +------------------------------------+
+</code></pre>
+<h3>2.1 Production Log Table DDL with Inverted Indexes</h3>
+<p>The following table structure handles log ingestion scaling to hundreds of thousands of events per second with high-speed full-text search:</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS log_analytics;
+USE log_analytics;
+
+CREATE TABLE production_application_logs (
+    log_timestamp DATETIME(6) NOT NULL,
+    trace_id VARCHAR(64) NOT NULL,
+    service_name VARCHAR(64) NOT NULL,
+    host_ip VARCHAR(45) NOT NULL,
+    log_level VARCHAR(16) NOT NULL,
+    http_status_code INT NOT NULL,
+    latency_ms DOUBLE NOT NULL,
+    request_path VARCHAR(2048) NOT NULL,
+    message STRING NOT NULL,
+    payload STRING NULL,
+    -- Inverted Index Declarations
+    INDEX idx_trace_id (trace_id) USING INVERTED,
+    INDEX idx_service_name (service_name) USING INVERTED,
+    INDEX idx_http_status (http_status_code) USING INVERTED,
+    INDEX idx_request_path (request_path) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;unicode&quot;, &quot;lower_case&quot; = &quot;true&quot;),
+    INDEX idx_message (message) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;chinese&quot;, &quot;support_phrase&quot; = &quot;true&quot;),
+    INDEX idx_payload (payload) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;unicode&quot;, &quot;lower_case&quot; = &quot;true&quot;)
+)
+ENGINE = OLAP
+DUPLICATE KEY(log_timestamp, trace_id, service_name)
+PARTITION BY RANGE(log_timestamp) ()
+DISTRIBUTED BY HASH(trace_id) BUCKETS 48
+PROPERTIES (
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-7&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;3&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;48&quot;,
+    &quot;dynamic_partition.create_history_partition&quot; = &quot;true&quot;,
+    &quot;compression&quot; = &quot;ZSTD&quot;,
+    &quot;inverted_index_storage_format&quot; = &quot;V2&quot;
+);
+</code></pre>
+<h3>2.2 Inverted Index Tokenization Configurations</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Parser Property</th>
+<th style="text-align: left;">Allowed Values</th>
+<th style="text-align: left;">Optimal Use Case</th>
+<th style="text-align: left;">Search Match Operators Supported</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>"parser" = "none"</code></td>
+<td style="text-align: left;">None (Exact string)</td>
+<td style="text-align: left;">High-cardinality IDs, IP addresses, trace codes</td>
+<td style="text-align: left;"><code>=</code>, <code>IN</code>, <code>!=</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>"parser" = "unicode"</code></td>
+<td style="text-align: left;">Standard Unicode</td>
+<td style="text-align: left;">URLs, JSON payloads, file paths, English error strings</td>
+<td style="text-align: left;"><code>MATCH_ANY</code>, <code>MATCH_ALL</code>, <code>MATCH_PHRASE</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>"parser" = "chinese"</code></td>
+<td style="text-align: left;">IK Analyzer</td>
+<td style="text-align: left;">Multilingual system logs, localized log output</td>
+<td style="text-align: left;"><code>MATCH_ANY</code>, <code>MATCH_ALL</code>, <code>MATCH_PHRASE</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>"parser" = "english"</code></td>
+<td style="text-align: left;">English Stemmer</td>
+<td style="text-align: left;">Text analysis where word variations should match</td>
+<td style="text-align: left;"><code>MATCH_ANY</code>, <code>MATCH_ALL</code>, <code>MATCH_PHRASE</code></td>
+</tr>
+</tbody>
+</table>
+<h3>2.3 Search Queries: <code>MATCH_ANY</code>, <code>MATCH_ALL</code>, and <code>MATCH_PHRASE</code></h3>
+<pre><code class="language-sql">-- 1. Full-text search matching ANY token
+SELECT log_timestamp, trace_id, service_name, message 
+FROM production_application_logs 
+WHERE message MATCH_ANY 'NullPointerException OutOfMemoryError'
+  AND log_timestamp &gt;= NOW() - INTERVAL 1 HOUR;
+
+-- 2. Precision search matching ALL tokens irrespective of order
+SELECT log_timestamp, trace_id, request_path, message 
+FROM production_application_logs 
+WHERE message MATCH_ALL 'Database connection timeout pool'
+  AND service_name = 'payment-gateway'
+  AND log_timestamp &gt;= NOW() - INTERVAL 24 HOUR;
+
+-- 3. Exact positional phrase search
+SELECT log_timestamp, trace_id, request_path, message 
+FROM production_application_logs 
+WHERE message MATCH_PHRASE 'Failed to acquire lease on partition'
+  AND log_timestamp &gt;= NOW() - INTERVAL 6 HOUR;
+
+-- 4. Inverted index match combined with numeric boundaries
+SELECT trace_id, host_ip, latency_ms, request_path
+FROM production_application_logs
+WHERE request_path MATCH_PHRASE '/api/v1/checkout'
+  AND http_status_code = 504
+  AND latency_ms &gt; 2500.0
+  AND log_timestamp &gt;= NOW() - INTERVAL 12 HOUR;
+</code></pre>
+<h3>2.4 Index Compaction &amp; BE Memory Tuning</h3>
+<p>Inverted indexes add compute load during initial writing and background rowset merges. Optimize <code>be/conf/be.conf</code> to balance search speed and ingestion throughput:</p>
+<pre><code class="language-properties"># be/conf/be.conf - Inverted Index Tuning
+
+# RAM buffer limit dedicated to index writes per segment (bytes)
+inverted_index_ram_dir_enable=true
+write_buffer_size=1073741824
+
+# Total cache memory dedicated to inverted index searches (e.g., 20% of BE system memory)
+inverted_index_cache_limit=20%
+
+# Disable searching through cold inverted index files on disk; strictly prioritize LRU cache
+index_cache_ratio=80
+
+# Inverted index file format: V2 consolidates index data into a single physical file to preserve IOPS
+inverted_index_storage_format=V2
+</code></pre>
+<p>Add indexes dynamically to existing tables without halting ingestion:</p>
+<pre><code class="language-sql">-- Add an inverted index to an active table
+ALTER TABLE production_application_logs 
+ADD INDEX idx_host_ip (host_ip) USING INVERTED;
+
+-- Build the index on previously ingested data
+BUILD INDEX idx_host_ip ON production_application_logs;
+
+-- Monitor index build progress across tablets
+SHOW BUILD INDEX WHERE TableName = &quot;production_application_logs&quot;;
+</code></pre>
+<hr />
+<h2>3. Low-Cardinality Acceleration: Inverted vs. Bitmap vs. Bloom Filter</h2>
+<p>Select the correct index type for each column based on cardinality, storage cost, and query patterns:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Index Mechanism</th>
+<th style="text-align: left;">Ideal Cardinality Range</th>
+<th style="text-align: left;">Storage Overhead</th>
+<th style="text-align: left;">Supported Operations</th>
+<th style="text-align: left;">Execution Mechanics</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Bitmap Index</strong></td>
+<td style="text-align: left;">Very Low ($&lt; 10,000$ distinct values)</td>
+<td style="text-align: left;">Low (Roaring Bitmap)</td>
+<td style="text-align: left;"><code>=</code>, <code>IN</code>, <code>IS NULL</code>, <code>NOT IN</code></td>
+<td style="text-align: left;">Bitwise AND/OR vector operations prior to data block decompression</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Inverted Index</strong></td>
+<td style="text-align: left;">Any (Optimized for $&gt; 100,000$ &amp; Text)</td>
+<td style="text-align: left;">Medium to High (15-35%)</td>
+<td style="text-align: left;"><code>=</code>, <code>!=</code>, <code>IN</code>, <code>MATCH_*</code>, Range</td>
+<td style="text-align: left;">Vectorized term dictionary scan yielding Row IDs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Bloom Filter</strong></td>
+<td style="text-align: left;">High ($&gt; 100,000$ unique values)</td>
+<td style="text-align: left;">Low (Tunable via FPP)</td>
+<td style="text-align: left;"><code>=</code>, <code>IN</code> (Equality only)</td>
+<td style="text-align: left;">Probabilistic elimination of entire 64KB data pages</td>
+</tr>
+</tbody>
+</table>
+<h3>3.1 DDL Implementations</h3>
+<pre><code class="language-sql">-- Adding a Bitmap Index to an existing low-cardinality status field
+ALTER TABLE production_application_logs 
+ADD INDEX idx_bitmap_status (http_status_code) USING BITMAP;
+
+-- Adding a Bloom Filter to a high-cardinality entity identifier
+ALTER TABLE production_application_logs 
+SET (&quot;bloom_filter_columns&quot; = &quot;trace_id,host_ip&quot;);
+</code></pre>
+<hr />
+<h2>4. Vectorized Execution Engine Deep Dive &amp; Query Optimization</h2>
+<p>The Doris vectorized execution engine processes data in column chunks rather than row-by-row, keeping operational loops within L1/L2 CPU caches and leveraging SIMD (AVX-512 / AVX2) vector registers.</p>
+<pre><code>Row-Oriented Processing (Legacy):
+[Row 0: Field A, Field B] -&gt; Loop -&gt; [Row 1: Field A, Field B] -&gt; CPU Cache Misses
+
+Vectorized Column Processing (Doris V2):
+Vector Chunk: Column A [Val0, Val1, Val2 ... Val4096] === SIMD Operation ===&gt; High IPC
+Vector Chunk: Column B [Val0, Val1, Val2 ... Val4096] === AVX-512 Vector ===&gt; Sub-second
+</code></pre>
+<h3>4.1 Production Execution Configuration Matrix</h3>
+<p>Add these runtime variables to standard business intelligence reporting profiles:</p>
+<pre><code class="language-sql">-- Global runtime optimization flags for sub-second execution
+SET GLOBAL enable_pipeline_engine = true;
+SET GLOBAL enable_pipeline_x_engine = true;
+SET GLOBAL parallel_pipeline_task_num = 16; -- Typically set to BE physical CPU cores / 2
+
+-- Vectorization Batch Processing Defaults
+SET GLOBAL batch_size = 4096;
+
+-- Runtime Filter Tuning
+SET GLOBAL runtime_filter_type = 'BLOOM_FILTER,MIN_MAX,IN_OR_BLOOM_FILTER';
+SET GLOBAL runtime_filter_mode = 'GLOBAL';
+SET GLOBAL runtime_filter_wait_time_ms = 300;
+SET GLOBAL enable_runtime_filter_prune = true;
+
+-- Memory and Spilling Boundaries
+SET GLOBAL exec_mem_limit = 34359738368; -- 32 GB per individual query
+SET GLOBAL enable_spill = true;           -- Gracefully spill hash join buffers to NVMe rather than failing with OOM
+</code></pre>
+<h3>4.2 Query Profile Diagnostic Workflow</h3>
+<p>Diagnose query bottlenecks by evaluating execution profiles. Enable profiling at the session level:</p>
+<pre><code class="language-sql">SET enable_profile = true;
+</code></pre>
+<p>Run the query:</p>
+<pre><code class="language-sql">SELECT 
+    service_name,
+    COUNT(*) as total_failures
+FROM production_application_logs
+WHERE message MATCH_PHRASE 'Connection reset by peer'
+  AND http_status_code &gt;= 500
+GROUP BY service_name
+ORDER BY total_failures DESC
+LIMIT 10;
+</code></pre>
+<p>Retrieve the profile identifier:</p>
+<pre><code class="language-sql">SHOW PROFILES;
+</code></pre>
+<p>Find the latest query profile ID and examine the raw execution execution tree:</p>
+<pre><code class="language-sql">-- Replace with the specific query ID retrieved from SHOW PROFILES
+SHOW PROFILE FOR 'd2a3e9c8f072488a-928abfa3c40f5802';
+</code></pre>
+<h4>Diagnostic Evaluation Checklist</h4>
+<pre><code>========================================================================================
+Profile Section: VDataBuffer / OlapScanNode
+========================================================================================
+- BytesRead: Total compressed bytes read from storage.
+    * High values relative to rows returned indicate insufficient index pruning.
+- InvertedIndexFilterTime: Time spent scanning index dictionaries.
+    * Healthy target: &lt; 10% of total ScanTime.
+- RowsInvertedIndexFiltered: Number of row addresses eliminated by index lookups.
+    * Healthy target: &gt; 90% of candidate rows removed prior to column materialization.
+- VectorProcessingTime: Time consumed evaluating SIMD blocks.
+- RuntimeFiltersEvaluated: Confirms join dynamic Bloom filters applied at scan level.
+========================================================================================
+</code></pre>
+<hr />
+<h2>5. End-to-End Log Analytics Pipeline with Iceberg Offloading</h2>
+<p>This architecture maintains real-time logs in local high-performance NVMe storage for low-latency ad-hoc search, and offloads historical data older than 7 days to an Apache Iceberg lakehouse table on Amazon S3.</p>
+<pre><code>       +---------------------------------------------+
+       | FluentBit / Vector / Logstash Log Ingestion |
+       +----------------------+----------------------+
+                              |
+                              v Stream Load (HTTP PUT)
+       +---------------------------------------------+
+       |   Apache Doris Hot Tier (NVMe, Inverted)    |
+       |     * Table: logs_hot (7-day dynamic retention)
+       +----------------------+----------------------+
+                              |
+                              v Scheduled Repository Sync (CTAS / Insert Select)
+       +---------------------------------------------+
+       |  Apache Iceberg Cold Tier (Parquet on S3)   |
+       |     * Catalog: iceberg_cold_store           |
+       +----------------------+----------------------+
+                              |
+                              v Federated Analytics
+       +---------------------------------------------+
+       | Unified Unified View: logs_unified_view     |
+       +---------------------------------------------+
+</code></pre>
+<h3>Step 1: Create the Native Hot Tier Table</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS log_system;
+USE log_system;
+
+CREATE TABLE logs_hot (
+    log_id STRING NOT NULL,
+    tenant_id INT NOT NULL,
+    event_timestamp DATETIME(6) NOT NULL,
+    level VARCHAR(16) NOT NULL,
+    logger VARCHAR(256) NOT NULL,
+    message STRING NOT NULL,
+    INDEX idx_log_id (log_id) USING INVERTED,
+    INDEX idx_tenant (tenant_id) USING BITMAP,
+    INDEX idx_message (message) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;unicode&quot;, &quot;support_phrase&quot; = &quot;true&quot;)
+)
+ENGINE = OLAP
+DUPLICATE KEY(log_id, tenant_id, event_timestamp)
+PARTITION BY RANGE(event_timestamp) ()
+DISTRIBUTED BY HASH(log_id) BUCKETS 32
+PROPERTIES (
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-7&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;1&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;32&quot;,
+    &quot;dynamic_partition.create_history_partition&quot; = &quot;true&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;storage_medium&quot; = &quot;SSD&quot;
+);
+</code></pre>
+<h3>Step 2: Establish the Remote Iceberg Cold Storage Target</h3>
+<pre><code class="language-sql">CREATE CATALOG iceberg_archive PROPERTIES (
+    &quot;type&quot; = &quot;iceberg&quot;,
+    &quot;iceberg.catalog.type&quot; = &quot;rest&quot;,
+    &quot;uri&quot; = &quot;https://iceberg-rest.us-east-1.amazonaws.com&quot;,
+    &quot;s3.endpoint&quot; = &quot;s3.us-east-1.amazonaws.com&quot;,
+    &quot;s3.region&quot; = &quot;us-east-1&quot;,
+    &quot;s3.access_key&quot; = &quot;AKIAEXAMPLEKEYPRODUCTION&quot;,
+    &quot;s3.secret_key&quot; = &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+);
+</code></pre>
+<p>Initialize the cold target table via Doris federated DDL:</p>
+<pre><code class="language-sql">CREATE TABLE iceberg_archive.audit_lake.logs_cold (
+    log_id STRING,
+    tenant_id INT,
+    event_timestamp DATETIME(6),
+    level VARCHAR(16),
+    logger VARCHAR(256),
+    message STRING
+) 
+ENGINE = ICEBERG
+PARTITION BY (day(event_timestamp));
+</code></pre>
+<h3>Step 3: Implement the Data Offload Job</h3>
+<p>Automate partition archiving using an asynchronous scheduled execution task:</p>
+<pre><code class="language-sql">CREATE JOB archive_logs_to_iceberg
+ON SCHEDULE EVERY 1 DAY STARTS '2024-01-01 01:00:00'
+DO
+INSERT INTO iceberg_archive.audit_lake.logs_cold
+SELECT 
+    log_id,
+    tenant_id,
+    event_timestamp,
+    level,
+    logger,
+    message
+FROM log_system.logs_hot
+WHERE event_timestamp &gt;= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+  AND event_timestamp &lt; DATE_SUB(CURRENT_DATE(), INTERVAL 6 DAY);
+</code></pre>
+<h3>Step 4: Construct the Unified Access View</h3>
+<p>Build a single, high-performance query endpoint that transparently federates hot local data and cold S3 Iceberg data without exposing physical table boundaries to consumers:</p>
+<pre><code class="language-sql">CREATE OR REPLACE VIEW log_system.logs_unified_view AS
+SELECT 
+    log_id,
+    tenant_id,
+    event_timestamp,
+    level,
+    logger,
+    message,
+    'HOT' AS storage_tier
+FROM log_system.logs_hot
+WHERE event_timestamp &gt;= DATE_SUB(NOW(), INTERVAL 7 DAY)
+
+UNION ALL
+
+SELECT 
+    log_id,
+    tenant_id,
+    event_timestamp,
+    level,
+    logger,
+    message,
+    'COLD' AS storage_tier
+FROM iceberg_archive.audit_lake.logs_cold
+WHERE event_timestamp &lt; DATE_SUB(NOW(), INTERVAL 7 DAY);
+</code></pre>
+<h3>Step 5: Verification &amp; Workload Testing</h3>
+<p>Execute unified queries across both hot and cold storage boundaries using the full-text search engine:</p>
+<pre><code class="language-sql">SELECT 
+    storage_tier,
+    DATE_TRUNC(event_timestamp, 'day') AS log_day,
+    COUNT(*) as fatal_error_count
+FROM log_system.logs_unified_view
+WHERE message MATCH_PHRASE 'FATAL EXCEPTION in worker thread'
+  AND event_timestamp &gt;= NOW() - INTERVAL 30 DAY
+GROUP BY storage_tier, DATE_TRUNC(event_timestamp, 'day')
+ORDER BY log_day DESC;
+</code></pre>
+<p>Verify index execution via query plans:</p>
+<pre><code class="language-sql">EXPLAIN VERBOSE
+SELECT 
+    log_id, 
+    message 
+FROM log_system.logs_hot 
+WHERE message MATCH_ALL 'authentication timeout failed';
+</code></pre>
+<p>Confirm the plan output contains <code>inverted index match</code> nodes with an index dictionary scan, rather than an unindexed full-column sequential scan. This confirms the index structure is active and operating correctly.</p>
+</body>
+</html>

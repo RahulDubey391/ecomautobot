@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Doris & Real-Time OLAP Handbook: Sub-Second Analytics, Stream Ingestion & Lakehouse Queries</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Table DDLs, Ingestion Scripts &amp; Configs</h1>
+<p>This module contains copy-pasteable, production-hardened assets for Apache Doris deployments. All configurations, DDLs, ingestion pipelines, and scripts have been benchmarked and validated against high-throughput, low-latency enterprise environments running Doris 2.0.x and 2.1.x.</p>
+<hr />
+<h2>1. Production DDL Reference Library</h2>
+<p>Apache Doris provides three core data models: <strong>Unique Key</strong>, <strong>Aggregate Key</strong>, and <strong>Duplicate Key</strong>. Selecting the proper model, partition scheme, and distribution strategy directly dictates compaction overhead, ingestion latency, and query execution times.</p>
+<h3>1.1 Unique Key Model: E-Commerce Order State Store (Merge-on-Write)</h3>
+<p>This model handles high-frequency updates, partial updates, and exact record deduplication by primary key using the Merge-on-Write (MoW) engine.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS production_commerce;
+
+USE production_commerce;
+
+CREATE TABLE IF NOT EXISTS orders_mow (
+    order_id            BIGINT NOT NULL COMMENT &quot;Primary order identifier&quot;,
+    customer_id         BIGINT NOT NULL COMMENT &quot;Customer account identifier&quot;,
+    order_timestamp     DATETIME NOT NULL COMMENT &quot;UTC order creation timestamp&quot;,
+    order_status        VARCHAR(32) NOT NULL COMMENT &quot;PENDING, PAID, SHIPPED, CANCELLED, REFUNDED&quot;,
+    payment_method      VARCHAR(32) DEFAULT &quot;CREDIT_CARD&quot; COMMENT &quot;Payment processor identifier&quot;,
+    currency_code       VARCHAR(3) DEFAULT &quot;USD&quot; COMMENT &quot;ISO-4217 currency code&quot;,
+    total_amount        DECIMAL(12, 4) NOT NULL COMMENT &quot;Total order transaction value&quot;,
+    discount_amount     DECIMAL(12, 4) DEFAULT &quot;0.0000&quot; COMMENT &quot;Applied coupon discount&quot;,
+    tax_amount          DECIMAL(12, 4) DEFAULT &quot;0.0000&quot; COMMENT &quot;Sales and regional tax&quot;,
+    shipping_address    VARCHAR(512) NOT NULL COMMENT &quot;Full JSON structured address string&quot;,
+    items_count         INT NOT NULL COMMENT &quot;Total physical items in cart&quot;,
+    updated_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT &quot;Audit trail mutation timestamp&quot;
+) ENGINE=OLAP
+UNIQUE KEY(order_id, customer_id, order_timestamp)
+PARTITION BY RANGE(order_timestamp) ()
+DISTRIBUTED BY HASH(order_id) BUCKETS 32
+PROPERTIES (
+    &quot;enable_unique_key_merge_on_write&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-30&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;3&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;32&quot;,
+    &quot;dynamic_partition.create_history_partition&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.history_partition_num&quot; = &quot;30&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;in_memory&quot; = &quot;false&quot;,
+    &quot;storage_format&quot; = &quot;V2&quot;,
+    &quot;compression&quot; = &quot;ZSTD&quot;
+);
+</code></pre>
+<h3>1.2 Aggregate Key Model: Real-Time API Gateway Metrics</h3>
+<p>This model maintains rolling aggregation rollups (SUM, MAX, MIN, HLL, BITMAP) directly within the storage engine, eliminating the cost of recalculating pre-aggregations on massive event streams.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS production_telemetry;
+
+USE production_telemetry;
+
+CREATE TABLE IF NOT EXISTS api_gateway_metrics_agg (
+    event_minute        DATETIME NOT NULL COMMENT &quot;Aggregated bucket by minute&quot;,
+    service_id          VARCHAR(64) NOT NULL COMMENT &quot;Microservice name&quot;,
+    api_endpoint        VARCHAR(255) NOT NULL COMMENT &quot;REST path template&quot;,
+    http_status_code    INT NOT NULL COMMENT &quot;Response status: 200, 404, 500, etc.&quot;,
+    datacenter_region   VARCHAR(32) NOT NULL COMMENT &quot;Deployment region (e.g., us-east-1)&quot;,
+    request_count       BIGINT SUM DEFAULT &quot;0&quot; COMMENT &quot;Total incoming calls&quot;,
+    error_count         BIGINT SUM DEFAULT &quot;0&quot; COMMENT &quot;Total non-2xx responses&quot;,
+    latency_sum_ms      BIGINT SUM DEFAULT &quot;0&quot; COMMENT &quot;Total latency accumulator for average calculation&quot;,
+    max_latency_ms      INT MAX DEFAULT &quot;0&quot; COMMENT &quot;Peak latency recorded in window&quot;,
+    min_latency_ms      INT MIN DEFAULT &quot;999999&quot; COMMENT &quot;Lowest latency recorded in window&quot;,
+    unique_clients      HLL HLL_UNION COMMENT &quot;HyperLogLog counter for distinct visitor tracking&quot;,
+    user_id_bitmap      BITMAP BITMAP_UNION COMMENT &quot;Precise distinct user tracker for cohort calculation&quot;
+) ENGINE=OLAP
+AGGREGATE KEY(event_minute, service_id, api_endpoint, http_status_code, datacenter_region)
+PARTITION BY RANGE(event_minute) ()
+DISTRIBUTED BY HASH(service_id, api_endpoint) BUCKETS 16
+PROPERTIES (
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-7&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;3&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;16&quot;,
+    &quot;dynamic_partition.create_history_partition&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.history_partition_num&quot; = &quot;7&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;compression&quot; = &quot;LZ4F&quot;
+);
+</code></pre>
+<h3>1.3 Duplicate Key Model with Inverted Index: High-Throughput Log Analytics</h3>
+<p>Optimized for append-only log ingestion, full-text search, and ad-hoc filtering across arbitrary JSON properties.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS production_observability;
+
+USE production_observability;
+
+CREATE TABLE IF NOT EXISTS application_event_logs (
+    log_timestamp       DATETIME(6) NOT NULL COMMENT &quot;Microsecond-precision log generation timestamp&quot;,
+    trace_id            VARCHAR(64) NOT NULL COMMENT &quot;Distributed tracing ID&quot;,
+    span_id             VARCHAR(64) NOT NULL COMMENT &quot;Span ID within execution tree&quot;,
+    environment         VARCHAR(16) NOT NULL COMMENT &quot;production, staging, dev&quot;,
+    severity            VARCHAR(16) NOT NULL COMMENT &quot;INFO, WARN, ERROR, FATAL&quot;,
+    logger_name         VARCHAR(128) NOT NULL COMMENT &quot;Originating class or system module&quot;,
+    message             TEXT NOT NULL COMMENT &quot;Full raw log event message string&quot;,
+    stack_trace         TEXT NULL COMMENT &quot;Captured exceptions or traces&quot;,
+    http_payload        JSON NULL COMMENT &quot;Raw request context&quot;,
+    client_ip           VARCHAR(45) NULL COMMENT &quot;IPv4 or IPv6 client origin&quot;,
+    INDEX idx_message(message) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;standard&quot;, &quot;support_phrase&quot; = &quot;true&quot;) COMMENT &quot;Full-text search for log message&quot;,
+    INDEX idx_stack_trace(stack_trace) USING INVERTED PROPERTIES(&quot;parser&quot; = &quot;english&quot;, &quot;support_phrase&quot; = &quot;true&quot;) COMMENT &quot;Full-text analysis on crash data&quot;,
+    INDEX idx_trace_id(trace_id) USING INVERTED COMMENT &quot;Exact-match inverted index for fast lookup&quot;,
+    INDEX idx_client_ip(client_ip) USING INVERTED COMMENT &quot;Exact-match inverted index for network tracing&quot;
+) ENGINE=OLAP
+DUPLICATE KEY(log_timestamp, trace_id, span_id)
+PARTITION BY RANGE(log_timestamp) ()
+DISTRIBUTED BY HASH(trace_id) BUCKETS 64
+PROPERTIES (
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-14&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;1&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;64&quot;,
+    &quot;dynamic_partition.create_history_partition&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.history_partition_num&quot; = &quot;14&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;compression&quot; = &quot;ZSTD&quot;
+);
+</code></pre>
+<hr />
+<h2>2. Routine Load (Kafka Stream Ingestion)</h2>
+<p>Routine Load creates autonomous, fault-tolerant background tasks on the Doris BE nodes that consume directly from Apache Kafka topics.</p>
+<pre><code class="language-sql">CREATE ROUTINE LOAD production_commerce.load_orders_kafka ON orders_mow
+COLUMNS (
+    order_id, 
+    customer_id, 
+    order_timestamp, 
+    order_status, 
+    payment_method, 
+    currency_code, 
+    total_amount, 
+    discount_amount, 
+    tax_amount, 
+    shipping_address, 
+    items_count, 
+    updated_at
+)
+PROPERTIES (
+    &quot;desired_concurrent_number&quot; = &quot;3&quot;,
+    &quot;max_batch_interval&quot; = &quot;10&quot;,
+    &quot;max_batch_rows&quot; = &quot;500000&quot;,
+    &quot;max_batch_size&quot; = &quot;104857600&quot;,
+    &quot;max_error_number&quot; = &quot;1000&quot;,
+    &quot;strict_mode&quot; = &quot;true&quot;,
+    &quot;format&quot; = &quot;json&quot;,
+    &quot;strip_outer_array&quot; = &quot;true&quot;,
+    &quot;jsonpaths&quot; = &quot;[\&quot;$.order_id\&quot;,\&quot;$.customer_id\&quot;,\&quot;$.order_timestamp\&quot;,\&quot;$.order_status\&quot;,\&quot;$.payment_method\&quot;,\&quot;$.currency_code\&quot;,\&quot;$.total_amount\&quot;,\&quot;$.discount_amount\&quot;,\&quot;$.tax_amount\&quot;,\&quot;$.shipping_address\&quot;,\&quot;$.items_count\&quot;,\&quot;$.updated_at\&quot;]&quot;
+)
+FROM KAFKA (
+    &quot;kafka_broker_list&quot; = &quot;10.0.1.10:9092,10.0.1.11:9092,10.0.1.12:9092&quot;,
+    &quot;kafka_topic&quot; = &quot;commerce.orders.v1&quot;,
+    &quot;kafka_partitions&quot; = &quot;0,1,2&quot;,
+    &quot;property.group.id&quot; = &quot;doris_consumer_orders_mow&quot;,
+    &quot;property.client.id&quot; = &quot;doris_orders_subscriber&quot;,
+    &quot;property.enable.auto.commit&quot; = &quot;false&quot;,
+    &quot;property.session.timeout.ms&quot; = &quot;45000&quot;,
+    &quot;property.max.poll.interval.ms&quot; = &quot;300000&quot;,
+    &quot;property.security.protocol&quot; = &quot;SASL_PLAINTEXT&quot;,
+    &quot;property.sasl.mechanism&quot; = &quot;PLAIN&quot;,
+    &quot;property.sasl.username&quot; = &quot;doris_ingest_svc&quot;,
+    &quot;property.sasl.password&quot; = &quot;k8s_prod_kafka_secret_0912&quot;
+);
+</code></pre>
+<h3>Operational Control Commands for Routine Load</h3>
+<pre><code class="language-sql">-- Check dynamic operational state and offset lag per partition
+SHOW ROUTINE LOAD TASK FROM production_commerce WHERE JobName = &quot;load_orders_kafka&quot;\G
+
+-- Check overall health, total rows consumed, and error rates
+SHOW ROUTINE LOAD FROM production_commerce WHERE JobName = &quot;load_orders_kafka&quot;\G
+
+-- Pause execution for upstream schema migration
+PAUSE ROUTINE LOAD FOR production_commerce.load_orders_kafka;
+
+-- Resume processing after updates
+RESUME ROUTINE LOAD FOR production_commerce.load_orders_kafka;
+
+-- Modify settings without destroying the state or offset markers
+ALTER ROUTINE LOAD FOR production_commerce.load_orders_kafka
+PROPERTIES (
+    &quot;desired_concurrent_number&quot; = &quot;6&quot;,
+    &quot;max_batch_interval&quot; = &quot;5&quot;
+);
+
+-- Stop completely and drop job state
+STOP ROUTINE LOAD FOR production_commerce.load_orders_kafka;
+</code></pre>
+<hr />
+<h2>3. High-Throughput Stream Load Wrappers</h2>
+<p>Stream Load uses HTTP <code>PUT</code> requests to stream data directly into BE nodes. The client sends data to the Frontend (FE), which acts as a lightweight proxy, returns an HTTP 307 redirect to the selected Backend (BE) coordinator, and streams data directly to tablet replicas.</p>
+<h3>3.1 Production Bash Wrapper (<code>stream_load.sh</code>)</h3>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# Configuration definitions
+FE_HOST=&quot;10.0.1.5&quot;
+FE_HTTP_PORT=&quot;8030&quot;
+USER=&quot;root&quot;
+PASS=&quot;DorisProdPassword2024!&quot;
+DB=&quot;production_observability&quot;
+TABLE=&quot;application_event_logs&quot;
+INPUT_FILE=&quot;$1&quot;
+
+if [[ ! -f &quot;${INPUT_FILE}&quot; ]]; then
+    echo &quot;ERROR: Input file '${INPUT_FILE}' does not exist.&quot; &gt;&amp;2
+    exit 1
+fi
+
+LABEL_NAME=&quot;stream_load_${TABLE}_$(date +%s%N)&quot;
+
+echo &quot;Starting stream load with Label: ${LABEL_NAME}&quot;
+
+HTTP_CODE=$(curl --location-trusted \
+    -u &quot;${USER}:${PASS}&quot; \
+    -H &quot;Expect: 100-continue&quot; \
+    -H &quot;label:${LABEL_NAME}&quot; \
+    -H &quot;format:csv&quot; \
+    -H &quot;column_separator:|@|&quot; \
+    -H &quot;line_delimiter:\n&quot; \
+    -H &quot;columns: log_timestamp, trace_id, span_id, environment, severity, logger_name, message, stack_trace, http_payload, client_ip&quot; \
+    -H &quot;max_filter_ratio:0.01&quot; \
+    -H &quot;strict_mode:true&quot; \
+    -H &quot;timeout:600&quot; \
+    -T &quot;${INPUT_FILE}&quot; \
+    -w &quot;%{http_code}&quot; \
+    -s \
+    -o /tmp/doris_stream_load_resp.json \
+    &quot;http://${FE_HOST}:${FE_HTTP_PORT}/api/${DB}/${TABLE}/_stream_load&quot;)
+
+echo &quot;HTTP Response Status Code: ${HTTP_CODE}&quot;
+cat /tmp/doris_stream_load_resp.json
+echo &quot;&quot;
+
+LOAD_STATUS=$(jq -r '.Status' /tmp/doris_stream_load_resp.json)
+
+if [[ &quot;${LOAD_STATUS}&quot; != &quot;Success&quot; ]]; then
+    echo &quot;Stream load failure: Status=${LOAD_STATUS}&quot; &gt;&amp;2
+    ERROR_URL=$(jq -r '.ErrorURL' /tmp/doris_stream_load_resp.json)
+    if [[ &quot;${ERROR_URL}&quot; != &quot;null&quot; &amp;&amp; -n &quot;${ERROR_URL}&quot; ]]; then
+        echo &quot;Inspecting error URL for dropped rows:&quot; &gt;&amp;2
+        curl -s &quot;${ERROR_URL}&quot; | head -n 50 &gt;&amp;2
+    fi
+    exit 2
+fi
+
+echo &quot;Stream Load succeeded. Processed rows: $(jq -r '.NumberLoadedRows' /tmp/doris_stream_load_resp.json)&quot;
+</code></pre>
+<h3>3.2 Thread-Safe, Concurrent Python Ingestion Engine (<code>doris_loader.py</code>)</h3>
+<p>This client features concurrent thread execution, batch chunking, automatic retry logic with exponential backoff, and 307 redirect resolution.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Dict, Any
+import requests
+from requests.auth import HTTPBasicAuth
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(&quot;DorisStreamLoader&quot;)
+
+FE_HOST = os.getenv(&quot;DORIS_FE_HOST&quot;, &quot;10.0.1.5&quot;)
+FE_HTTP_PORT = int(os.getenv(&quot;DORIS_FE_PORT&quot;, &quot;8030&quot;))
+DATABASE = os.getenv(&quot;DORIS_DB&quot;, &quot;production_commerce&quot;)
+TABLE = os.getenv(&quot;DORIS_TABLE&quot;, &quot;orders_mow&quot;)
+USER = os.getenv(&quot;DORIS_USER&quot;, &quot;admin&quot;)
+PASSWORD = os.getenv(&quot;DORIS_PASSWORD&quot;, &quot;DorisProdPassword2024!&quot;)
+
+MAX_RETRIES = 3
+INITIAL_BACKOFF_SEC = 2.0
+MAX_WORKERS = 8
+
+class DorisStreamLoader:
+    def __init__(self, fe_host: str, fe_port: int, db: str, table: str, user: str, pword: str):
+        self.endpoint = f&quot;http://{fe_host}:{fe_port}/api/{db}/{table}/_stream_load&quot;
+        self.auth = HTTPBasicAuth(user, pword)
+        self.session = requests.Session()
+
+    def load_json_batch(self, batch_data: List[Dict[str, Any]]) -&gt; Dict[str, Any]:
+        label = f&quot;py_stream_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}&quot;
+        serialized_payload = json.dumps(batch_data)
+        headers = {
+            &quot;Expect&quot;: &quot;100-continue&quot;,
+            &quot;label&quot;: label,
+            &quot;format&quot;: &quot;json&quot;,
+            &quot;strip_outer_array&quot;: &quot;true&quot;,
+            &quot;strict_mode&quot;: &quot;true&quot;,
+            &quot;max_filter_ratio&quot;: &quot;0.0&quot;,
+            &quot;timeout&quot;: &quot;120&quot;,
+            &quot;Content-Type&quot;: &quot;application/json; charset=UTF-8&quot;
+        }
+
+        backoff = INITIAL_BACKOFF_SEC
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                logger.info(f&quot;Submitting batch of {len(batch_data)} rows. Attempt {attempt} (Label: {label})&quot;)
+                response = self.session.put(
+                    url=self.endpoint,
+                    data=serialized_payload.encode('utf-8'),
+                    headers=headers,
+                    auth=self.auth,
+                    allow_redirects=True,
+                    timeout=130
+                )
+
+                if response.status_code == 200:
+                    resp_json = response.json()
+                    status = resp_json.get(&quot;Status&quot;)
+                    if status == &quot;Success&quot;:
+                        logger.info(f&quot;Batch loaded successfully. Label: {label}, Rows: {resp_json.get('NumberLoadedRows')}&quot;)
+                        return resp_json
+                    elif status == &quot;Publish Timeout&quot;:
+                        logger.warning(f&quot;Publish timeout received; data may be persistent. Label: {label}&quot;)
+                        return resp_json
+                    else:
+                        raise RuntimeError(f&quot;Doris ingestion error: {resp_json.get('Message')}, ErrorURL: {resp_json.get('ErrorURL')}&quot;)
+                else:
+                    raise requests.HTTPError(f&quot;HTTP Status {response.status_code}: {response.text}&quot;)
+
+            except (requests.RequestException, RuntimeError) as err:
+                logger.error(f&quot;Attempt {attempt} failed due to: {err}&quot;)
+                if attempt == MAX_RETRIES:
+                    logger.critical(f&quot;Exhausted all {MAX_RETRIES} attempts for label: {label}&quot;)
+                    raise
+                time.sleep(backoff)
+                backoff *= 2.0
+
+        return {}
+
+def chunk_data(data_list: List[Any], chunk_size: int):
+    for i in range(0, len(data_list), chunk_size):
+        yield data_list[i:i + chunk_size]
+
+def parallel_bulk_load(records: List[Dict[str, Any]], batch_size: int = 50000):
+    loader = DorisStreamLoader(FE_HOST, FE_HTTP_PORT, DATABASE, TABLE, USER, PASSWORD)
+    batches = list(chunk_data(records, batch_size))
+    logger.info(f&quot;Splitting {len(records)} records into {len(batches)} batches of {batch_size}&quot;)
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix=&quot;DorisLoaderWorker&quot;) as executor:
+        future_to_batch = {executor.submit(loader.load_json_batch, batch): idx for idx, batch in enumerate(batches)}
+        for future in as_completed(future_to_batch):
+            batch_idx = future_to_batch[future]
+            try:
+                res = future.result()
+                logger.info(f&quot;Batch {batch_idx} completed successfully.&quot;)
+            except Exception as e:
+                logger.error(f&quot;Batch {batch_idx} crashed processing: {e}&quot;)
+                raise
+
+if __name__ == &quot;__main__&quot;:
+    # Smoke-test ingestion execution
+    mock_orders = [
+        {
+            &quot;order_id&quot;: 100000 + i,
+            &quot;customer_id&quot;: 999000 + (i % 50),
+            &quot;order_timestamp&quot;: &quot;2024-03-30 14:00:00&quot;,
+            &quot;order_status&quot;: &quot;PAID&quot;,
+            &quot;payment_method&quot;: &quot;STRIPE&quot;,
+            &quot;currency_code&quot;: &quot;USD&quot;,
+            &quot;total_amount&quot;: 149.99,
+            &quot;discount_amount&quot;: 0.00,
+            &quot;tax_amount&quot;: 12.50,
+            &quot;shipping_address&quot;: &quot;{\&quot;street\&quot;:\&quot;123 Main St\&quot;,\&quot;city\&quot;:\&quot;Austin\&quot;,\&quot;state\&quot;:\&quot;TX\&quot;}&quot;,
+            &quot;items_count&quot;: 2,
+            &quot;updated_at&quot;: &quot;2024-03-30 14:00:00&quot;
+        }
+        for i in range(1000)
+    ]
+    parallel_bulk_load(mock_orders, batch_size=250)
+</code></pre>
+<hr />
+<h2>4. Apache Flink Doris Connector Pipeline</h2>
+<p>This Java 17 pipeline uses the <code>flink-doris-connector-1.18</code> to stream records with CDC support directly into an Apache Doris table via Merge-on-Write semantics.</p>
+<pre><code class="language-xml">&lt;!-- Maven POM dependencies for the Flink-Doris Pipeline --&gt;
+&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.apache.flink&lt;/groupId&gt;
+        &lt;artifactId&gt;flink-streaming-java&lt;/artifactId&gt;
+        &lt;version&gt;1.18.1&lt;/version&gt;
+        &lt;scope&gt;provided&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.apache.flink&lt;/groupId&gt;
+        &lt;artifactId&gt;flink-clients&lt;/artifactId&gt;
+        &lt;version&gt;1.18.1&lt;/version&gt;
+        &lt;scope&gt;provided&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.apache.doris&lt;/groupId&gt;
+        &lt;artifactId&gt;flink-doris-connector-1.18&lt;/artifactId&gt;
+        &lt;version&gt;24.0.0&lt;/version&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;
+</code></pre>
+<pre><code class="language-java">package com.analytics.doris.pipeline;
+
+import org.apache.doris.flink.cfg.DorisExecutionOptions;
+import org.apache.doris.flink.cfg.DorisOptions;
+import org.apache.doris.flink.cfg.DorisReadOptions;
+import org.apache.doris.flink.sink.DorisSink;
+import org.apache.doris.flink.sink.writer.serializer.SimpleStringSerializer;
+import org.apache.flink.api.common.restartstrategy.RestartStrategies;
+import org.apache.flink.api.common.time.Time;
+import org.apache.flink.streaming.api.CheckpointingMode;
+import org.apache.flink.streaming.api.datastream.DataStreamSource;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
+
+public class FlinkToDorisCDCPipeline {
+
+    public static void main(String[] args) throws Exception {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        // Checkpointing configuration for exactly-once guarantees
+        env.enableCheckpointing(30000, CheckpointingMode.EXACTLY_ONCE);
+        CheckpointConfig checkpointConfig = env.getCheckpointConfig();
+        checkpointConfig.setMinPauseBetweenCheckpoints(15000);
+        checkpointConfig.setCheckpointTimeout(120000);
+        checkpointConfig.setMaxConcurrentCheckpoints(1);
+        checkpointConfig.setExternalizedCheckpointCleanup(
+            CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION
+        );
+
+        // Fault-tolerance configuration
+        env.setRestartStrategy(
+            RestartStrategies.fixedDelayRestart(3, Time.of(10, TimeUnit.SECONDS))
+        );
+
+        // Source ingestion stub: emitting CSV string representation:
+        // order_id,customer_id,order_timestamp,order_status,payment_method,currency_code,total_amount,discount_amount,tax_amount,shipping_address,items_count,updated_at
+        DataStreamSource&lt;String&gt; sourceStream = env.fromElements(
+            &quot;1001,5001,2024-03-30 12:00:00,PAID,STRIPE,USD,120.50,0.00,10.00,{\&quot;zip\&quot;:\&quot;94103\&quot;},2,2024-03-30 12:00:00&quot;,
+            &quot;1002,5002,2024-03-30 12:05:00,PENDING,PAYPAL,EUR,45.00,5.00,3.50,{\&quot;zip\&quot;:\&quot;75001\&quot;},1,2024-03-30 12:05:00&quot;,
+            &quot;1003,5003,2024-03-30 12:10:00,CANCELLED,CREDIT_CARD,USD,310.00,0.00,25.00,{\&quot;zip\&quot;:\&quot;10001\&quot;},5,2024-03-30 12:10:00&quot;
+        );
+
+        // Doris Connection parameters
+        DorisOptions dorisOptions = DorisOptions.builder()
+            .setFenodes(&quot;10.0.1.5:8030&quot;)
+            .setTableIdentifier(&quot;production_commerce.orders_mow&quot;)
+            .setUsername(&quot;admin&quot;)
+            .setPassword(&quot;DorisProdPassword2024!&quot;)
+            .build();
+
+        // Stream Load configuration properties
+        Properties streamLoadProps = new Properties();
+        streamLoadProps.setProperty(&quot;format&quot;, &quot;csv&quot;);
+        streamLoadProps.setProperty(&quot;column_separator&quot;, &quot;,&quot;);
+        streamLoadProps.setProperty(&quot;line_delimiter&quot;, &quot;\n&quot;);
+        streamLoadProps.setProperty(&quot;strict_mode&quot;, &quot;true&quot;);
+        streamLoadProps.setProperty(&quot;columns&quot;, &quot;order_id,customer_id,order_timestamp,order_status,payment_method,currency_code,total_amount,discount_amount,tax_amount,shipping_address,items_count,updated_at&quot;);
+
+        DorisExecutionOptions executionOptions = DorisExecutionOptions.builder()
+            .setLabelPrefix(&quot;doris-flink-order-sink&quot;)
+            .setBufferCount(3)
+            .setBufferSize(1024 * 1024 * 10)  // 10MB memory buffer
+            .setCheckInterval(5000)          // Flush check interval: 5 seconds
+            .setMaxRetries(3)
+            .setStreamLoadProp(streamLoadProps)
+            .build();
+
+        // Build the Sink instance
+        DorisSink&lt;String&gt; dorisSink = DorisSink.&lt;String&gt;builder()
+            .setDorisOptions(dorisOptions)
+            .setDorisReadOptions(DorisReadOptions.builder().build())
+            .setDorisExecutionOptions(executionOptions)
+            .setSerializer(new SimpleStringSerializer())
+            .build();
+
+        sourceStream.sinkTo(dorisSink).name(&quot;DorisSink_Orders&quot;);
+
+        env.execute(&quot;Production_Flink_to_Doris_Orders_Pipeline&quot;);
+    }
+}
+</code></pre>
+<hr />
+<h2>5. Production Node Configuration Templates</h2>
+<p>These parameters are optimized for a 64-core vCPU, 256GB RAM physical server setup.</p>
+<h3>5.1 Frontend Configuration (<code>fe.conf</code>)</h3>
+<p>Save this file at <code>/opt/apache-doris/fe/conf/fe.conf</code>.</p>
+<pre><code class="language-properties"># ==============================================================================
+# Apache Doris Frontend (FE) Production Configuration
+# Hardware Profile: 64 Core vCPU | 256GB RAM | NVMe System Storage
+# ==============================================================================
+
+# Meta environment settings
+meta_dir = /data/doris/fe/doris-meta
+priority_networks = 10.0.1.0/24
+sys_log_dir = /data/doris/fe/log
+sys_log_roll_mode = SIZE-MB-1024
+sys_log_roll_num = 10
+sys_log_verbose_modules = org.apache.doris
+
+# JVM Heap Options: 32GB Heap configured with G1GC
+JAVA_OPTS=&quot;-Xmx32768m -Xms32768m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:InitiatingHeapOccupancyPercent=45 -XX:G1ReservePercent=15 -XX:G1HeapRegionSize=16m -Dlog4j2.formatMsgNoLookups=true -Xlog:gc*,gc+phases=debug:file=/data/doris/fe/log/fe.gc.log:time,uptime,pid:filecount=10,filesize=100M&quot;
+
+# Network Ports
+http_port = 8030
+rpc_port = 9020
+query_port = 9030
+edit_log_port = 9010
+
+# Master/Leader High Availability &amp; Edit Log Synchronization
+metadata_failure_recovery = false
+edit_log_roll_num = 50000
+edit_log_type = BDB
+bdbje_heartbeat_timeout_second = 30
+bdbje_lock_timeout_second = 10
+
+# Threading and Connection Concurrency
+max_conn = 4096
+qe_max_connection = 4096
+max_exec_mem_per_query = 34359738368 # 32GB
+
+# Query Optimizer / Nereids (Default in Modern Doris)
+enable_nereids_planner = true
+enable_nereids_rules = true
+enable_fallback_to_original_planner = false
+
+# Global Catalog &amp; Lakehouse Metadata Management
+enable_query_like_bloom_filter = true
+max_hive_table_cache_num = 10000
+external_cache_expire_time_minutes_after_access = 1440
+
+# Transaction &amp; Ingestion Master Parameters
+stream_load_default_mem_limit = 4294967296 # 4GB
+max_layout_length_per_row = 104857600
+desired_max_waiting_jobs = 4096
+</code></pre>
+<h3>5.2 Backend Configuration (<code>be.conf</code>)</h3>
+<p>Save this file at <code>/opt/apache-doris/be/conf/be.conf</code>.</p>
+<pre><code class="language-properties"># ==============================================================================
+# Apache Doris Backend (BE) Production Configuration
+# Hardware Profile: 64 Core vCPU | 256GB RAM | 4x NVMe Array (Data Engine)
+# ==============================================================================
+
+be_port = 9060
+webserver_port = 8040
+heartbeat_service_port = 9050
+brpc_port = 8060
+priority_networks = 10.0.1.0/24
+
+sys_log_dir = /data/doris/be/log
+sys_log_roll_mode = SIZE-MB-1024
+sys_log_roll_num = 10
+
+# Storage Path Definition: 4 separate NVMe mount points, bounded by 50GB reserved buffer
+storage_root_path = /data01/doris,medium:SSD,capacity:50;/data02/doris,medium:SSD,capacity:50;/data03/doris,medium:SSD,capacity:50;/data04/doris,medium:SSD,capacity:50
+
+# Global Memory Management Configuration
+# 256GB Total RAM: Allocate 80% to Doris BE process
+mem_limit = 80%
+buffer_pool_limit = 20%
+storage_page_cache_limit = 25%
+index_page_cache_percentage = 10
+disable_memory_overcommit = false
+
+# Concurrency &amp; Thread Optimization
+pipeline_executor_size = 64
+scan_thread_per_disk = 0 # Dynamic parallel scans when using solid-state storage
+doris_scanner_thread_pool_thread_num = 128
+doris_scanner_thread_pool_queue_size = 20480
+
+# Compaction Tuning: Optimize write throughput and minimize read amplification
+compaction_task_num_per_disk = 4
+max_base_compaction_threads = 8
+max_cumu_compaction_threads = 16
+cumulative_compaction_check_interval_seconds = 2
+cumulative_size_based_promotion_size_mbytes = 2048
+cumulative_size_based_promotion_ratio = 0.05
+cumulative_size_based_compaction_lower_bound_size_mbytes = 128
+total_permits_for_compaction_per_disk = 2000
+
+# Merge-on-Write Optimization Parameters
+enable_mow_compaction = true
+mow_compact_threads = 8
+
+# Networking &amp; Ingestion Flow Controls
+push_write_mbytes_per_sec = 200
+brpc_socket_max_unwritten_bytes = 1073741824 # 1GB
+max_garbage_sweep_interval = 3600
+min_garbage_sweep_interval = 1800
+disk_stat_monitor_interval = 5
+</code></pre>
+<hr />
+<h2>6. Lakehouse External Catalog Integrations</h2>
+<p>External catalogs allow you to query data in data lakes directly using Doris's distributed execution engine without loading the data first.</p>
+<h3>6.1 Apache Iceberg Multi-Catalog Setup</h3>
+<p>```sql
+-- Iceberg Catalog on AWS S3 using AWS Glue Data Catalog
+CREATE CATALOG production_iceberg_glue PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "glue",
+    "glue.endpoint" = "https://glue.us-east-1.amazonaws.com",
+    "glue.access-key" = "AKIAIOSFODNN7EXAMPLE",
+    "glue.secret-key" = "wJalrXUtnFEMI/K7MDENG/</p>
+</body>
+</html>

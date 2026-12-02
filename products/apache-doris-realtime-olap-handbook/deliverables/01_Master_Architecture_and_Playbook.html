@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Apache Doris & Real-Time OLAP Handbook: Sub-Second Analytics, Stream Ingestion & Lakehouse Queries</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Doris Architecture &amp; Core Storage Models</h1>
+<p>Apache Doris achieves sub-second analytical query response times across multi-billion-row datasets by decoupling control metadata from vectorized columnar execution, while enforcing strict physical data colocation and pre-aggregation schemes. This module breaks down the system topology, the internal consensus mechanics of the Frontend (FE), the LSM-Tree and vectorized layout of the Backend (BE), and the implementation of the three primary data storage models.</p>
+<hr />
+<h2>1. Frontend (FE) Deep-Dive &amp; Cluster Metadata Consensus</h2>
+<p>The Frontend (FE) subsystem is responsible for connection management, query parsing, cost-based query optimization (CBO), execution plan generation, and metadata state management. It stores the full catalog, partition layouts, tablet replica mappings, and user permissions entirely in memory, checkpointing mutations to disk via an append-only edit log.</p>
+<pre><code>                         +-----------------------+
+                         |      MySQL Client     |
+                         +-----------+-----------+
+                                     |
+                                     v
+                       +-------------+-------------+
+                       |   Load Balancer (HAProxy)  |
+                       +------+-------------+------+
+                              |             |
+                 +------------v--+       +--v------------+
+                 |  FE (Leader)  |       | FE (Follower) |
+                 |  Read / Write |&lt;=====&gt;|   Read Only   |
+                 +-------+-------+  BDB  +-------+-------+
+                         |          JE           |
+                         | Heartbeat &amp; Execution |
+                         +-----------+-----------+
+                                     |
+             +-----------------------+-----------------------+
+             |                       |                       |
+             v                       v                       v
+      +--------------+        +--------------+        +--------------+
+      | Backend (BE) |        | Backend (BE) |        | Backend (BE) |
+      | Tablet 10001 |        | Tablet 10001 |        | Tablet 10002 |
+      | (Replica 1)  |        | (Replica 2)  |        | (Replica 1)  |
+      +--------------+        +--------------+        +--------------+
+</code></pre>
+<h3>1.1 FE Node Roles and Quorum Mechanics</h3>
+<p>The FE layer relies on <strong>BDB JE (Berkeley DB Java Edition)</strong> to implement a replicated, highly available state machine. </p>
+<pre><code>                                      FE Nodes
+    +-------------------------------------------------------------------------+
+    |                                                                         |
+    |  +--------------------+   Replication   +--------------------+          |
+    |  |    FE Follower     | &lt;=============&gt; |  FE Leader/Master  |          |
+    |  | (Electable Quorum) |      BDB JE     | (Writes Edit Logs) |          |
+    |  +---------+----------+                 +----------+---------+          |
+    |            ^                                       ^                    |
+    |            |             Async Metadata Sync       |                    |
+    |            +-------------------+-------------------+                    |
+    |                                |                                        |
+    |                     +----------v---------+                              |
+    |                     |    FE Observer     |                              |
+    |                     |  (Scale-out Reads) |                              |
+    |                     +--------------------+                              |
+    +-------------------------------------------------------------------------+
+</code></pre>
+<ul>
+<li><strong>Leader (Master):</strong> Exactly one Follower is elected Leader. The Leader processes all schema modifications (DDL), transaction starts/commits, load scheduling, and metadata mutations. It sequentially writes these actions to the edit log and broadcasts journal batches to the Followers.</li>
+<li><strong>Follower:</strong> Followers participate in the Paxos-style election quorum using BDB JE. A cluster with $N$ Followers can tolerate $\lfloor (N - 1) / 2 \rfloor$ failures. A minimum of 3 Followers is required for high availability (tolerating 1 failure). Followers maintain an in-memory replica of metadata by replaying logs received from the Leader and can independently parse, optimize, and orchestrate read-only queries.</li>
+<li><strong>Observer:</strong> Observers do not participate in elections or quorum writes. They scale read capacity for ad-hoc query planning and connection pooling. They subscribe asynchronously to the edit log stream from the Leader.</li>
+</ul>
+<p>The quorum size $Q$ required to successfully commit an edit log transaction to disk is:</p>
+<p>$$Q = \left\lfloor \frac{N_{\text{followers}}}{2} \right\rfloor + 1$$</p>
+<p>If the cluster drops below $Q$ active Follower nodes, the Leader relinquishes its status, the FE cluster degrades to read-only mode for historical metadata, and write operations (loads, transactions, and DDLs) are rejected.</p>
+<h3>1.2 Production-Grade <code>fe.conf</code> Template</h3>
+<p>Deploy this configuration on all FE nodes. Ensure that <code>priority_networks</code> matches the CIDR of your primary interface to avoid binding to secondary or virtual network interfaces.</p>
+<pre><code class="language-properties"># ==============================================================================
+# Apache Doris Frontend (FE) Production Configuration
+# File: /opt/apache-doris/fe/conf/fe.conf
+# ==============================================================================
+
+# Cluster Identity &amp; Ports
+sys_log_level = INFO
+sys_log_roll_mode = SIZE-MB-1024
+sys_log_roll_num = 10
+sys_log_verbose_modules = org.apache.doris
+http_port = 8030
+rpc_port = 9020
+query_port = 9030
+edit_log_port = 9010
+arrow_flight_sql_port = 9040
+
+# Network Topology Binding
+# Mandatory: Define the precise subnet CIDR to prevent binding to docker/loopback
+priority_networks = 10.100.0.0/20
+
+# Metadata Storage
+meta_dir = /data/doris-meta
+
+# Memory and JVM Configuration Linkage
+# Standard baseline: 32GB min, 32GB max heap. Set via JAVA_OPTS in fe.conf:
+# JAVA_OPTS=&quot;-Xmx32768m -Xms32768m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:InitiatingHeapOccupancyPercent=45&quot;
+
+# Metadata Management &amp; Checkpoints
+edit_log_roll_num = 50000
+checkpoint_interval_second = 1800
+meta_delay_toleration_second = 300
+max_fe_cp_threads = 4
+
+# Query Planning &amp; Execution
+max_conn = 4096
+qe_max_connection = 4096
+enable_cost_based_optimizer = true
+dynamic_partition_enable = true
+dynamic_partition_check_interval_seconds = 600
+
+# Tablet &amp; Replica Balance
+tablet_create_timeout_second = 10
+max_balancing_tablets = 500
+balance_load_score_threshold = 0.15
+storage_high_watermark_usage_percent = 85
+storage_flood_filter_usage_percent = 95
+
+# Audit Logging &amp; Statistics Engine
+enable_audit_plugin = true
+full_auto_analyze_start_time = 00:00:00
+full_auto_analyze_end_time = 06:00:00
+analyze_record_limit = 20000
+</code></pre>
+<hr />
+<h2>2. Backend (BE) Architecture &amp; Storage Subsystem</h2>
+<p>Doris Backend nodes handle distributed storage, physical plan execution, vectorized processing, rowset compaction, and external table integration.</p>
+<pre><code>+--------------------------------------------------------------------------+
+|                               Backend (BE)                               |
+|                                                                          |
+|  +--------------------------------------------------------------------+  |
+|  |                 Vectorized SIMD Query Execution Engine             |  |
+|  +-----------------------------------+--------------------------------+  |
+|                                      |                                   |
+|                                      v                                   |
+|  +--------------------------------------------------------------------+  |
+|  |                       Storage Engine (Tablets)                     |  |
+|  |                                                                    |  |
+|  |  +--------------------------------------------------------------+  |  |
+|  |  |                         Rowsets                              |  |  |
+|  |  |                                                              |  |  |
+|  |  |  [ Rowset (Base) ]  &lt;--- Compact ---  [ Rowset (Delta) ]     |  |  |
+|  |  |         |                                      |             |  |  |
+|  |  |         v                                      v             |  |  |
+|  |  |  +---------------+                      +---------------+    |  |  |
+|  |  |  | Segment Files |                      | Segment Files |    |  |  |
+|  |  |  |    (.dat)     |                      |    (.dat)     |    |  |  |
+|  |  |  +---------------+                      +---------------+    |  |  |
+|  |  +--------------------------------------------------------------+  |  |
+|  |                                                                    |  |
+|  |  +--------------------------------------------------------------+  |  |
+|  |  |                 Page Cache &amp; Index Subsystem                 |  |  |
+|  |  |   - Ordinal Index     - ZoneMap Pruning Engine               |  |  |
+|  |  |   - Short Key Index   - Bloom Filter Cache                   |  |  |
+|  |  |   - Inverted Index    - Compressed Column Pages (LZ4/ZSTD)   |  |  |
+|  |  +--------------------------------------------------------------+  |  |
+|  +--------------------------------------------------------------------+  |
++--------------------------------------------------------------------------+
+</code></pre>
+<h3>2.1 Storage Subsystem Anatomy: Tablets and Segments</h3>
+<p>The fundamental physical unit of storage is the <strong>Tablet</strong>. Each table is partitioned logically and distributed into a deterministic number of tablets, replicated across BE nodes according to user specifications. </p>
+<p>Inside each tablet directory on disk:
+*   Data is organized into <strong>Rowsets</strong>. A Rowset represents a versioned collection of data written during a single commit or compaction run.
+*   Rowsets are composed of one or more <strong>Segment Files</strong> (e.g., <code>0100000000000001_0_0.dat</code>), capped by default at 256MB.
+*   Segments are structured into sequential data pages (typically 64KB uncompressed). Data pages are compressed using LZ4 or ZSTD.</p>
+<p>Every segment file embeds metadata indexes directly inside its tail block:</p>
+<pre><code>+----------------------------------------------------------------------------+
+|                          Segment File Format (.dat)                        |
++----------------------------------------------------------------------------+
+| [Data Page 0 (Column 1)] [Data Page 1 (Column 1)] ...                      |
++----------------------------------------------------------------------------+
+| [Data Page 0 (Column 2)] [Data Page 1 (Column 2)] ...                      |
++----------------------------------------------------------------------------+
+| Short Key Index Pages (Sparse index on primary sort keys)                  |
++----------------------------------------------------------------------------+
+| Ordinal Index Pages (Row-ID to page offset index)                          |
++----------------------------------------------------------------------------+
+| ZoneMap Index Pages (Min/Max values, Null count per page)                  |
++----------------------------------------------------------------------------+
+| Bloom Filter Pages (Optional probabilistic lookup index)                   |
++----------------------------------------------------------------------------+
+| Inverted Index Pages (Optional text tokenization &amp; full-text search)       |
++----------------------------------------------------------------------------+
+| Segment Footer (File metadata, page dictionary pointers, total rows)      |
++----------------------------------------------------------------------------+
+</code></pre>
+<h3>2.2 Compaction Subsystem: Cumulative vs. Base</h3>
+<p>To handle write amplification and support high-frequency streaming ingestion, Doris implements a two-tier LSM-tree compaction scheme:</p>
+<pre><code>[ Ingest Stream ]
+       │
+       ▼
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│ Rowset [0-0] │     │ Rowset [1-1] │     │ Rowset [2-2] │  ... (Raw Rowsets)
+└──────┬───────┘     └──────┬───────┘     └──────┬───────┘
+       │                    │                    │
+       └────────────────────┼────────────────────┘
+                            │
+                            ▼
+              ┌──────────────────────────┐
+              │  Cumulative Compaction   │ (Target: Reduce segment fragmentation)
+              └─────────────┬────────────┘
+                            ▼
+                    ┌──────────────┐
+                    │ Rowset [0-2] │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌──────────────────────────┐
+              │     Base Compaction      │ (Target: Merge large, cold rowsets)
+              └─────────────┬────────────┘
+                            ▼
+                    ┌──────────────┐
+                    │ Rowset [0-N] │
+                    └──────────────┘
+</code></pre>
+<ol>
+<li><strong>Cumulative Compaction:</strong> Merges small, newly committed rowsets into a single, intermediate rowset once the number of delta rowsets crosses <code>cumulative_compaction_min_deltas</code>. This process bounds open file descriptors and minimizes short-term lookup degradation.</li>
+<li><strong>Base Compaction:</strong> Merges the consolidated cumulative rowsets with the baseline historical rowset ($[0-N]$). Base compaction runs at longer intervals, rewriting broad spans of data to purge historical row versions, reclaim deleted space, and re-order data pages physically for sequential scan performance.</li>
+</ol>
+<h3>2.3 Production-Grade <code>be.conf</code> Template</h3>
+<p>Deploy this configuration on all BE worker nodes. It is tuned for an NVMe-backed host with 64 CPU cores and 256GB RAM.</p>
+<pre><code class="language-properties"># ==============================================================================
+# Apache Doris Backend (BE) Production Configuration
+# File: /opt/apache-doris/be/conf/be.conf
+# ==============================================================================
+
+# Cluster Identity &amp; Network
+be_port = 9060
+webserver_port = 8040
+heartbeat_service_port = 9050
+brpc_port = 8060
+priority_networks = 10.100.0.0/20
+
+# Storage Locations (Multiple NVMe mount points with capacity tracking)
+# Format: path,medium:capacity_limit_gb
+storage_root_path = /data1/doris,medium:ssd;/data2/doris,medium:ssd
+
+# Memory Allocations (Tuned for 256GB Host)
+# Limit total BE process consumption to 85% of physical memory: ~217GB
+mem_limit = 85%
+query_max_memory_limit_percent = 70
+buffer_pool_limit = 20%
+disable_memory_overcommit = false
+
+# Vectorized Engine Page Cache Settings
+storage_page_cache_limit = 20%
+index_page_cache_percentage = 10
+inverted_index_cache_limit = 10%
+enable_storage_vectorization = true
+
+# Compaction Throttling &amp; Concurrency
+cumulative_compaction_min_deltas = 5
+cumulative_compaction_max_deltas = 64
+base_compaction_min_slice = 10
+base_compaction_interval_seconds_since_last_operation = 7200
+compaction_task_num_per_disk = 4
+max_compaction_threads = 16
+total_compaction_threads = 32
+
+# Ingestion Pipeline &amp; Write Buffer Controls
+write_buffer_size = 1073741824
+load_process_max_memory_limit_percent = 40
+push_worker_count_high_priority = 16
+push_worker_count_normal_priority = 16
+
+# Disk Health &amp; Spill Operations
+min_disk_free_mem = 34359738368
+disk_stat_monitor_interval = 5
+enable_disk_failure_detection = true
+</code></pre>
+<hr />
+<h2>3. The Three Core Data Models: Mechanics &amp; DDLs</h2>
+<p>Selecting the correct storage model determines read latency, write amplification, and merge costs during ingestion.</p>
+<pre><code>+---------------------------------------------------------------------------------------+
+|                                    Apache Doris Models                                |
++---------------------------+-------------------------------+---------------------------+
+|      DUPLICATE KEY        |          UNIQUE KEY           |       AGGREGATE KEY       |
+|   (Fact / Append-Only)    |      (Upsert / Primary)       |     (Pre-aggregated Roll) |
++---------------------------+-------------------------------+---------------------------+
+| - Pure append-only logs   | - Merge-on-Write (MoW)        | - Values update via       |
+| - No key merges           | - Deletion bitmap tracking    |   aggregation functions:  |
+| - Fast, raw ingestion     | - Direct lookup without       |   SUM, MAX, MIN,          |
+| - Slices by duplicate keys|   runtime merge step          |   HLL_UNION, BITMAP_UNION |
++---------------------------+-------------------------------+---------------------------+
+</code></pre>
+<h3>3.1 Duplicate Key Model</h3>
+<p>The <strong>Duplicate Key</strong> model is an append-only structure. Rows with identical sort keys are preserved as distinct physical records. </p>
+<ul>
+<li><strong>Ingestion:</strong> Inserts are appended without scanning existing segments.</li>
+<li><strong>Querying:</strong> Provides the fastest raw scan performance. The specified duplicate keys serve as a sparse sorting index for fast range pruning.</li>
+<li><strong>Use Cases:</strong> Raw clickstream telemetry, high-volume append logs, and audit trails.</li>
+</ul>
+<h4>Production DDL: Duplicate Key</h4>
+<pre><code class="language-sql">CREATE TABLE telemetry.network_flow_log (
+    event_timestamp DATETIME NOT NULL,
+    device_id VARCHAR(64) NOT NULL,
+    source_ip VARCHAR(45) NOT NULL,
+    dest_ip VARCHAR(45) NOT NULL,
+    protocol VARCHAR(16) NOT NULL,
+    bytes_sent BIGINT NOT NULL,
+    bytes_received BIGINT NOT NULL,
+    packets INT NOT NULL,
+    tcp_flags VARCHAR(32) NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(event_timestamp, device_id, source_ip)
+PARTITION BY RANGE(event_timestamp) ()
+DISTRIBUTED BY HASH(device_id) BUCKETS 32
+PROPERTIES (
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-30&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;3&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;32&quot;,
+    &quot;compression&quot; = &quot;LZ4&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;
+);
+</code></pre>
+<h3>3.2 Unique Key Model (Merge-on-Write vs. Merge-on-Read)</h3>
+<p>The <strong>Unique Key</strong> model guarantees row-level uniqueness on designated primary keys. Historically, Doris used <strong>Merge-on-Read (MoR)</strong>: multiple versions of the same primary key were written to disk, and the engine applied a multi-way min-heap merge iterator at read time to resolve the latest version. This imposed high compute overhead and prevented predicate pushdown into segment pages.</p>
+<p>Modern workloads should use <strong>Merge-on-Write (MoW)</strong> (<code>"enable_unique_key_merge_on_write" = "true"</code>). During ingestion, the BE engine consults an in-memory and disk-backed primary key index to mark superseded versions in a <strong>Deletion Bitmap</strong>. </p>
+<pre><code>                               MERGE-ON-WRITE (MoW)
+
+   Ingested Key: K1, Val: &quot;New&quot;
+             │
+             ├───► Check Primary Key Index
+             │
+             └───► Old version found in Segment 0, Row ID: 4
+                         │
+                         ▼
+             ┌───────────────────────┐
+             │    Segment 0 Footer   │
+             │  ┌─────────────────┐  │
+             │  │ Deletion Bitmap │  │ ──► [Bit 4 set to TRUE]
+             │  └─────────────────┘  │
+             └───────────────────────┘
+                         │
+             Query Execution (Zero Merge Overhead):
+             ┌────────────────────────────────────────┐
+             │ Scan Segment 0, skip rows via Bitmaps  │ ──► Sub-second Scan!
+             └────────────────────────────────────────┘
+</code></pre>
+<ul>
+<li><strong>Read Performance:</strong> Matches the Duplicate Key model because it uses direct page scans, completely skipping deleted rows marked in the deletion bitmap.</li>
+<li><strong>Write Performance:</strong> Slightly higher ingestion write amplification, but eliminates query-time degradation.</li>
+</ul>
+<h4>Production DDL: Unique Key (Merge-on-Write)</h4>
+<pre><code class="language-sql">CREATE TABLE ecommerce.customer_orders (
+    order_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    order_status VARCHAR(32) NOT NULL,
+    total_amount DECIMAL(12, 2) NOT NULL,
+    payment_method VARCHAR(32) NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(order_id, customer_id)
+PARTITION BY RANGE(created_at) ()
+DISTRIBUTED BY HASH(order_id) BUCKETS 64
+PROPERTIES (
+    &quot;enable_unique_key_merge_on_write&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;MONTH&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-24&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;1&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;64&quot;,
+    &quot;compression&quot; = &quot;ZSTD&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;,
+    &quot;store_row_column&quot; = &quot;false&quot;
+);
+</code></pre>
+<h3>3.3 Aggregate Key Model</h3>
+<p>The <strong>Aggregate Key</strong> model pre-aggregates non-key value columns based on defined aggregation functions (<code>SUM</code>, <code>MAX</code>, <code>MIN</code>, <code>REPLACE</code>, <code>HLL_UNION</code>, <code>BITMAP_UNION</code>).</p>
+<ul>
+<li><strong>Ingestion:</strong> Incoming records that match an existing composite key are aggregated into the existing row, rather than appended as new rows.</li>
+<li><strong>Compaction:</strong> Background compaction combines aggregated rows across segments, reducing total row counts.</li>
+<li><strong>Use Cases:</strong> Highly dimensional rollup reporting, real-time hourly metrics, and accurate HyperLogLog/Roaring Bitmap tracking.</li>
+</ul>
+<h4>Production DDL: Aggregate Key</h4>
+<pre><code class="language-sql">CREATE TABLE analytics.hourly_ad_performance (
+    metric_date DATE NOT NULL,
+    campaign_id INT NOT NULL,
+    ad_group_id INT NOT NULL,
+    device_type VARCHAR(16) NOT NULL,
+    impressions BIGINT SUM DEFAULT &quot;0&quot;,
+    clicks BIGINT SUM DEFAULT &quot;0&quot;,
+    spend DECIMAL(14, 4) SUM DEFAULT &quot;0.0&quot;,
+    last_event_time DATETIME REPLACE DEFAULT CURRENT_TIMESTAMP,
+    unique_visitors BITMAP BITMAP_UNION,
+    distinct_devices HLL HLL_UNION
+) ENGINE=OLAP
+AGGREGATE KEY(metric_date, campaign_id, ad_group_id, device_type)
+PARTITION BY RANGE(metric_date) ()
+DISTRIBUTED BY HASH(campaign_id) BUCKETS 16
+PROPERTIES (
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-60&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;2&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;16&quot;,
+    &quot;compression&quot; = &quot;LZ4&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;
+);
+</code></pre>
+<h3>3.4 Data Models: Architectural Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Duplicate Key</th>
+<th style="text-align: left;">Unique Key (MoW)</th>
+<th style="text-align: left;">Unique Key (MoR)</th>
+<th style="text-align: left;">Aggregate Key</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Ingestion Throughput</strong></td>
+<td style="text-align: left;">Extreme (Append only)</td>
+<td style="text-align: left;">High</td>
+<td style="text-align: left;">High</td>
+<td style="text-align: left;">Medium (Merge-bound)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Query Latency</strong></td>
+<td style="text-align: left;">Sub-second (Zero merge)</td>
+<td style="text-align: left;">Sub-second (Direct scan)</td>
+<td style="text-align: left;">High (Heap merge scan)</td>
+<td style="text-align: left;">Sub-second (Pre-aggregated)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Point Lookup Cost</strong></td>
+<td style="text-align: left;">High (Scans matching range)</td>
+<td style="text-align: left;">Low (Direct index hit)</td>
+<td style="text-align: left;">Medium (Version merge)</td>
+<td style="text-align: left;">Low (Composite key lookup)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row-level Mutations</strong></td>
+<td style="text-align: left;">Not supported</td>
+<td style="text-align: left;">Full Upsert &amp; Delete</td>
+<td style="text-align: left;">Full Upsert &amp; Delete</td>
+<td style="text-align: left;">In-place aggregate update</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compaction Cost</strong></td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;">Medium</td>
+<td style="text-align: left;">High</td>
+<td style="text-align: left;">High (Vector evaluation)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Footprint</strong></td>
+<td style="text-align: left;">Largest (Unmerged)</td>
+<td style="text-align: left;">Medium (Bitmap overhead)</td>
+<td style="text-align: left;">High (Retains versions)</td>
+<td style="text-align: left;">Smallest (Rollup reduction)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Partitioning &amp; Primary Bucket Distribution Strategies</h2>
+<p>Doris employs a two-tier physical distribution architecture:
+1.  <strong>Level 1 (Logical Partitioning):</strong> Splits a table into non-overlapping partitions based on a Range or List strategy (typically time-series).
+2.  <strong>Level 2 (Physical Sharding / Bucketing):</strong> Divides each partition into a fixed set of <strong>Tablets</strong> using deterministic hash functions on specified bucket keys.</p>
+<pre><code>Table: customer_orders
+┌────────────────────────────────────────────────────────────────────────┐
+│ Partition: p20260301 (Range: [2026-03-01, 2026-03-02))                 │
+│ ┌───────────────────┐ ┌───────────────────┐     ┌───────────────────┐  │
+│ │ Bucket 0 (Hash=0) │ │ Bucket 1 (Hash=1) │ ... │ Bucket N (Hash=N) │  │
+│ └─────────┬─────────┘ └─────────┬─────────┘     └─────────┬─────────┘  │
+└───────────┼─────────────────────┼─────────────────────────┼────────────┘
+            │                     │                         │
+      ┌─────▼──────┐        ┌─────▼──────┐            ┌─────▼──────┐
+      │  Tablet 1  │        │  Tablet 2  │            │  Tablet N  │
+      │ (BE Node 1)│        │ (BE Node 2)│            │ (BE Node 3)│
+      └────────────┘        └────────────┘            └────────────┘
+</code></pre>
+<h3>4.1 Sizing Buckets Correctly</h3>
+<p>Follow these guidelines for sizing tablets (buckets):
+*   <strong>Target Compressed Size:</strong> Tablets should be sized between <strong>100 MB and 1 GB</strong> compressed (equating to roughly 500 MB to 5 GB uncompressed).
+*   <strong>Under-bucketing anti-pattern:</strong> Single tablets larger than 10 GB prevent effective thread parallelism, degrade Base Compaction, and complicate cluster rebalancing.
+*   <strong>Over-bucketing anti-pattern:</strong> Allocating thousands of tiny tablets (e.g., &lt; 10 MB) exhausts FE heap memory, degrades BDB JE performance, and increases disk read amplification through excessive random I/O.</p>
+<p>Use this formula to determine the ideal bucket count:</p>
+<p>$$\text{Bucket Count} = \left\lceil \frac{\text{Projected Daily Ingestion Size (Uncompressed)}}{\text{BE Cores} \times \text{Compression Ratio (4 to 5)} \times 1\text{ GB}} \right\rceil \times \text{Safety Factor (1.5)}$$</p>
+<p><em>Example:</em> An uncompressed daily intake of 300 GB with 30 CPU cores across the BE pool:
+1.  Assume a $4:1$ compression ratio: $300\text{ GB} / 4 = 75\text{ GB}$ compressed daily data.
+2.  Targeting $\approx 1\text{ GB}$ per bucket results in: $75 \div 1 = 75\text{ buckets}$.
+3.  Round to an integer that distributes evenly across BE nodes (e.g., $64$ or $80$ buckets).</p>
+<h3>4.2 Colocate Join Optimization</h3>
+<p>When joining two tables that share the same bucketing keys and distribution layout, Doris can eliminate network shuffle operations via <strong>Colocate Joins</strong>. Data is colocated by hashing join keys to the same physical BE nodes.</p>
+<pre><code>Standard Join (Network Shuffle Required):
+  BE 1 (Table A, Bucket 1) ──[Network Transfer]──► BE 2 (Hash Join Engine)
+  BE 2 (Table B, Bucket 1) ───────────────────────► BE 2 (Hash Join Engine)
+
+Colocate Join (Local Scan, Zero Network Shuffle):
+  BE 1 [Table A, Bucket 1  +  Table B, Bucket 1] ──► Direct Local Join
+</code></pre>
+<p>To set up a colocation group:
+1. Ensure both tables use identical bucketing column types, bucket counts, and replica counts.
+2. Add the <code>"colocate_with" = "&lt;group_name&gt;"</code> property to both tables.</p>
+<h4>Production DDL: Colocate Join Tables</h4>
+<pre><code class="language-sql">-- Parent Table: Order Headers
+CREATE TABLE sales.orders (
+    order_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    order_date DATE NOT NULL,
+    net_revenue DECIMAL(15, 2) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(order_id, customer_id)
+PARTITION BY RANGE(order_date) ()
+DISTRIBUTED BY HASH(order_id) BUCKETS 32
+PROPERTIES (
+    &quot;enable_unique_key_merge_on_write&quot; = &quot;true&quot;,
+    &quot;colocate_with&quot; = &quot;sales_order_correlation_grp&quot;,
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-90&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;1&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;32&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;
+);
+
+-- Child Table: Order Line Items (Targeting the identical group)
+CREATE TABLE sales.order_items (
+    order_id BIGINT NOT NULL,
+    item_sequence INT NOT NULL,
+    sku_id VARCHAR(64) NOT NULL,
+    quantity INT NOT NULL,
+    unit_price DECIMAL(12, 2) NOT NULL,
+    order_date DATE NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(order_id, item_sequence)
+PARTITION BY RANGE(order_date) ()
+DISTRIBUTED BY HASH(order_id) BUCKETS 32
+PROPERTIES (
+    &quot;colocate_with&quot; = &quot;sales_order_correlation_grp&quot;,
+    &quot;dynamic_partition.enable&quot; = &quot;true&quot;,
+    &quot;dynamic_partition.time_unit&quot; = &quot;DAY&quot;,
+    &quot;dynamic_partition.start&quot; = &quot;-90&quot;,
+    &quot;dynamic_partition.end&quot; = &quot;1&quot;,
+    &quot;dynamic_partition.prefix&quot; = &quot;p&quot;,
+    &quot;dynamic_partition.buckets&quot; = &quot;32&quot;,
+    &quot;replication_num&quot; = &quot;3&quot;
+);
+</code></pre>
+<p>To verify physical alignment of the colocation group, query the metadata table:</p>
+<pre><code class="language-sql">SHOW PROC '/colocation_group';
+</code></pre>
+<hr />
+<h2>5. Day-1 Production Deployment &amp; Verification Playbook</h2>
+<h3>5.1 Host System Optimization (<code>/etc/sysctl.conf</code> and <code>limits.conf</code>)</h3>
+<p>Run the following configuration commands on all host machines running FE or BE instances.</p>
+<p>```bash</p>
+<h1>1. Append low-level kernel parameters</h1>
+<p>cat &lt;&lt; 'EOF' &gt;&gt; /etc/sysctl.conf</p>
+</body>
+</html>
