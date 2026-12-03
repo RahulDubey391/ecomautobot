@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Autonomous YouTube Engine: GitHub Actions & Claude Content Pipelines</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Zero-Server YouTube Pipeline Architecture &amp; Setup</h1>
+<p>Running an automated media generation pipeline typically requires an always-on VPS, an orchestrator (such as Airflow or Celery), a task queue (such as Redis), and persistent block storage. For a faceless YouTube operation publishing 1 to 3 videos per week, this infrastructure introduces unnecessary recurring costs and maintenance overhead.</p>
+<p>This module details how to repurpose <strong>GitHub Actions (GHA)</strong> standard runners as serverless, zero-cost video render nodes. By utilizing GitHub’s free compute tier (2,000 minutes/month on private repositories, or unlimited on public repositories) alongside static binary caching and automated OAuth refresh handshakes, you can build a resilient production engine capable of script generation, text-to-speech (TTS) synthesis, FFmpeg composition, and YouTube Data API v3 publishing without managing a single server.</p>
+<hr />
+<h2>1. System Topology &amp; Compute Economics</h2>
+<p>GitHub Actions provides standard Linux runners running on Azure virtual machines with the following specifications:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Resource</th>
+<th style="text-align: left;">Free-Tier Standard Runner Specification</th>
+<th style="text-align: left;">Pipeline Allocation &amp; Constraints</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>vCPU</strong></td>
+<td style="text-align: left;">2 cores (x86_64)</td>
+<td style="text-align: left;">1 core dedicated to audio/video encoding, 1 core for orchestration</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RAM</strong></td>
+<td style="text-align: left;">7 GB</td>
+<td style="text-align: left;">~1.5 GB allocated to Python runtime, ~3.5 GB for FFmpeg buffers</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage</strong></td>
+<td style="text-align: left;">14 GB SSD available disk space</td>
+<td style="text-align: left;">Temp storage for raw audio (.wav), background video (.mp4), final output</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Execution Time</strong></td>
+<td style="text-align: left;">360 minutes (6 hours) per job</td>
+<td style="text-align: left;">Long-form renders (8–12 min at 1080p) take ~6–9 minutes of total runtime</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Monthly Quota</strong></td>
+<td style="text-align: left;">2,000 minutes (private repository)</td>
+<td style="text-align: left;">Supports <strong>220+ short-form</strong> or <strong>40+ long-form</strong> video builds per month</td>
+</tr>
+</tbody>
+</table>
+<h3>End-to-End Execution Flow</h3>
+<pre><code>[ Scheduled Trigger: cron ] ---&gt; (GitHub Actions Orchestrator)
+                                            │
+                                            ▼
+                               [ Step 1: Cache Restoration ]
+                               - Restore Pip dependencies
+                               - Restore static FFmpeg 6.1 binary
+                                            │
+                                            ▼
+                               [ Step 2: Content Generation ]
+                               - Fetch niche prompt &amp; trend
+                               - Call Claude 3.5 Sonnet API
+                               - Synthesize Voiceover (TTS)
+                                            │
+                                            ▼
+                               [ Step 3: Headless Assembly ]
+                               - Normalize audio with loudnorm
+                               - FFmpeg 1080p x264/AAC composition
+                                            │
+                                            ▼
+                               [ Step 4: Secure Publishing ]
+                               - Refresh OAuth2 Access Token
+                               - Chunked resumable upload to YouTube
+                               - Write log artifact / Alert via Discord
+</code></pre>
+<hr />
+<h2>2. Google Cloud Platform &amp; YouTube Data API v3 Setup</h2>
+<p>The YouTube Data API v3 enforces an explicit OAuth 2.0 flow for uploading video content. Service accounts cannot upload directly to public/unlisted channels unless attached to a Google Workspace enterprise domain. To remain zero-cost, you will configure a standard GCP Project with an <strong>OAuth 2.0 Desktop Application</strong> credential set, extract an initial long-lived refresh token locally, and persist that token in GitHub Secrets.</p>
+<h3>2.1. GCP Console Configuration</h3>
+<ol>
+<li>Log in to the <a href="https://console.cloud.google.com/">Google Cloud Console</a>.</li>
+<li>Create a new project: <code>autonomous-youtube-prod</code>.</li>
+<li>In the left navigation, open <strong>APIs &amp; Services</strong> &gt; <strong>Library</strong>. Search for <strong>YouTube Data API v3</strong> and click <strong>Enable</strong>.</li>
+<li>Navigate to <strong>APIs &amp; Services</strong> &gt; <strong>OAuth consent screen</strong>:</li>
+<li>Choose User Type: <strong>External</strong>. Click <strong>Create</strong>.</li>
+<li>App name: <code>Autonomous YouTube Engine</code>.</li>
+<li>User support email: Select your Google account.</li>
+<li>Developer contact information: Input your email address.</li>
+<li>Click <strong>Save and Continue</strong>.</li>
+<li><strong>Scopes Configuration</strong>:</li>
+<li>Click <strong>Add or Remove Scopes</strong>.</li>
+<li>Manually add the following scopes:<ul>
+<li><code>https://www.googleapis.com/auth/youtube.upload</code> (Upload YouTube videos)</li>
+<li><code>https://www.googleapis.com/auth/youtube.readonly</code> (View channel details to verify upload success)</li>
+</ul>
+</li>
+<li>Click <strong>Update</strong> &gt; <strong>Save and Continue</strong>.</li>
+<li><strong>Test Users Configuration</strong>:</li>
+<li>Under the "Test users" panel, add the specific Google account that owns the target YouTube channel.</li>
+<li><em>Critical Note:</em> While your app is in "Testing" mode, OAuth refresh tokens expire after 7 days <strong>unless</strong> your project is published to production. Since you are the only user, you can set the app to "In Production" under the OAuth consent screen to obtain permanent refresh tokens without completing the formal Google verification audit, provided your scopes are restricted to upload and readonly.</li>
+<li>Navigate to <strong>APIs &amp; Services</strong> &gt; <strong>Credentials</strong>:</li>
+<li>Click <strong>+ Create Credentials</strong> &gt; <strong>OAuth client ID</strong>.</li>
+<li>Application type: <strong>Desktop app</strong>.</li>
+<li>Name: <code>gha-content-engine</code>.</li>
+<li>Click <strong>Create</strong>.</li>
+<li>Download the JSON file. Rename this file to <code>client_secrets.json</code>.</li>
+</ol>
+<hr />
+<h2>3. Headless OAuth Token Provisioning</h2>
+<p>GitHub Actions cannot present a GUI browser window for manual OAuth consent. You must complete the initial OAuth loop on a local development workstation to exchange the client secret for a persistent <code>refresh_token</code>.</p>
+<h3>3.1. Local Bootstrap Token Generator</h3>
+<p>Save the downloaded <code>client_secrets.json</code> into a local directory and run the following script.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+File: bootstrap_token.py
+Description: Generates an initial long-lived OAuth refresh token locally.
+Dependencies: google-auth-oauthlib google-api-python-client
+&quot;&quot;&quot;
+
+import json
+import os
+import sys
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+SCOPES = [
+    &quot;https://www.googleapis.com/auth/youtube.upload&quot;,
+    &quot;https://www.googleapis.com/auth/youtube.readonly&quot;
+]
+
+def generate_tokens(secrets_file: str):
+    if not os.path.exists(secrets_file):
+        print(f&quot;Error: Could not find '{secrets_file}'. Download it from the GCP Console.&quot;)
+        sys.exit(1)
+
+    flow = InstalledAppFlow.from_client_secrets_file(secrets_file, SCOPES)
+
+    # Runs a local web server to handle redirect automatically
+    credentials = flow.run_local_server(
+        port=8080,
+        prompt=&quot;consent&quot;,
+        access_type=&quot;offline&quot;
+    )
+
+    print(&quot;\n&quot; + &quot;=&quot;*80)
+    print(&quot;SUCCESS: OAuth tokens retrieved successfully.&quot;)
+    print(&quot;=&quot;*80)
+    print(&quot;\nCopy the values below into your GitHub Repository Secrets:\n&quot;)
+    print(f&quot;YOUTUBE_CLIENT_ID:     {credentials.client_id}&quot;)
+    print(f&quot;YOUTUBE_CLIENT_SECRET: {credentials.client_secret}&quot;)
+    print(f&quot;YOUTUBE_REFRESH_TOKEN: {credentials.refresh_token}&quot;)
+    print(&quot;\n&quot; + &quot;=&quot;*80)
+
+if __name__ == &quot;__main__&quot;:
+    generate_tokens(&quot;client_secrets.json&quot;)
+</code></pre>
+<p>Run the script locally:</p>
+<pre><code class="language-bash">pip install google-auth-oauthlib google-api-python-client
+python bootstrap_token.py
+</code></pre>
+<p>Authenticate with the Google account that manages your YouTube channel. When prompted by the browser warning screen ("Google hasn't verified this app"), click <strong>Advanced</strong> -&gt; <strong>Go to Autonomous YouTube Engine (unsafe)</strong> and grant all requested scopes.</p>
+<p>The script outputs three deterministic keys:
+1. <code>YOUTUBE_CLIENT_ID</code>
+2. <code>YOUTUBE_CLIENT_SECRET</code>
+3. <code>YOUTUBE_REFRESH_TOKEN</code></p>
+<hr />
+<h2>4. GitHub Repository Configuration &amp; Secrets Provisioning</h2>
+<p>All sensitive keys, API tokens, and operational parameters must be stored within GitHub Encrypted Secrets.</p>
+<h3>4.1. Secret Architecture Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Secret Name</th>
+<th style="text-align: left;">Description</th>
+<th style="text-align: left;">Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>ANTHROPIC_API_KEY</code></td>
+<td style="text-align: left;">Production API key for Claude 3.5 Sonnet script generation</td>
+<td style="text-align: left;">Anthropic Console</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>ELEVENLABS_API_KEY</code></td>
+<td style="text-align: left;">API Key for audio narration synthesis</td>
+<td style="text-align: left;">ElevenLabs Dashboard</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>ELEVENLABS_VOICE_ID</code></td>
+<td style="text-align: left;">Voice ID used for pipeline character consistency</td>
+<td style="text-align: left;">ElevenLabs Voice Lab</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>YOUTUBE_CLIENT_ID</code></td>
+<td style="text-align: left;">OAuth 2.0 Client Identifier</td>
+<td style="text-align: left;">GCP Console (<code>client_secrets.json</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>YOUTUBE_CLIENT_SECRET</code></td>
+<td style="text-align: left;">OAuth 2.0 Client Secret</td>
+<td style="text-align: left;">GCP Console (<code>client_secrets.json</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>YOUTUBE_REFRESH_TOKEN</code></td>
+<td style="text-align: left;">Permanent offline authorization grant</td>
+<td style="text-align: left;">Output from <code>bootstrap_token.py</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>DISCORD_WEBHOOK_URL</code></td>
+<td style="text-align: left;">Operational alerting channel for build status &amp; links</td>
+<td style="text-align: left;">Discord Server Settings</td>
+</tr>
+</tbody>
+</table>
+<h3>4.2. Automated Secrets Ingestion via GitHub CLI</h3>
+<p>Instead of manually clicking through the web interface, use the GitHub CLI (<code>gh</code>) to deploy the environment variables directly:</p>
+<pre><code class="language-bash"># Ensure you are logged into your repo
+gh auth login
+
+# Set pipeline API access secrets
+gh secret set ANTHROPIC_API_KEY --body &quot;sk-ant-api03-xxxx...&quot;
+gh secret set ELEVENLABS_API_KEY --body &quot;xi-api-key-xxxx...&quot;
+gh secret set ELEVENLABS_VOICE_ID --body &quot;pNInz6obpgDQGcFmaJgB&quot;
+
+# Set YouTube API access secrets
+gh secret set YOUTUBE_CLIENT_ID --body &quot;1029384756-xxxx.apps.googleusercontent.com&quot;
+gh secret set YOUTUBE_CLIENT_SECRET --body &quot;GOCSPX-xxxx...&quot;
+gh secret set YOUTUBE_REFRESH_TOKEN --body &quot;1//04xxxx...&quot;
+
+# Set operational notification secrets
+gh secret set DISCORD_WEBHOOK_URL --body &quot;https://discord.com/api/webhooks/xxxx/xxxx&quot;
+</code></pre>
+<hr />
+<h2>5. High-Performance Runner Optimization (FFmpeg &amp; Dependency Caching)</h2>
+<p>The default package repository installation via <code>apt-get install ffmpeg</code> has two distinct disadvantages in continuous delivery contexts:
+1. It downloads roughly 250 MB of shared libraries on every single run, wasting 45–90 seconds of runtime.
+2. The bundled FFmpeg version on Ubuntu standard runners often lags behind stable upstream releases, missing modern hardware-agnostic optimizations for filters like <code>loudnorm</code> and <code>subtitles</code>.</p>
+<p>To resolve this, we leverage static binaries downloaded directly from upstream and cache them permanently across runner executions using <code>@actions/cache</code>.</p>
+<h3>5.1. Static Binary Caching Logic</h3>
+<p>We fetch a release of FFmpeg (John Van Sickle static build architecture) and cache the extracted binary under <code>~/.local/bin</code>. The workflow checks for cache hits before performing any network fetches.</p>
+<pre><code class="language-yaml">- name: Cache FFmpeg Static Binary
+  id: cache-ffmpeg
+  uses: actions/cache@v4
+  with:
+    path: ~/.local/bin/ffmpeg
+    key: ffmpeg-v6.1-linux-amd64
+
+- name: Install FFmpeg Static (if cache miss)
+  if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+  run: |
+    mkdir -p ~/.local/bin
+    curl -sL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz | tar -xJ --strip-components=1 -C ~/.local/bin
+    chmod +x ~/.local/bin/ffmpeg
+    chmod +x ~/.local/bin/ffprobe
+</code></pre>
+<h3>5.2. Deterministic Pip Wheel Caching</h3>
+<p>To prevent dependency drift and reduce job runtime, pip cache directories are stored against an exact SHA-256 hash of your <code>requirements.txt</code>:</p>
+<pre><code class="language-yaml">- name: Set up Python 3.11
+  uses: actions/setup-python@v5
+  with:
+    python-version: '3.11'
+    cache: 'pip'
+    cache-dependency-path: 'requirements.txt'
+
+- name: Install Dependencies
+  run: |
+    python -m pip install --upgrade pip
+    pip install -r requirements.txt
+</code></pre>
+<hr />
+<h2>6. Headless OAuth Token Hydration Script</h2>
+<p>During workflow execution, the runner must consume the raw secrets, build an active Google API service instance, and automatically exchange the refresh token for a short-lived access token. </p>
+<p>This pure Python script wraps the Google Client Library to construct an authenticated YouTube API client directly in memory.</p>
+<pre><code class="language-python"># engine/youtube_auth.py
+import json
+import sys
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+
+def get_authenticated_service(client_id: str, client_secret: str, refresh_token: str):
+    &quot;&quot;&quot;
+    Constructs and returns an authorized YouTube API v3 service instance.
+    Uses the provided refresh token to issue a fresh access token without user interaction.
+    &quot;&quot;&quot;
+    if not all([client_id, client_secret, refresh_token]):
+        raise ValueError(&quot;Missing critical OAuth authentication credentials.&quot;)
+
+    creds = Credentials(
+        token=None,  # Access token initialized as None; explicitly refreshed below
+        refresh_token=refresh_token,
+        token_uri=&quot;https://oauth2.googleapis.com/token&quot;,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=[
+            &quot;https://www.googleapis.com/auth/youtube.upload&quot;,
+            &quot;https://www.googleapis.com/auth/youtube.readonly&quot;
+        ]
+    )
+
+    # Force a token refresh to assert credential validity before invoking tasks
+    request = Request()
+    creds.refresh(request)
+
+    if not creds.valid:
+        raise PermissionError(&quot;Failed to validate OAuth credentials using the refresh token.&quot;)
+
+    return build(&quot;youtube&quot;, &quot;v3&quot;, credentials=creds)
+
+if __name__ == &quot;__main__&quot;:
+    import os
+
+    c_id = os.environ.get(&quot;YOUTUBE_CLIENT_ID&quot;)
+    c_sec = os.environ.get(&quot;YOUTUBE_CLIENT_SECRET&quot;)
+    r_tok = os.environ.get(&quot;YOUTUBE_REFRESH_TOKEN&quot;)
+
+    print(&quot;[INFO] Attempting authentication handshake against Google APIs...&quot;)
+    try:
+        youtube = get_authenticated_service(c_id, c_sec, r_tok)
+        channels_response = youtube.channels().list(mine=True, part=&quot;snippet&quot;).execute()
+        title = channels_response[&quot;items&quot;][0][&quot;snippet&quot;][&quot;title&quot;]
+        print(f&quot;[SUCCESS] Handshake complete. Target YouTube Channel: '{title}'&quot;)
+    except Exception as e:
+        print(f&quot;[FATAL] Handshake failed: {str(e)}&quot;, file=sys.stderr)
+        sys.exit(1)
+</code></pre>
+<hr />
+<h2>7. Production Orchestration Workflow</h2>
+<p>The orchestration file ties the triggers, binary caching, content generation, and execution gates together. It includes a concurrency lock to prevent two scheduled workflows from running concurrently (which could lead to duplicate uploads or quota exhaustion).</p>
+<p>Save this configuration into your repository at:
+<code>.github/workflows/youtube_pipeline.yml</code></p>
+<pre><code class="language-yaml">name: Autonomous Content Engine
+
+on:
+  schedule:
+    # Trigger runs every Monday, Wednesday, and Friday at 14:00 UTC (10:00 AM EST)
+    - cron: '0 14 * * 1,3,5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run generation pipeline without uploading to YouTube'
+        required: true
+        type: boolean
+        default: false
+      custom_topic:
+        description: 'Optional manual override for content niche topic'
+        required: false
+        type: string
+        default: ''
+
+# Prevent concurrent runs that could exceed API quotas
+concurrency:
+  group: production-youtube-pipeline
+  cancel-in-progress: false
+
+jobs:
+  generate-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache FFmpeg Static Binary
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/ffmpeg
+          key: ffmpeg-v6.1-linux-amd64
+
+      - name: Fetch and Install FFmpeg Static (On Cache Miss)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin
+          curl -sL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz | tar -xJ --strip-components=1 -C ~/.local/bin
+          chmod +x ~/.local/bin/ffmpeg
+          chmod +x ~/.local/bin/ffprobe
+
+      - name: Inject Custom Binary Path
+        run: echo &quot;$HOME/.local/bin&quot; &gt;&gt; $GITHUB_PATH
+
+      - name: Validate FFmpeg Operational State
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Set up Python 3.11 Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Install Python Package Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run OAuth Pre-Flight Verification
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python engine/youtube_auth.py
+
+      - name: Execute Content Production Pipeline
+        id: pipeline-run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          CUSTOM_TOPIC: ${{ inputs.custom_topic || '' }}
+        run: |
+          python engine/main_orchestrator.py
+
+      - name: Persist Execution Logs and Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: execution-artifacts-${{ github.run_id }}
+          path: |
+            output/run_report.json
+            output/*.log
+          retention-days: 14
+
+      - name: Notify Discord Channel On Failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          curl -H &quot;Content-Type: application/json&quot; \
+               -X POST \
+               -d &quot;{\&quot;content\&quot;: \&quot;🚨 **AUTONOMOUS ENGINE FAILURE**: Run ID #${{ github.run_id }} encountered a critical termination during execution. Check logs: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\&quot;}&quot; \
+               $DISCORD_WEBHOOK_URL
+</code></pre>
+<hr />
+<h2>8. Requirements Manifest</h2>
+<p>Pin all required dependencies in your repository's root <code>requirements.txt</code>. Version pinning prevents unexpected breaking changes across runner spin-ups.</p>
+<pre><code class="language-text"># requirements.txt
+anthropic==0.25.7
+google-api-python-client==2.128.0
+google-auth-httplib2==0.2.0
+google-auth-oauthlib==1.2.0
+requests==2.31.0
+pydantic==2.7.1
+ffmpeg-python==0.2.0
+</code></pre>
+<hr />
+<h2>9. API Quota Management &amp; Execution Budgets</h2>
+<p>YouTube Data API v3 enforces an operational quota ceiling of <strong>10,000 units per calendar day</strong> (resetting at midnight Pacific Time). Every API interaction incurs a cost against this budget.</p>
+<h3>Quota Ledger</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operation</th>
+<th style="text-align: left;">Method / Scope</th>
+<th style="text-align: left;">Cost (Units)</th>
+<th style="text-align: left;">Daily Execution Limit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Search Queries</strong></td>
+<td style="text-align: left;"><code>youtube.search().list</code></td>
+<td style="text-align: left;">100 units</td>
+<td style="text-align: left;">Max 100 searches / day</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Channel Status</strong></td>
+<td style="text-align: left;"><code>youtube.channels().list</code></td>
+<td style="text-align: left;">1 unit</td>
+<td style="text-align: left;">Practically unlimited</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Video Metadata Update</strong></td>
+<td style="text-align: left;"><code>youtube.videos().update</code></td>
+<td style="text-align: left;">50 units</td>
+<td style="text-align: left;">Max 200 updates / day</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Video Binary Upload</strong></td>
+<td style="text-align: left;"><code>youtube.videos().insert</code></td>
+<td style="text-align: left;"><strong>1,600 units</strong></td>
+<td style="text-align: left;"><strong>Max 6 uploads / day</strong></td>
+</tr>
+</tbody>
+</table>
+<h3>Quota Safety Protocol</h3>
+<p>Because standard video uploads cost 1,600 units each, running a scheduled workflow that attempts multiple uploads or issues unoptimized search queries can exhaust your daily allowance. Follow these rules to protect your quota:</p>
+<ol>
+<li><strong>Avoid In-Pipeline Search</strong>: Do not use <code>youtube.search().list</code> inside your scheduled workflow to gather research data. Offload niche/topic research to static seeds, web scrapers, RSS feeds, or Claude 3.5 Sonnet directly.</li>
+<li><strong>Handle Failure Gracefully</strong>: If an upload fails midway through an HTTP transfer, verify the upload state using <code>youtube.videos().list(mine=True)</code> before blindly retrying, or you will burn another 1,600 units on the re-upload attempt.</li>
+<li><strong>Isolate Test Runs</strong>: Use <code>dry_run: true</code> on manual dispatches. This executes script generation, voice synthesis, and FFmpeg assembly locally on the runner, but skips the final <code>videos().insert</code> call, consuming 0 API quota units.</li>
+</ol>
+<hr />
+<h2>10. Operational Setup Checklist</h2>
+<p>Complete the following validation steps before turning on automated cron triggers:</p>
+<ul>
+<li>[ ] <strong>GCP OAuth Consent App Set to "Production"</strong>: Ensures the <code>refresh_token</code> does not expire after 7 days.</li>
+<li>[ ] <strong>Scopes Verified</strong>: Only <code>youtube.upload</code> and <code>youtube.readonly</code> are declared.</li>
+<li>[ ] <strong>Local Bootstrap Completed</strong>: <code>bootstrap_token.py</code> executed, outputting valid <code>client_id</code>, <code>client_secret</code>, and <code>refresh_token</code>.</li>
+<li>[ ] <strong>GitHub Secrets Registered</strong>: All 7 required secrets set using <code>gh secret set</code> or via the web console.</li>
+<li>[ ] <strong>Local FFmpeg Pathing Tested</strong>: Workflow points to cached static paths (<code>~/.local/bin</code>) instead of depending on system-wide <code>apt</code> dependencies.</li>
+<li>[ ] <strong>Dry Run Validation</strong>: Trigger the workflow via the GitHub UI with <code>dry_run: true</code>. Verify that the pipeline compiles the media file and exits without API errors.</li>
+<li>[ ] <strong>Discord Failure Alert Tested</strong>: Intentionally run an invalid command or provide a mock webhook to confirm that failures are caught and sent to your monitoring channel.</li>
+</ul>
+</body>
+</html>

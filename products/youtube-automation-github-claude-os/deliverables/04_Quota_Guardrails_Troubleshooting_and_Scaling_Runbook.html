@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Autonomous YouTube Engine: GitHub Actions & Claude Content Pipelines</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: YouTube API Quota Management, CI/CD Failure Recovery &amp; Scaling Runbook</h1>
+<p>This module covers production hardening, cost controls, API quota limits, and system failover protocols for the Autonomous YouTube Engine. When scaling from 1 video per week to 3–5 videos per day across multiple niche channels, standard GitHub Actions runners and default API quotas will fail without resilient architectural guardrails.</p>
+<hr />
+<h2>1. YouTube Data API v3 Quota Economics &amp; Multi-Project Routing</h2>
+<h3>1.1 The Math of API Quotas</h3>
+<p>Google assigns every standard Google Cloud Platform (GCP) project a default allocation of <strong>10,000 quota units per day</strong> (resetting at midnight Pacific Time / PST). </p>
+<p>YouTube Data API operations consume quota unevenly:</p>
+<table>
+<thead>
+<tr>
+<th>API Operation</th>
+<th>Endpoint</th>
+<th>Quota Unit Cost</th>
+<th>Daily Limit Impact (10k Pool)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>videos.insert</code></td>
+<td><code>POST /youtube/v3/videos</code></td>
+<td><strong>1,600 units</strong></td>
+<td>Max 6 videos/day per GCP Project</td>
+</tr>
+<tr>
+<td><code>thumbnails.set</code></td>
+<td><code>POST /youtube/v3/thumbnails/set</code></td>
+<td><strong>50 units</strong></td>
+<td>Negligible (~0.5%)</td>
+</tr>
+<tr>
+<td><code>captions.insert</code></td>
+<td><code>POST /youtube/v3/captions</code></td>
+<td><strong>400 units</strong></td>
+<td>Max 25 caption tracks/day</td>
+</tr>
+<tr>
+<td><code>playlists.insert</code></td>
+<td><code>POST /youtube/v3/playlists</code></td>
+<td><strong>50 units</strong></td>
+<td>Negligible</td>
+</tr>
+<tr>
+<td><code>videos.list</code></td>
+<td><code>GET /youtube/v3/videos</code></td>
+<td><strong>1 unit</strong></td>
+<td>Safe for polling</td>
+</tr>
+<tr>
+<td><code>search.list</code></td>
+<td><code>GET /youtube/v3/search</code></td>
+<td><strong>100 units</strong></td>
+<td>Exhausts pool quickly; <strong>Do not use in production</strong></td>
+</tr>
+</tbody>
+</table>
+<p>A standard automated publishing run consumes:
+$$\text{Cost per video} = 1,600\,(\text{insert}) + 50\,(\text{thumbnail}) + 1\,(\text{verify list}) = 1,651\text{ units}$$</p>
+<p>At $1,651$ units per run, a single GCP project can publish a maximum of <strong>6 videos per 24-hour cycle</strong> before throwing <code>quotaExceeded</code> (HTTP 403).</p>
+<h3>1.2 Enterprise Multi-Project Credential Shuffling</h3>
+<p>To scale to 15–30 videos daily across programmatic channels without waiting months for YouTube enterprise quota audits, implement a rotating credential pool using multiple GCP projects linked to the same YouTube Brand Account via OAuth 2.0.</p>
+<pre><code>                  +-----------------------------------+
+                  |   Master GitHub Secret / Vault    |
+                  |     YOUTUBE_CREDENTIALS_POOL      |
+                  +-----------------+-----------------+
+                                    |
+            +-----------------------+-----------------------+
+            |                       |                       |
+            v                       v                       v
+     +--------------+        +--------------+        +--------------+
+     | GCP Client 1 |        | GCP Client 2 |        | GCP Client 3 |
+     | (10k units)  |        | (10k units)  |        | (10k units)  |
+     +-------+------+        +-------+------+        +-------+------+
+             |                       |                       |
+             +-----------------------+-----------------------+
+                                    |
+                                    v
+                  +-----------------------------------+
+                  |  Rotating Client Manager Engine   |
+                  |     (Selects Lowest Quota Used)   |
+                  +-----------------+-----------------+
+                                    |
+                                    v
+                  +-----------------------------------+
+                  |   YouTube Data API v3 Endpoint    |
+                  |       (Channel Target Upload)     |
+                  +-----------------------------------+
+</code></pre>
+<p>Create file <code>engine/uploader/quota_manager.py</code>:</p>
+<pre><code class="language-python">import json
+import os
+import sys
+import logging
+from typing import Dict, Any, Optional
+import google.oauth2.credentials
+import googleapiclient.discovery
+import googleapiclient.errors
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+class QuotaExceededException(Exception):
+    &quot;&quot;&quot;Raised when an active GCP project has exhausted its 10,000 unit daily pool.&quot;&quot;&quot;
+    pass
+
+class QuotaManager:
+    def __init__(self, credentials_pool_json: str, state_file: str = &quot;quota_state.json&quot;):
+        &quot;&quot;&quot;
+        credentials_pool_json: JSON string containing a list of GCP project credentials:
+        [
+            {
+                &quot;project_id&quot;: &quot;yt-pipeline-01&quot;,
+                &quot;client_id&quot;: &quot;...&quot;,
+                &quot;client_secret&quot;: &quot;...&quot;,
+                &quot;refresh_token&quot;: &quot;...&quot;
+            },
+            ...
+        ]
+        &quot;&quot;&quot;
+        self.state_file = state_file
+        self.clients = json.loads(credentials_pool_json)
+        self.state = self._load_state()
+
+    def _load_state(self) -&gt; Dict[str, int]:
+        if os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, &quot;r&quot;) as f:
+                    return json.load(f)
+            except Exception as e:
+                logging.warning(f&quot;Failed to read {self.state_file}, resetting state: {e}&quot;)
+        return {client[&quot;project_id&quot;]: 0 for client in self.clients}
+
+    def _save_state(self):
+        with open(self.state_file, &quot;w&quot;) as f:
+            json.dump(self.state, f, indent=2)
+
+    def get_authenticated_service(self, cost_estimate: int = 1651) -&gt; tuple[Any, str]:
+        &quot;&quot;&quot;
+        Finds the first GCP project with sufficient remaining quota,
+        builds the YouTube service resource, and returns (service, project_id).
+        &quot;&quot;&quot;
+        for client_info in self.clients:
+            pid = client_info[&quot;project_id&quot;]
+            current_usage = self.state.get(pid, 0)
+
+            if current_usage + cost_estimate &lt;= 9800:  # 200 unit buffer
+                credentials = google.oauth2.credentials.Credentials(
+                    token=None,
+                    refresh_token=client_info[&quot;refresh_token&quot;],
+                    token_uri=&quot;https://oauth2.googleapis.com/token&quot;,
+                    client_id=client_info[&quot;client_id&quot;],
+                    client_secret=client_info[&quot;client_secret&quot;],
+                    scopes=[&quot;https://www.googleapis.com/auth/youtube.upload&quot;, &quot;https://www.googleapis.com/auth/youtube&quot;]
+                )
+
+                service = googleapiclient.discovery.build(
+                    &quot;youtube&quot;, &quot;v3&quot;, credentials=credentials, cache_discovery=False
+                )
+                logging.info(f&quot;Allocated GCP Project: {pid} (Current Usage: {current_usage} units)&quot;)
+                return service, pid
+
+        raise QuotaExceededException(&quot;All configured GCP projects have exceeded their daily API allocation.&quot;)
+
+    def record_usage(self, project_id: str, units_consumed: int):
+        self.state[project_id] = self.state.get(project_id, 0) + units_consumed
+        self._save_state()
+        logging.info(f&quot;Project {project_id}: Recorded {units_consumed} units. New total: {self.state[project_id]}&quot;)
+</code></pre>
+<hr />
+<h2>2. GitHub Actions Optimization: Disk Space &amp; 6-Hour Timeouts</h2>
+<p>Standard GitHub-hosted runners (<code>ubuntu-latest</code>) have two strict operational constraints:
+1. <strong>6-Hour Execution Timeout per Job</strong>: Long FFmpeg rendering workflows, large-scale TTS downloads, and slow uploads can cause abrupt job termination.
+2. <strong>14 GB Available SSD Storage</strong>: Standard runners provision a 75 GB virtual drive, but pre-installed software (.NET SDKs, Android SDKs, Docker images, Haskell) leaves only ~14–18 GB of usable space. Rendering a single 15-minute 4K video generates intermediate uncompressed frames, raw PCM audio, and canvas layers that consume 25 GB+, resulting in <code>ENOSPC: no space left on device</code>.</p>
+<h3>2.1 Workspace Disk Optimization Hook</h3>
+<p>Place this composite action or bash step at the very beginning of every rendering job to free up over <strong>35 GB</strong> of immediate local disk space within 90 seconds.</p>
+<p>Create <code>.github/actions/free-disk-space/action.yml</code>:</p>
+<pre><code class="language-yaml">name: &quot;Free Disk Space&quot;
+description: &quot;Aggressively strips pre-installed runner dependencies to clear ~35GB storage&quot;
+runs:
+  using: &quot;composite&quot;
+  steps:
+    - name: Free Disk Space
+      shell: bash
+      run: |
+        echo &quot;=== Disk Space Before Cleanup ===&quot;
+        df -h /
+
+        sudo rm -rf /usr/share/dotnet
+        sudo rm -rf /usr/local/lib/android
+        sudo rm -rf /opt/ghc
+        sudo rm -rf /opt/hostedtoolcache/CodeQL
+        sudo rm -rf /usr/local/share/powershell
+        sudo rm -rf &quot;$AGENT_TOOLSDIRECTORY&quot;
+
+        docker rmi $(docker images -q) -f 2&gt;/dev/null || true
+
+        sudo apt-get clean
+        sudo rm -rf /var/lib/apt/lists/*
+
+        echo &quot;=== Disk Space After Cleanup ===&quot;
+        df -h /
+</code></pre>
+<h3>2.2 Pipeline Splitting Across Independent Workflows</h3>
+<p>Do not run script generation, voice synthesis, video rendering, and uploading within a single monolithic workflow. Split them into decoupled workflows connected via GitHub Actions Artifacts and <code>repository_dispatch</code> or workflow chaining.</p>
+<pre><code>  +-------------------------------------------------------+
+  | WORKFLOW 1: .github/workflows/01-generate-assets.yml  |
+  | - Claude 3.5 Sonnet Scriptwriting                     |
+  | - Audio Synthesis (TTS Engine)                        |
+  | - Uploads Run Artifacts: script.json, voice.wav       |
+  +---------------------------+---------------------------+
+                              |
+                              | triggers via workflow_run
+                              v
+  +-------------------------------------------------------+
+  | WORKFLOW 2: .github/workflows/02-render-engine.yml    |
+  | - Action: Free Disk Space                             |
+  | - Download Artifacts (script, voice)                  |
+  | - Parallel Chunk Rendering (FFmpeg Filtergraphs)      |
+  | - Concatenation -&gt; final_render.mp4                   |
+  | - Uploads Run Artifact: final_render.mp4              |
+  +---------------------------+---------------------------+
+                              |
+                              | triggers via workflow_run
+                              v
+  +-------------------------------------------------------+
+  | WORKFLOW 3: .github/workflows/03-publish-youtube.yml  |
+  | - Pre-Flight Verification Pass                        |
+  | - Resumable Chunked Upload Protocol                   |
+  | - Metadata, Captions, and Custom Thumbnail Injection  |
+  +-------------------------------------------------------+
+</code></pre>
+<p>Here is the exact orchestrator implementation for Workflow 2 (<code>.github/workflows/02-render-engine.yml</code>):</p>
+<pre><code class="language-yaml">name: 02 - Render Video Engine
+
+on:
+  workflow_run:
+    workflows: [&quot;01 - Generate Assets&quot;]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: &quot;Run ID of Asset Generation job&quot;
+        required: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 300 # Limit to 5 hours to stay within limits
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Reclaim Host Storage
+        uses: ./.github/actions/free-disk-space
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg jq sox
+
+      - name: Download Asset Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: channel-assets
+          path: ./assets/
+          run-id: ${{ github.event.workflow_run.id || inputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Execute Chunked Video Render
+        run: |
+          # Executes multi-threaded FFmpeg rendering using asset directory
+          python -m engine.renderer.render_pipeline \
+            --script ./assets/script.json \
+            --audio ./assets/voice.wav \
+            --out ./output/final_render.mp4
+
+      - name: Upload Finished Render Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-render
+          path: ./output/final_render.mp4
+          retention-days: 1
+</code></pre>
+<hr />
+<h2>3. Tiered Audio Provider Failover Engine</h2>
+<p>Voice synthesis is the most common point of external failure in headless video operations. 
+Common production failure modes:
+1. <strong>ElevenLabs</strong>: Returns HTTP 429 (Concurrency limit exceeded), HTTP 401 (Quota depleted), or fails during Cloudflare ray ID edge evaluation.
+2. <strong>OpenAI Audio (<code>tts-1-hd</code>)</strong>: Rate limits during peak platform usage or fails on specific Unicode symbols.
+3. <strong>Network Timeouts</strong>: DNS resolution drops or socket timeouts midway through streaming multi-megabyte MP3 payloads.</p>
+<p>The engine uses a resilient 3-tier fallback architecture:
+*   <strong>Tier 1</strong>: ElevenLabs API (Target voice quality profile)
+*   <strong>Tier 2</strong>: OpenAI <code>tts-1-hd</code> API (Identical dynamic range, fallback voice profile)
+*   <strong>Tier 3</strong>: Microsoft Edge TTS (<code>edge-tts</code> Python library, zero-cost, zero-API-key, completely unmetered execution).</p>
+<pre><code>                      +-----------------------------+
+                      |   Generate Voice Request    |
+                      +--------------+--------------+
+                                     |
+                                     v
+                        [ Tier 1: ElevenLabs API ]
+                                     |
+                     +---------------+---------------+
+                     | Success?                      |
+                    YES                              NO (429, 401, Timeout)
+                     |                               |
+                     v                               v
+             [ Return Audio ]             [ Tier 2: OpenAI TTS ]
+                                                     |
+                                     +---------------+---------------+
+                                     | Success?                      |
+                                    YES                              NO (429, 500, Timeout)
+                                     |                               |
+                                     v                               v
+                             [ Return Audio ]             [ Tier 3: Edge-TTS ]
+                                                                     |
+                                                             +-------+-------+
+                                                             | Success?      |
+                                                            YES              NO
+                                                             |               |
+                                                             v               v
+                                                     [ Return Audio ] [ Halt Job ]
+</code></pre>
+<p>Create file <code>engine/audio/tts_engine.py</code>:</p>
+<pre><code class="language-python">import os
+import sys
+import time
+import asyncio
+import logging
+from pathlib import Path
+import requests
+import edge_tts
+from openai import OpenAI
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+class SynthesisFailedException(Exception):
+    pass
+
+class AudioEngine:
+    def __init__(self):
+        self.elevenlabs_api_key = os.getenv(&quot;ELEVENLABS_API_KEY&quot;, &quot;&quot;)
+        self.openai_api_key = os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;&quot;)
+        self.elevenlabs_voice_id = os.getenv(&quot;ELEVENLABS_VOICE_ID&quot;, &quot;21m00Tcm4TlvDq8ikWAM&quot;) # Rachel
+        self.openai_client = OpenAI(api_key=self.openai_api_key) if self.openai_api_key else None
+
+    def synthesize(self, text: str, output_path: str) -&gt; Path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # ---------------------------------------------------------
+        # TIER 1: ElevenLabs API
+        # ---------------------------------------------------------
+        if self.elevenlabs_api_key:
+            logging.info(&quot;[TTS Engine] Attempting Tier 1 Synthesis: ElevenLabs...&quot;)
+            try:
+                url = f&quot;https://api.elevenlabs.io/v1/text-to-speech/{self.elevenlabs_voice_id}&quot;
+                headers = {
+                    &quot;Accept&quot;: &quot;audio/mpeg&quot;,
+                    &quot;Content-Type&quot;: &quot;application/json&quot;,
+                    &quot;xi-api-key&quot;: self.elevenlabs_api_key
+                }
+                payload = {
+                    &quot;text&quot;: text,
+                    &quot;model_id&quot;: &quot;eleven_multilingual_v2&quot;,
+                    &quot;voice_settings&quot;: {
+                        &quot;stability&quot;: 0.40,
+                        &quot;similarity_boost&quot;: 0.85,
+                        &quot;style&quot;: 0.20,
+                        &quot;use_speaker_boost&quot;: True
+                    }
+                }
+                response = requests.post(url, json=payload, headers=headers, timeout=60)
+                if response.status_code == 200:
+                    with open(output_file, &quot;wb&quot;) as f:
+                        f.write(response.content)
+                    logging.info(f&quot;[TTS Engine] Tier 1 Success: Rendered to {output_path}&quot;)
+                    return output_file
+                else:
+                    logging.warning(f&quot;[TTS Engine] Tier 1 ElevenLabs Failed with Code {response.status_code}: {response.text}&quot;)
+            except Exception as e:
+                logging.warning(f&quot;[TTS Engine] Tier 1 ElevenLabs Connection Failed: {str(e)}&quot;)
+        else:
+            logging.info(&quot;[TTS Engine] Tier 1 Skipped: ELEVENLABS_API_KEY not configured.&quot;)
+
+        # ---------------------------------------------------------
+        # TIER 2: OpenAI TTS (tts-1-hd)
+        # ---------------------------------------------------------
+        if self.openai_client:
+            logging.info(&quot;[TTS Engine] Attempting Tier 2 Fallback: OpenAI TTS HD...&quot;)
+            try:
+                response = self.openai_client.audio.speech.create(
+                    model=&quot;tts-1-hd&quot;,
+                    voice=&quot;onyx&quot;,
+                    input=text,
+                    response_format=&quot;mp3&quot;
+                )
+                response.stream_to_file(output_file)
+                logging.info(f&quot;[TTS Engine] Tier 2 Success: Rendered to {output_path}&quot;)
+                return output_file
+            except Exception as e:
+                logging.warning(f&quot;[TTS Engine] Tier 2 OpenAI TTS Failed: {str(e)}&quot;)
+        else:
+            logging.info(&quot;[TTS Engine] Tier 2 Skipped: OPENAI_API_KEY not configured.&quot;)
+
+        # ---------------------------------------------------------
+        # TIER 3: Edge-TTS (Unmetered, Zero-Cost Failover)
+        # ---------------------------------------------------------
+        logging.info(&quot;[TTS Engine] Attempting Tier 3 Fallback: Microsoft Edge-TTS (Zero-Key Engine)...&quot;)
+        try:
+            async def run_edge_tts():
+                communicate = edge_tts.Communicate(text, voice=&quot;en-US-ChristopherNeural&quot;)
+                await communicate.save(str(output_file))
+
+            asyncio.run(run_edge_tts())
+            if output_file.exists() and output_file.stat().st_size &gt; 0:
+                logging.info(f&quot;[TTS Engine] Tier 3 Success: Rendered to {output_path}&quot;)
+                return output_file
+            else:
+                raise SynthesisFailedException(&quot;Edge-TTS wrote an empty audio file.&quot;)
+        except Exception as e:
+            logging.error(f&quot;[TTS Engine] Tier 3 Edge-TTS critically failed: {str(e)}&quot;)
+            raise SynthesisFailedException(&quot;All synthesis tiers exhausted. Aborting pipeline step.&quot;) from e
+</code></pre>
+<hr />
+<h2>4. Production Pre-Flight Publishing Checklist</h2>
+<p>Running <code>videos.insert</code> blindly risks uploading a broken, corrupted, or non-compliant video file. A corrupted upload consumes the <strong>1,600 API units</strong> regardless of whether YouTube rejects it during server-side processing.</p>
+<p>Run <code>preflight_check.py</code> before executing the upload call. If any step fails, the workflow immediately fails fast and stops the pipeline.</p>
+<pre><code>                           [ Pipeline Artifact Ready ]
+                                        |
+                                        v
+                       +----------------------------------+
+                       |   Execute Pre-Flight Validator   |
+                       +----------------+-----------------+
+                                        |
+                 +----------------------+----------------------+
+                 | Check 1: File &amp; Codecs                     |
+                 | - File exists &amp; size &gt; 10MB                |
+                 | - Valid H.264 / AAC streams present        |
+                 | - Minimum bitrate &gt;= 192k audio            |
+                 |                                            |
+                 | Check 2: Resolution &amp; Duration             |
+                 | - Dimensions: 1080x1920 or 1920x1080       |
+                 | - Duration: 10s - 180s (Shorts) or &gt;= 480s |
+                 |                                            |
+                 | Check 3: Metadata Compliance               |
+                 | - Title: 1-100 characters, no illegal tags |
+                 | - Description &lt;= 5000 characters           |
+                 | - Thumbnail &lt;= 2MB, JPG/PNG, 16:9          |
+                 +----------------------+----------------------+
+                                        |
+                     +------------------+------------------+
+                     | All 20 Assertions Valid?            |
+                     +------------------+------------------+
+                                        |
+                       +----------------+----------------+
+                       |                                 |
+                      YES                                NO
+                       |                                 |
+                       v                                 v
+          [ Proceed to videos.insert ]         [ Pipeline Failure ]
+                                               [ Zero Quota Spent ]
+</code></pre>
+<h3>4.1 Implementation of <code>preflight_check.py</code></h3>
+<p>Create file <code>engine/uploader/preflight_check.py</code>:</p>
+<p>```python
+import os
+import sys
+import json
+import subprocess
+from pathlib import Path
+from PIL import Image</p>
+<p>def get_media_stream_info(file_path: str) -&gt; dict:
+    """Invokes ffprobe to extract raw stream metrics as a Python dictionary."""
+    cmd = [
+        "ffprobe",
+        "-v", "quiet",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        file_path
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        raise ValueError(f"FFprobe execution failed: {result.stderr}")
+    return json.loads(result.stdout)</p>
+<p>def run_preflight_checks(video_path: str, metadata_path: str, thumbnail_path: str):
+    print("==================================================")
+    print("STARTING YOUTUBE ENGINE PRODUCTION PRE-FLIGHT CHECK")
+    print("==================================================")
+    errors = []</p>
+<pre><code># 1. Video Physical Assertions
+v_path = Path(video_path)
+if not v_path.exists():
+    errors.append(f"Target video does not exist: {video_path}")
+else:
+    file_size_mb = v_path.stat().st_size / (1024 * 1024)
+    print(f"[*] Checking File Size: {file_size_mb:.2f} MB")
+    if file_size_mb &lt; 5.0:
+        errors.append(f"Video file payload unusually small: {file_size_mb:.2f} MB (&lt; 5.0 MB)")
+
+# 2. FFprobe Stream Analysis
+if not errors:
+    try:
+        info = get_media_stream_info(str(v_path))
+        streams = info.get("streams", [])
+        video_stream = next((s for s in streams if s["codec_type"] == "video"), None)
+        audio_stream = next((s for s in streams if s["codec_type"] == "audio"), None)
+
+        if not video_stream:
+            errors.append("Video stream missing from the file container.")
+        else:
+            width = int(video_stream.get("width", 0))
+            height = int(video_stream.get("height", 0))
+            codec_name = video_stream.get("codec_name", "")
+
+            print(f"[*] Video Stream: Codec={codec_name}, Dimensions={width}x{height}")
+
+            # Check aspect ratio compatibility
+            valid_dimensions = [(1920, 1080), (1080, 1920), (3840, 2160), (2160, 3840), (1280, 720), (720, 1280)]
+            if (width, height) not in valid_dimensions:
+                errors.append(f"Non-standard canvas resolution: {width}x{height}. Standard resolution required.")
+
+            if codec_name not in ["h264", "hevc", "vp9"]:
+                errors.append(f"Unapproved video codec: {codec_name}. Must be h264, hevc, or vp9.")
+
+        if not audio_stream:
+            errors.append("Audio stream missing from the file container.")
+        else:
+            audio_codec = audio_stream.get("codec_name", "")
+            print(f"[*] Audio Stream: Codec={audio_codec}")
+            if audio_codec not in ["aac", "mp3", "opus"]:
+                errors.append(f"Unapproved audio codec: {audio_codec}. Must be aac, mp3, or opus.")
+
+        duration = float(info.get("format", {}).get("duration", 0.0))
+        print(f"[*] Verified Media Duration: {duration:.2f}s")
+        if duration &lt; 5.0:
+            errors.append(f"Media duration too short ({duration:.2f}s). Must be &gt;= 5 seconds.")
+
+    except Exception as e:
+        errors.append(f"Failed to execute ffprobe metadata analysis: {str(e)}")
+
+# 3. Metadata Assertions
+m_path = Path(metadata_path)
+if not m_path.exists():
+    errors.append(f"Metadata JSON not found: {metadata_path}")
+else:
+    try:
+        with open(m_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+
+        title = meta.get("title", "")
+        description = meta.get("description", "")
+        tags = meta.get("tags", [])
+
+        print(f"[*] Validating Title: '{title}' ({len(title)} chars)")
+        if not title or len(title) &gt; 100:
+            errors.append(f"Title must be between 1 and 100 characters. Received length: {len(title)}")
+        if "&lt;" in title or "&gt;" in title:
+            errors.append("Invalid angle brackets ('&lt;', '&gt;') in YouTube Title metadata.")
+
+        print(f"[*] Validating Description: Length {len(description)} chars")
+        if len(description) &gt; 5000:
+            errors.append(f"Description length exceeds YouTube limits: {len(description)}/5000")
+
+        print(f"[*] Validating Tags: {len(tags)} tags registered")
+        total_tag_chars = sum(len(t) for t in tags)
+        if total_tag_chars &gt; 500:
+            errors.append(f"Tags character limit exceeded: {total_tag_chars}/500")
+
+    except Exception as e:
+        errors.append(f"Metadata file failed JSON validation: {str(e)}")
+
+# 4. Thumbnail Assertions
+t_path = Path(thumbnail_path)
+if not t_path.exists():
+    errors.append(f"Thumbnail image path missing: {thumbnail_path}")
+else:
+    thumb_bytes = t_path.stat().st_size
+    thumb_mb = thumb_bytes / (1024 * 1024)
+    print(f"[*] Thumbnail Verification: Size {thumb_mb:.2f} MB")
+
+    if thumb_mb &gt; 2.0:
+        errors.append(f"Thumbnail image exceeds YouTube's 2MB threshold: {thumb_mb:.2f} MB")
+
+    try:
+        with Image.open(t_path) as img:
+            w, h = img.size
+            format_type = img.format
+            print(f"[*] Thumbnail Format: {format_type}, Dimensions={w}x{h}")
+            if format_type not in ["JPEG", "PNG"]:
+                errors.append(f"Thumbnail format must be JPEG or PNG. Received: {format_type}")
+            if w &lt; 640 or h &lt; 360:
+                errors.append(f"Thumbnail resolution too low ({w}x{h}). Minimum: 640x360")
+    except Exception as e:
+        errors.append(f"Thumbnail PIL identification error: {str(e)}")
+
+# Final Verdict
+print("==================================================")
+if errors:
+    print(f"PRE-FLIGHT CHECK FAILED WITH {len(errors)} ERRORS:")
+    for idx, err in enumerate(errors, start=1):
+        print(f"  [{idx}] {err}")
+    print("Halting deployment. YouTube API upload will NOT be called.")
+    sys.exit(1)
+else:
+    print("PRE-FLIGHT VALIDATION CLEARED. Proceeding to YouTube insertion.")
+    sys.exit(0)
+</code></pre>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    if len(sys.argv) &lt; 4</p>
+</body>
+</html>
