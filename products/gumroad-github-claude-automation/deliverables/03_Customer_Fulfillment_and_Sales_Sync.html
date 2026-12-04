@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Autonomous Gumroad Storefront OS: Claude & GitHub Actions Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Webhook Event Routing, AI Support &amp; Analytics Pipelines</h1>
+<p>This module details the production infrastructure required to bridge Gumroad's transactional layer directly into a Git-backed operational ecosystem. By implementing this architecture, your storefront operates headlessly: every sale, refund, dispute, and support query triggers deterministic workflows that update your sales ledger, triage customer inquiries via Claude, and generate executive revenue dashboards without human intervention.</p>
+<hr />
+<h2>1. Webhook Ingestion &amp; Event Routing Architecture</h2>
+<p>Gumroad utilizes legacy <code>application/x-www-form-urlencoded</code> HTTP POST requests for its "Ping" (webhook) system. GitHub’s native repository dispatch endpoint expects <code>application/json</code> accompanied by a GitHub Personal Access Token (PAT). </p>
+<p>To bridge this securely and with zero cold-start latency, we deploy an intermediate Cloudflare Worker edge function. The worker validates the incoming Gumroad Ping, normalizes the URL-encoded payload into a clean JSON structure, and triggers a GitHub Actions <code>repository_dispatch</code> event.</p>
+<pre><code>┌─────────────────┐       POST (form-urlencoded)       ┌───────────────────────────┐
+│  Gumroad Ping   │ ─────────────────────────────────&gt; │ Cloudflare Worker (Edge)  │
+└─────────────────┘                                    └─────────────┬─────────────┘
+                                                                     │
+                                                   POST JSON         │ (repository_dispatch)
+                                                   Bearer Token      ▼
+                                                       ┌───────────────────────────┐
+                                                       │   GitHub Actions Engine   │
+                                                       └─────────────┬─────────────┘
+                                                                     │
+                         ┌───────────────────────────────────────────┴───────────────────────────────────────────┐
+                         ▼                                                                                       ▼
+           ┌───────────────────────────┐                                                           ┌───────────────────────────┐
+           │   Workflow 1: Sales Sync  │                                                           │ Workflow 2: AI Triage     │
+           │  - Appends to JSONL ledger│                                                           │ - Evaluates support email │
+           │  - Rebuilds DASHBOARD.md  │                                                           │ - Calls Claude 3.5 Sonnet │
+           │  - Commits directly to git│                                                           │ - Executes refund / reply │
+           └───────────────────────────┘                                                           └───────────────────────────┘
+</code></pre>
+<hr />
+<h2>2. Cloudflare Worker Webhook Adapter</h2>
+<p>Deploy this worker using the Cloudflare Workers CLI (<code>wrangler</code>) or directly paste it into the Cloudflare Dashboard Workers editor.</p>
+<h3>Worker Script (<code>worker.js</code>)</h3>
+<pre><code class="language-javascript">export default {
+  async fetch(request, env, ctx) {
+    // Only accept POST requests
+    if (request.method !== &quot;POST&quot;) {
+      return new Response(&quot;Method Not Allowed&quot;, { status: 405 });
+    }
+
+    try {
+      // Gumroad sends payload as application/x-www-form-urlencoded
+      const formData = await request.formData();
+      const payload = {};
+
+      for (const [key, value] of formData.entries()) {
+        payload[key] = value;
+      }
+
+      // Security Verification: Ensure the product_id or permalink matches our expected inventory
+      const incomingSellerId = payload.seller_id;
+      if (env.GUMROAD_SELLER_ID &amp;&amp; incomingSellerId !== env.GUMROAD_SELLER_ID) {
+        return new Response(&quot;Unauthorized Seller ID&quot;, { status: 403 });
+      }
+
+      // Determine Event Type
+      let eventType = &quot;gumroad_sale&quot;;
+      if (payload.refunded === &quot;true&quot; || payload.refunded === true) {
+        eventType = &quot;gumroad_refund&quot;;
+      } else if (payload.disputed === &quot;true&quot; || payload.disputed === true) {
+        eventType = &quot;gumroad_dispute&quot;;
+      }
+
+      // Map payload to clean GitHub Actions repository_dispatch structure
+      const dispatchPayload = {
+        event_type: eventType,
+        client_payload: {
+          sale_id: payload.sale_id,
+          order_number: payload.order_number,
+          product_id: payload.product_id,
+          product_name: payload.product_name,
+          permalink: payload.product_permalink,
+          email: payload.email,
+          price: parseInt(payload.price || &quot;0&quot;, 10),
+          currency: payload.currency || &quot;usd&quot;,
+          gumroad_fee: parseInt(payload.gumroad_fee || &quot;0&quot;, 10),
+          purchaser_id: payload.purchaser_id,
+          created_at: payload.created_at,
+          refunded: payload.refunded === &quot;true&quot; || payload.refunded === true,
+          disputed: payload.disputed === &quot;true&quot; || payload.disputed === true,
+          variants: payload.variants_and_quantity || &quot;&quot;,
+          custom_fields: payload.custom_fields || {}
+        }
+      };
+
+      // Dispatch directly to GitHub REST API
+      const githubResponse = await fetch(
+        `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/dispatches`,
+        {
+          method: &quot;POST&quot;,
+          headers: {
+            &quot;Accept&quot;: &quot;application/vnd.github.v3+json&quot;,
+            &quot;Authorization&quot;: `Bearer ${env.GITHUB_PAT}`,
+            &quot;User-Agent&quot;: &quot;Autonomous-Gumroad-Engine-Worker&quot;
+          },
+          body: JSON.stringify(dispatchPayload)
+        }
+      );
+
+      if (!githubResponse.ok) {
+        const errorText = await githubResponse.text();
+        return new Response(`GitHub Dispatch Failed: ${errorText}`, { status: 502 });
+      }
+
+      return new Response(&quot;Event Routed Successfully&quot;, { status: 200 });
+
+    } catch (error) {
+      return new Response(`Internal Error: ${error.message}`, { status: 500 });
+    }
+  }
+};
+</code></pre>
+<h3>Worker Configuration (<code>wrangler.toml</code>)</h3>
+<pre><code class="language-toml">name = &quot;gumroad-webhook-router&quot;
+main = &quot;worker.js&quot;
+compatibility_date = &quot;2024-01-01&quot;
+
+[vars]
+GITHUB_OWNER = &quot;your-github-username&quot;
+GITHUB_REPO = &quot;autonomous-gumroad-storefront&quot;
+
+# Secrets to be configured via `wrangler secret put`:
+# - GITHUB_PAT: Fine-grained token with &quot;Contents: Read &amp; Write&quot; and &quot;Metadata: Read-Only&quot;
+# - GUMROAD_SELLER_ID: Your unique Gumroad merchant string (found in Gumroad account settings)
+</code></pre>
+<hr />
+<h2>3. Real-Time GitHub Actions Event Router</h2>
+<p>This workflow intercepts the <code>repository_dispatch</code> event, records the transaction in an append-only Git-backed ledger, and immediately invokes Claude if customer triage is required.</p>
+<h3><code>.github/workflows/gumroad-event-router.yml</code></h3>
+<pre><code class="language-yaml">name: Gumroad Event Router
+
+on:
+  repository_dispatch:
+    types: [gumroad_sale, gumroad_refund, gumroad_dispute]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sales-ledger-writer
+  cancel-in-progress: false
+
+jobs:
+  sync-transaction:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+
+      - name: Append Transaction to Ledger
+        id: ledger
+        env:
+          EVENT_TYPE: ${{ github.event.action }}
+          SALE_PAYLOAD: ${{ toJson(github.event.client_payload) }}
+        run: |
+          python - &lt;&lt; 'EOF'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = json.loads(os.environ[&quot;SALE_PAYLOAD&quot;])
+          event_type = os.environ[&quot;EVENT_TYPE&quot;]
+
+          ledger_file = Path(&quot;data/sales_ledger.jsonl&quot;)
+          ledger_file.parent.mkdir(parents=True, exist_ok=True)
+
+          record = {
+              &quot;event_type&quot;: event_type,
+              &quot;sale_id&quot;: payload.get(&quot;sale_id&quot;),
+              &quot;order_number&quot;: payload.get(&quot;order_number&quot;),
+              &quot;product_id&quot;: payload.get(&quot;product_id&quot;),
+              &quot;product_name&quot;: payload.get(&quot;product_name&quot;),
+              &quot;email&quot;: payload.get(&quot;email&quot;),
+              &quot;price_cents&quot;: payload.get(&quot;price&quot;),
+              &quot;fee_cents&quot;: payload.get(&quot;gumroad_fee&quot;),
+              &quot;net_cents&quot;: payload.get(&quot;price&quot;, 0) - payload.get(&quot;gumroad_fee&quot;, 0),
+              &quot;currency&quot;: payload.get(&quot;currency&quot;),
+              &quot;timestamp&quot;: payload.get(&quot;created_at&quot;),
+              &quot;refunded&quot;: payload.get(&quot;refunded&quot;),
+              &quot;disputed&quot;: payload.get(&quot;disputed&quot;)
+          }
+
+          with open(ledger_file, &quot;a&quot;, encoding=&quot;utf-8&quot;) as f:
+              f.write(json.dumps(record) + &quot;\n&quot;)
+
+          print(&quot;Ledger entry appended successfully.&quot;)
+          EOF
+
+      - name: Commit Ledger Update
+        run: |
+          git config --global user.name &quot;Storefront Engine Bot&quot;
+          git config --global user.email &quot;bot@autonomous-storefront.local&quot;
+          git add data/sales_ledger.jsonl
+          git commit -m &quot;chore(ledger): record transaction ${{ github.event.client_payload.sale_id }} [skip ci]&quot; || echo &quot;No changes to commit&quot;
+          git push origin main
+
+  triage-dispute-or-refund:
+    if: github.event.action == 'gumroad_refund' || github.event.action == 'gumroad_dispute'
+    needs: sync-transaction
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+
+      - name: Install Anthropic Client
+        run: pip install anthropic requests
+
+      - name: Execute Claude Dispute Analysis
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EVENT_PAYLOAD: ${{ toJson(github.event.client_payload) }}
+          EVENT_TYPE: ${{ github.event.action }}
+        run: python scripts/triage_disputes.py
+</code></pre>
+<hr />
+<h2>4. Autonomous AI Customer Support &amp; Refund Triage Engine</h2>
+<p>Customer support requests, chargeback alerts, and refund demands must not sit in an email queue. The script below handles incoming queries via Claude 3.5 Sonnet. It evaluates whether an inquiry complies with the standard storefront refund policy and generates an automated triage decision along with a production-ready email draft.</p>
+<h3>Storefront Policy Definition</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Policy ID</th>
+<th style="text-align: left;">Condition</th>
+<th style="text-align: left;">Standard Window</th>
+<th style="text-align: left;">Action Taken</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>POL-DIGITAL-01</code></td>
+<td style="text-align: left;">Pure digital download (files accessed)</td>
+<td style="text-align: left;">14 Calendar Days</td>
+<td style="text-align: left;">Inspect file access logs; approve if non-delivered or access failure. Reject if delivered intact with download confirmation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>POL-CORRUPT-02</code></td>
+<td style="text-align: left;">Unusable archive / corrupted file</td>
+<td style="text-align: left;">Unlimited</td>
+<td style="text-align: left;">Instant replacement issuance; refund if second delivery fails.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>POL-ACCIDENTAL</code></td>
+<td style="text-align: left;">Duplicate order of identical product within 48h</td>
+<td style="text-align: left;">48 Hours</td>
+<td style="text-align: left;">Automatic refund of duplicate invoice without human intervention.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>POL-FRAUD-04</code></td>
+<td style="text-align: left;">Unauthorized payment claim / Dispute</td>
+<td style="text-align: left;">Immediate</td>
+<td style="text-align: left;">Direct response logging, product license deactivation via Gumroad API.</td>
+</tr>
+</tbody>
+</table>
+<h3>Support Triage Script (<code>scripts/triage_disputes.py</code>)</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+scripts/triage_disputes.py
+Production triage script for Gumroad events using Claude 3.5 Sonnet.
+&quot;&quot;&quot;
+
+import os
+import sys
+import json
+import requests
+import anthropic
+
+CLAUDE_SUPPORT_SYSTEM_PROMPT = &quot;&quot;&quot;
+You are the Chief Customer Operations Officer for an autonomous digital software and media company selling on Gumroad.
+Your role is to strictly and empathetically evaluate customer requests, dispute notifications, and refund alerts.
+
+You operate under the following Operational Directives:
+1. POL-DIGITAL-01: Digital products that are accessible and delivered are non-refundable unless technical non-viability is proven.
+2. POL-CORRUPT-02: Corrupted downloads receive an immediate direct asset link and instructions.
+3. POL-ACCIDENTAL: If an identical product was purchased twice within 48 hours by the same email address, approve immediate refund of the duplicate sale.
+4. Professional, concise, completely devoid of corporate fluff, highly respectful.
+
+Input Format:
+A JSON payload containing the event context, customer email, order details, and raw customer message.
+
+Output Requirement:
+Return ONLY a valid JSON object with the following schema:
+{
+  &quot;triage_verdict&quot;: &quot;APPROVE_REFUND&quot; | &quot;REJECT_REFUND&quot; | &quot;TECHNICAL_ASSISTANCE&quot; | &quot;ESCALATE_MANUAL&quot;,
+  &quot;policy_code&quot;: &quot;POL-DIGITAL-01&quot; | &quot;POL-CORRUPT-02&quot; | &quot;POL-ACCIDENTAL&quot; | &quot;POL-FRAUD-04&quot; | &quot;NONE&quot;,
+  &quot;confidence_score&quot;: 0.0 to 1.0,
+  &quot;internal_reasoning&quot;: &quot;Clear explanation of the verdict&quot;,
+  &quot;customer_reply_subject&quot;: &quot;Email Subject&quot;,
+  &quot;customer_reply_body&quot;: &quot;Full Markdown/Plaintext email response body ready to send.&quot;
+}
+&quot;&quot;&quot;
+
+def execute_gumroad_refund(sale_id: str, access_token: str) -&gt; bool:
+    &quot;&quot;&quot;Executes a direct refund against Gumroad's API.&quot;&quot;&quot;
+    url = f&quot;https://api.gumroad.com/v2/sales/{sale_id}/refund&quot;
+    headers = {&quot;Authorization&quot;: f&quot;Bearer {access_token}&quot;}
+    response = requests.post(url, headers=headers)
+    return response.status_code == 200
+
+def main():
+    api_key = os.environ.get(&quot;ANTHROPIC_API_KEY&quot;)
+    if not api_key:
+        print(&quot;CRITICAL: ANTHROPIC_API_KEY is not defined.&quot;)
+        sys.exit(1)
+
+    raw_event = os.environ.get(&quot;EVENT_PAYLOAD&quot;)
+    event_type = os.environ.get(&quot;EVENT_TYPE&quot;)
+
+    if not raw_event:
+        print(&quot;CRITICAL: No EVENT_PAYLOAD passed.&quot;)
+        sys.exit(1)
+
+    payload = json.loads(raw_event)
+    client = anthropic.Anthropic(api_key=api_key)
+
+    user_prompt = f&quot;&quot;&quot;
+    Event Type: {event_type}
+    Sale ID: {payload.get('sale_id')}
+    Customer Email: {payload.get('email')}
+    Product Name: {payload.get('product_name')}
+    Price: ${payload.get('price', 0) / 100:.2f}
+    Currency: {payload.get('currency')}
+    Timestamp: {payload.get('created_at')}
+
+    Evaluate the dispute/refund event and provide the structured verdict.
+    &quot;&quot;&quot;
+
+    message = client.messages.create(
+        model=&quot;claude-3-5-sonnet-20241022&quot;,
+        max_tokens=1500,
+        temperature=0.1,
+        system=CLAUDE_SUPPORT_SYSTEM_PROMPT,
+        messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user_prompt}]
+    )
+
+    response_text = message.content[0].text.strip()
+
+    try:
+        decision = json.loads(response_text)
+    except json.JSONDecodeError:
+        # Fallback extraction if wrapper formatting exists
+        start = response_text.find(&quot;{&quot;)
+        end = response_text.rfind(&quot;}&quot;) + 1
+        decision = json.loads(response_text[start:end])
+
+    print(&quot;Claude Triage Analysis Completed:&quot;)
+    print(json.dumps(decision, indent=2))
+
+    # Persist the triage event
+    log_path = f&quot;data/triage_log_{payload.get('sale_id', 'unknown')}.json&quot;
+    os.makedirs(&quot;data&quot;, exist_ok=True)
+    with open(log_path, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+        json.dump({&quot;raw_event&quot;: payload, &quot;analysis&quot;: decision}, f, indent=2)
+
+    # Automated execution if conditions are strictly met
+    if decision[&quot;triage_verdict&quot;] == &quot;APPROVE_REFUND&quot; and decision[&quot;confidence_score&quot;] &gt;= 0.95:
+        gumroad_token = os.environ.get(&quot;GUMROAD_ACCESS_TOKEN&quot;)
+        if gumroad_token and payload.get(&quot;sale_id&quot;):
+            success = execute_gumroad_refund(payload[&quot;sale_id&quot;], gumroad_token)
+            print(f&quot;Automated refund execution result: {success}&quot;)
+        else:
+            print(&quot;GUMROAD_ACCESS_TOKEN not present; automated refund skipped.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>5. Daily Autonomous Sales &amp; Revenue Markdown Dashboard</h2>
+<p>This workflow processes the raw sales ledger (<code>data/sales_ledger.jsonl</code>), aggregates business metrics, and rewrites the repository <code>DASHBOARD.md</code> daily at 00:00 UTC.</p>
+<h3>Analytics Pipeline Script (<code>scripts/generate_sales_dashboard.py</code>)</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+scripts/generate_sales_dashboard.py
+Parses data/sales_ledger.jsonl and outputs a comprehensive DASHBOARD.md
+&quot;&quot;&quot;
+
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+from collections import defaultdict
+
+LEDGER_FILE = Path(&quot;data/sales_ledger.jsonl&quot;)
+OUTPUT_DASHBOARD = Path(&quot;DASHBOARD.md&quot;)
+
+def load_ledger():
+    if not LEDGER_FILE.exists():
+        return []
+    records = []
+    with open(LEDGER_FILE, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                records.append(json.loads(line))
+    return records
+
+def build_dashboard():
+    records = load_ledger()
+    now_utc = datetime.now(timezone.utc).strftime(&quot;%Y-%m-%d %H:%M:%S UTC&quot;)
+
+    # Metrics containers
+    gross_volume_cents = 0
+    fees_cents = 0
+    net_volume_cents = 0
+    total_sales_count = 0
+    total_refunds_count = 0
+    total_disputes_count = 0
+    refunded_volume_cents = 0
+
+    product_breakdown = defaultdict(lambda: {
+        &quot;sales_count&quot;: 0,
+        &quot;refund_count&quot;: 0,
+        &quot;gross_cents&quot;: 0,
+        &quot;net_cents&quot;: 0
+    })
+
+    recent_transactions = []
+
+    for r in records:
+        event = r.get(&quot;event_type&quot;)
+        prod = r.get(&quot;product_name&quot;, &quot;Unknown Product&quot;)
+        price = r.get(&quot;price_cents&quot;, 0)
+        fee = r.get(&quot;fee_cents&quot;, 0)
+        net = r.get(&quot;net_cents&quot;, 0)
+
+        if event == &quot;gumroad_sale&quot;:
+            total_sales_count += 1
+            gross_volume_cents += price
+            fees_cents += fee
+            net_volume_cents += net
+            product_breakdown[prod][&quot;sales_count&quot;] += 1
+            product_breakdown[prod][&quot;gross_cents&quot;] += price
+            product_breakdown[prod][&quot;net_cents&quot;] += net
+        elif event == &quot;gumroad_refund&quot;:
+            total_refunds_count += 1
+            refunded_volume_cents += price
+            net_volume_cents -= net
+            product_breakdown[prod][&quot;refund_count&quot;] += 1
+            product_breakdown[prod][&quot;gross_cents&quot;] -= price
+            product_breakdown[prod][&quot;net_cents&quot;] -= net
+        elif event == &quot;gumroad_dispute&quot;:
+            total_disputes_count += 1
+
+        recent_transactions.append({
+            &quot;timestamp&quot;: r.get(&quot;timestamp&quot;, &quot;N/A&quot;),
+            &quot;event&quot;: event,
+            &quot;product&quot;: prod,
+            &quot;email&quot;: r.get(&quot;email&quot;, &quot;redacted&quot;),
+            &quot;amount&quot;: f&quot;${price / 100:.2f}&quot;
+        })
+
+    # Keep only the last 15 transactions
+    recent_transactions = recent_transactions[-15:]
+    recent_transactions.reverse()
+
+    # Calculations
+    refund_rate = (total_refunds_count / total_sales_count * 100) if total_sales_count &gt; 0 else 0.0
+    avg_order_value = (gross_volume_cents / total_sales_count / 100) if total_sales_count &gt; 0 else 0.0
+
+    md = []
+    md.append(&quot;# Storefront Operational Sales Dashboard&quot;)
+    md.append(f&quot;**Last Sync Engine Run:** `{now_utc}`\n&quot;)
+    md.append(&quot;---&quot;)
+    md.append(&quot;## Executive KPI Summary\n&quot;)
+    md.append(&quot;| Metric | Value |&quot;)
+    md.append(&quot;| :--- | :--- |&quot;)
+    md.append(f&quot;| **Gross Revenue** | `${gross_volume_cents / 100:,.2f}` |&quot;)
+    md.append(f&quot;| **Platform Fees** | `${fees_cents / 100:,.2f}` |&quot;)
+    md.append(f&quot;| **Net Revenue** | `${net_volume_cents / 100:,.2f}` |&quot;)
+    md.append(f&quot;| **Gross Sales Count** | `{total_sales_count}` |&quot;)
+    md.append(f&quot;| **Refunds Count** | `{total_refunds_count}` |&quot;)
+    md.append(f&quot;| **Disputes Count** | `{total_disputes_count}` |&quot;)
+    md.append(f&quot;| **Net Refund Rate** | `{refund_rate:.2f}%` |&quot;)
+    md.append(f&quot;| **Average Order Value (AOV)** | `${avg_order_value:.2f}` |\n&quot;)
+
+    md.append(&quot;## Product Performance Breakdown\n&quot;)
+    md.append(&quot;| Product Name | Completed Sales | Refunds | Net Revenue | Gross Revenue |&quot;)
+    md.append(&quot;| :--- | :--- | :--- | :--- | :--- |&quot;)
+    for prod, data in sorted(product_breakdown.items(), key=lambda x: x[1]['gross_cents'], reverse=True):
+        md.append(
+            f&quot;| **{prod}** | `{data['sales_count']}` | `{data['refund_count']}` | &quot;
+            f&quot;`${data['net_cents'] / 100:,.2f}` | `${data['gross_cents'] / 100:,.2f}` |&quot;
+        )
+    md.append(&quot;\n&quot;)
+
+    md.append(&quot;## Recent Activity Ledger (Last 15 Events)\n&quot;)
+    md.append(&quot;| Timestamp | Event Type | Product | Customer | Value |&quot;)
+    md.append(&quot;| :--- | :--- | :--- | :--- | :--- |&quot;)
+    for tx in recent_transactions:
+        # Obfuscate customer email for data protection
+        parts = tx[&quot;email&quot;].split(&quot;@&quot;)
+        if len(parts) == 2:
+            obfuscated = f&quot;{parts[0][:2]}***@{parts[1]}&quot;
+        else:
+            obfuscated = &quot;anonymized&quot;
+
+        md.append(f&quot;| `{tx['timestamp']}` | `{tx['event']}` | {tx['product']} | `{obfuscated}` | `{tx['amount']}` |&quot;)
+
+    md.append(&quot;\n---\n*Dashboard auto-generated by GitHub Actions Engine via Claude OS.*&quot;)
+
+    with open(OUTPUT_DASHBOARD, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+        f.write(&quot;\n&quot;.join(md))
+        f.write(&quot;\n&quot;)
+
+    print(&quot;DASHBOARD.md successfully generated.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    build_dashboard()
+</code></pre>
+<h3>Analytics Cron Workflow (<code>.github/workflows/daily-analytics.yml</code>)</h3>
+<pre><code class="language-yaml">name: Autonomous Daily Analytics Engine
+
+on:
+  schedule:
+    # Executes daily at 00:00 UTC
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate-dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+
+      - name: Run Dashboard Generator
+        run: python scripts/generate_sales_dashboard.py
+
+      - name: Commit Dashboard Update
+        run: |
+          git config --global user.name &quot;Autonomous Analytics Engine&quot;
+          git config --global user.email &quot;analytics@autonomous-storefront.local&quot;
+          git add DASHBOARD.md
+          git commit -m &quot;docs(analytics): refresh executive dashboard [skip ci]&quot; || echo &quot;No changes to commit&quot;
+          git push origin main
+</code></pre>
+<hr />
+<h2>6. End-to-End Implementation Checklist</h2>
+<p>Execute this checklist step-by-step to activate the complete webhook routing, support triage, and analytics pipeline.</p>
+<p>```
+[ ] Step 1: Initialize Cloudflare Worker
+    [ ] Run: npm create cloudflare@latest gumroad-webhook-router -- --type hello-world
+    [ ] Paste the provided worker.js code into the Worker src/index.js
+    [ ] Define worker secrets using Wrangler:
+        $ wrangler secret put GITHUB_PAT
+        $ wrangler secret put GUMROAD_SELLER_ID
+    [ ] Deploy worker:
+        $ wrangler deploy
+    [ ] Note public Worker URL: https://gumroad-webhook-router.<subdomain>.workers.dev</p>
+<p>[ ] Step 2: Configure Gumroad Ping Endpoint
+    [ ] Navigate to Gumroad Dashboard -&gt; Settings -&gt; Advanced -&gt; Developer
+    [ ] Locate the "Ping" section
+    [ ] Input Worker URL: https://gumroad-webhook-router.<subdomain>.workers.dev
+    [ ] Click "Send test ping" and verify HTTP 200 return code</p>
+<p>[ ] Step 3: Configure GitHub Repository Secrets
+    [ ] Navigate to Repository -&gt; Settings -&gt; Secrets and variables -&gt; Actions
+    [ ] Add Secret: ANTHROPIC_API_KEY (Your Claude 3.5 Sonnet API key)
+    [ ] Add Secret: GUMROAD_ACCESS_TOKEN (Gumroad API OAuth/Personal token for automated refunds)</p>
+<p>[ ] Step 4: Deploy Pipeline Scripts
+    [ ] Save Workflow 1 to: .github/workflows/gumroad-event-router.yml
+    [ ] Save Workflow 2 to: .github/workflows/daily-analytics.yml
+    [ ] Save Triage Engine to: scripts/triage_disputes.py
+    [ ] Save Dashboard Generator to: scripts/generate_sales_dashboard.py
+    [ ] Ensure directory data/ exists with an initial empty file: data/sales_ledger.jsonl
+    [ ] Commit and push to main branch</p>
+<p>[ ] Step 5: End-to-End Verification
+    [ ] Fire a mock repository_dispatch event using GitHub CLI:
+        $ gh api repos/:owner/:repo/dispatches \
+            -F event_type='gumroad_sale' \
+            -F client_payload[sale_id]='test_sale_123' \
+            -F client_payload[price]=2900 \
+            -F client_payload[gumroad_fee]=290 \
+            -F client_payload[product_name]='The Autonomous Storefront OS' \
+            -F client_payload[email]='test_buyer@domain.com'
+    [ ] Confirm that the "Gumroad Event Router" Action triggered and finished with status SUCCESS
+    [ ] Verify data/sales_ledger.jsonl contains the new sale record
+    [ ] Manually trigger the "Autonomous Daily Analytics Engine" workflow
+    [ ] Verify DASHBOARD.md is compiled and rendered cleanly on GitHub repository root</p>
+</body>
+</html>
