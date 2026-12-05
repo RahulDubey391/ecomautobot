@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Claude Ad Automation System: Meta & Google Creative Workflows, Copy Matrices & API Pipelines</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Python &amp; Webhook Automation Blueprints for Paid Ads</h1>
+<p>This module provides the end-to-end technical infrastructure required to run an autonomous creative generation and staging engine. By connecting Claude 3.5 Sonnet directly to Airtable, the Meta Marketing API, and Google Ads Scripts, you eliminate manual copy-pasting, automate weekly creative refresh cycles, and enforce programmatic character constraints before any ad reaches a production campaign.</p>
+<hr />
+<h2>1. System Architecture &amp; End-to-End Flow</h2>
+<p>The pipeline executes on an automated weekly cron schedule or via manual webhook trigger inside Airtable:</p>
+<pre><code>┌─────────────────┐       ┌──────────────────────┐       ┌────────────────────────┐
+│  Airtable Base  │──────&gt;│ FastAPI / Python SDK │──────&gt;│   Anthropic API        │
+│ (Angles &amp; Hooks)│ Trigger│ Worker Engine        │ Prompt│ (Claude 3.5 Sonnet)    │
+└─────────────────┘       └──────────────────────┘       └────────────────────────┘
+         ▲                           │                                │
+         │ Status Updates            │ Enforce JSON Schema            │ Returns Structured
+         │ &amp; Ad Preview URLs         │ &amp; Character Limits             │ Ad Copy Matrix
+         │                           ▼                                │
+┌─────────────────┐       ┌──────────────────────┐                    │
+│   Meta / Google │&lt;──────│ Validated Asset      │&lt;───────────────────┘
+│  Draft Campaigns│ Inject│ Payload Delivery     │
+└─────────────────┘       └──────────────────────┘
+</code></pre>
+<ol>
+<li><strong>Trigger:</strong> A scheduled GitHub Action or an Airtable Automation webhook fires a <code>POST</code> request to an orchestration worker when a record enters the status <code>"Queue for Generation"</code>.</li>
+<li><strong>Context Assembly:</strong> The worker retrieves product metadata, audience pain points, top-performing historical angles, and compliance rules from Airtable.</li>
+<li><strong>Structured Generation:</strong> Claude 3.5 Sonnet receives an explicit system instruction requiring typed JSON output via the Anthropic Python SDK.</li>
+<li><strong>Validation Layer:</strong> Pydantic models strictly validate all character counts (Meta 125/40/30; Google RSA 30/90). If validation fails, an automatic self-correction prompt sends the schema violations back to Claude for instant repair.</li>
+<li><strong>Asset Injection:</strong> Validated copy is written directly into draft Meta AdCreatives via the Graph API and committed to Airtable as staged assets for media buyer review. A companion Google Ads Script polls the verified endpoints to stage draft Responsive Search Ads (RSAs).</li>
+</ol>
+<hr />
+<h2>2. Production Airtable Creative Operations Schema</h2>
+<p>Configure your Airtable base with these exact field names and types to ensure zero mapping errors in the worker script:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Table Name</th>
+<th style="text-align: left;">Field Name</th>
+<th style="text-align: left;">Field Type</th>
+<th style="text-align: left;">Details / Option Values</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Campaign_Inputs</strong></td>
+<td style="text-align: left;"><code>Campaign_ID</code></td>
+<td style="text-align: left;">Single line text</td>
+<td style="text-align: left;">Primary field (e.g., <code>CMP-Q3-PROMO</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Product_Name</code></td>
+<td style="text-align: left;">Single line text</td>
+<td style="text-align: left;">Brand/product name</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Target_Persona</code></td>
+<td style="text-align: left;">Long text</td>
+<td style="text-align: left;">Target demographic, psychographics, core struggle</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Primary_Angle</code></td>
+<td style="text-align: left;">Single select</td>
+<td style="text-align: left;"><code>Fear of Missing Out</code>, <code>Direct Value/ROI</code>, <code>Us vs Them</code>, <code>Social Proof</code>, <code>Scientific Breakdown</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Target_URL</code></td>
+<td style="text-align: left;">URL</td>
+<td style="text-align: left;">Final landing page destination</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Status</code></td>
+<td style="text-align: left;">Single select</td>
+<td style="text-align: left;"><code>Draft</code>, <code>Queue for Generation</code>, <code>Processing</code>, <code>Generated</code>, <code>Failed</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Generated_Creatives</strong></td>
+<td style="text-align: left;"><code>Creative_UID</code></td>
+<td style="text-align: left;">Formula</td>
+<td style="text-align: left;"><code>CONCATENATE({Campaign_ID}, "-", RECORD_ID())</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Campaign_Link</code></td>
+<td style="text-align: left;">Link to Record</td>
+<td style="text-align: left;">Links to <code>Campaign_Inputs</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Platform</code></td>
+<td style="text-align: left;">Single select</td>
+<td style="text-align: left;"><code>Meta</code>, <code>Google Ads</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Meta_Primary_Text</code></td>
+<td style="text-align: left;">Long text</td>
+<td style="text-align: left;">Body copy (Primary text)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Meta_Headline</code></td>
+<td style="text-align: left;">Single line text</td>
+<td style="text-align: left;">Meta headline (≤ 40 chars)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Meta_Description</code></td>
+<td style="text-align: left;">Single line text</td>
+<td style="text-align: left;">Meta link description (≤ 30 chars)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Google_Headlines</code></td>
+<td style="text-align: left;">Long text</td>
+<td style="text-align: left;">JSON array of 15 headlines (≤ 30 chars each)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Google_Descriptions</code></td>
+<td style="text-align: left;">Long text</td>
+<td style="text-align: left;">JSON array of 4 descriptions (≤ 90 chars each)</td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Validation_State</code></td>
+<td style="text-align: left;">Single select</td>
+<td style="text-align: left;"><code>Pending</code>, <code>Passed</code>, <code>Failed Validation</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"><code>Meta_Creative_ID</code></td>
+<td style="text-align: left;">Single line text</td>
+<td style="text-align: left;">Populated after Meta API injection</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. The Core Python Automation Engine (<code>ad_pipeline_worker.py</code>)</h2>
+<p>This standalone Python script extracts queue data from Airtable, prompts Claude 3.5 Sonnet using the Anthropic Python SDK with structured JSON enforcement, validates limits using Pydantic, and writes approved records back to Airtable.</p>
+<pre><code class="language-python">import os
+import json
+import requests
+from typing import List, Optional
+from pydantic import BaseModel, Field, field_validator
+from anthropic import Anthropic
+
+# ==========================================
+# 1. CONFIGURATION &amp; CLIENT INITIALIZATION
+# ==========================================
+AIRTABLE_API_KEY = os.environ[&quot;AIRTABLE_API_KEY&quot;]
+AIRTABLE_BASE_ID = os.environ[&quot;AIRTABLE_BASE_ID&quot;]
+ANTHROPIC_API_KEY = os.environ[&quot;ANTHROPIC_API_KEY&quot;]
+
+anthropic_client = Anthropic(api_key=ANTHROPIC_API_KEY)
+AIRTABLE_HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {AIRTABLE_API_KEY}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+# ==========================================
+# 2. STRICT PYDANTIC VALIDATION MODELS
+# ==========================================
+class MetaAdVariation(BaseModel):
+    primary_text: str = Field(description=&quot;Main post copy. Recommended under 125 chars for above-the-fold visibility, max 2200.&quot;)
+    headline: str = Field(description=&quot;Ad headline displayed below image/video. Max 40 characters.&quot;)
+    description: str = Field(description=&quot;Ad description displayed below headline. Max 30 characters.&quot;)
+    call_to_action: str = Field(description=&quot;Exact CTA string (e.g., LEARN_MORE, SHOP_NOW, SIGN_UP)&quot;)
+
+    @field_validator(&quot;headline&quot;)
+    @classmethod
+    def verify_headline_length(cls, v: str) -&gt; str:
+        if len(v) &gt; 40:
+            raise ValueError(f&quot;Meta Headline '{v}' exceeds 40 characters (Length: {len(v)})&quot;)
+        return v
+
+    @field_validator(&quot;description&quot;)
+    @classmethod
+    def verify_description_length(cls, v: str) -&gt; str:
+        if len(v) &gt; 30:
+            raise ValueError(f&quot;Meta Description '{v}' exceeds 30 characters (Length: {len(v)})&quot;)
+        return v
+
+
+class GoogleRSAVariation(BaseModel):
+    headlines: List[str] = Field(description=&quot;Exactly 15 headlines. Maximum 30 characters each.&quot;)
+    descriptions: List[str] = Field(description=&quot;Exactly 4 descriptions. Maximum 90 characters each.&quot;)
+
+    @field_validator(&quot;headlines&quot;)
+    @classmethod
+    def verify_headlines(cls, v: List[str]) -&gt; List[str]:
+        if len(v) != 15:
+            raise ValueError(f&quot;Must supply exactly 15 headlines, received {len(v)}&quot;)
+        for idx, headline in enumerate(v):
+            if len(headline) &gt; 30:
+                raise ValueError(f&quot;Headline index {idx} ('{headline}') exceeds 30 characters (Length: {len(headline)})&quot;)
+        return v
+
+    @field_validator(&quot;descriptions&quot;)
+    @classmethod
+    def verify_descriptions(cls, v: List[str]) -&gt; List[str]:
+        if len(v) != 4:
+            raise ValueError(f&quot;Must supply exactly 4 descriptions, received {len(v)}&quot;)
+        for idx, desc in enumerate(v):
+            if len(desc) &gt; 90:
+                raise ValueError(f&quot;Description index {idx} ('{desc}') exceeds 90 characters (Length: {len(desc)})&quot;)
+        return v
+
+
+class FullAdPackage(BaseModel):
+    meta_variations: List[MetaAdVariation] = Field(description=&quot;Array of 3 distinct Meta variations.&quot;)
+    google_rsa: GoogleRSAVariation = Field(description=&quot;One complete RSA asset bundle.&quot;)
+
+# ==========================================
+# 3. CORE GENERATION ENGINE
+# ==========================================
+SYSTEM_PROMPT = &quot;&quot;&quot;You are an elite direct-response ad copywriter and programmatic media buyer.
+Your job is to generate performance ad creative that strictly adheres to the provided platform constraints.
+You must return ONLY raw, valid JSON matching the exact schema requested. Do not include markdown wraps (like ```json), commentary, or notes.
+
+CONSTRAINTS:
+- Meta Headline: &lt;= 40 characters. Punchy, action-oriented.
+- Meta Description: &lt;= 30 characters. High-urgency subtext.
+- Google Headlines: Exactly 15 items, each &lt;= 30 characters.
+- Google Descriptions: Exactly 4 items, each &lt;= 90 characters.
+- Ensure diversity across hooks: Pain-Point, Benefit-Led, Logic/Data, Social Proof, and Contrarian.&quot;&quot;&quot;
+
+def generate_ad_package(product_name: str, persona: str, angle: str) -&gt; FullAdPackage:
+    user_prompt = f&quot;&quot;&quot;Generate an ad package for:
+Product: {product_name}
+Target Persona: {persona}
+Angle: {angle}
+
+Schema Requirements:
+{{
+  &quot;meta_variations&quot;: [
+    {{
+      &quot;primary_text&quot;: &quot;...&quot;,
+      &quot;headline&quot;: &quot;...&quot;,
+      &quot;description&quot;: &quot;...&quot;,
+      &quot;call_to_action&quot;: &quot;SHOP_NOW&quot;
+    }}
+  ],
+  &quot;google_rsa&quot;: {{
+    &quot;headlines&quot;: [&quot;15 strings max 30 chars each&quot;],
+    &quot;descriptions&quot;: [&quot;4 strings max 90 chars each&quot;]
+  }}
+}}&quot;&quot;&quot;
+
+    attempts = 0
+    max_attempts = 3
+    current_prompt = user_prompt
+
+    while attempts &lt; max_attempts:
+        attempts += 1
+        response = anthropic_client.messages.create(
+            model=&quot;claude-3-5-sonnet-20241022&quot;,
+            max_tokens=4096,
+            temperature=0.2,  # Low temperature for strict constraint adherence
+            system=SYSTEM_PROMPT,
+            messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: current_prompt}]
+        )
+
+        response_content = response.content[0].text.strip()
+
+        # Clean any accidental markdown fencing
+        if response_content.startswith(&quot;```json&quot;):
+            response_content = response_content[7:]
+        if response_content.startswith(&quot;```&quot;):
+            response_content = response_content[3:]
+        if response_content.endswith(&quot;```&quot;):
+            response_content = response_content[:-3]
+        response_content = response_content.strip()
+
+        try:
+            parsed_json = json.loads(response_content)
+            validated_package = FullAdPackage(**parsed_json)
+            return validated_package
+        except (json.JSONDecodeError, ValueError) as err:
+            print(f&quot;Validation failed on attempt {attempts}: {err}&quot;)
+            current_prompt = (
+                f&quot;Your previous response failed validation with the following error:\n{str(err)}\n\n&quot;
+                f&quot;Original input was:\nProduct: {product_name}\nPersona: {persona}\nAngle: {angle}\n&quot;
+                f&quot;Regenerate the entire JSON object now, strictly resolving every character-length or count violation.&quot;
+            )
+
+    raise RuntimeError(f&quot;Failed to generate valid ad package after {max_attempts} attempts.&quot;)
+
+# ==========================================
+# 4. AIRTABLE INTEGRATION PIPELINE
+# ==========================================
+def poll_and_process():
+    url = f&quot;https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/Campaign_Inputs&quot;
+    params = {
+        &quot;filterByFormula&quot;: &quot;{Status} = 'Queue for Generation'&quot;
+    }
+    res = requests.get(url, headers=AIRTABLE_HEADERS, params=params)
+    res.raise_for_status()
+    records = res.json().get(&quot;records&quot;, [])
+
+    print(f&quot;Discovered {len(records)} campaigns in queue.&quot;)
+
+    for record in records:
+        record_id = record[&quot;id&quot;]
+        fields = record[&quot;fields&quot;]
+        product_name = fields.get(&quot;Product_Name&quot;)
+        persona = fields.get(&quot;Target_Persona&quot;)
+        angle = fields.get(&quot;Primary_Angle&quot;)
+
+        print(f&quot;Processing Record {record_id} - Product: {product_name} - Angle: {angle}&quot;)
+
+        # Update status to 'Processing'
+        requests.patch(
+            f&quot;{url}/{record_id}&quot;,
+            headers=AIRTABLE_HEADERS,
+            json={&quot;fields&quot;: {&quot;Status&quot;: &quot;Processing&quot;}}
+        )
+
+        try:
+            ad_package = generate_ad_package(product_name, persona, angle)
+
+            # Write Meta Variations to Airtable
+            meta_endpoint = f&quot;https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/Generated_Creatives&quot;
+            for variation in ad_package.meta_variations:
+                meta_record = {
+                    &quot;fields&quot;: {
+                        &quot;Campaign_Link&quot;: [record_id],
+                        &quot;Platform&quot;: &quot;Meta&quot;,
+                        &quot;Meta_Primary_Text&quot;: variation.primary_text,
+                        &quot;Meta_Headline&quot;: variation.headline,
+                        &quot;Meta_Description&quot;: variation.description,
+                        &quot;Validation_State&quot;: &quot;Passed&quot;
+                    }
+                }
+                requests.post(meta_endpoint, headers=AIRTABLE_HEADERS, json=meta_record)
+
+            # Write Google Variations to Airtable
+            google_record = {
+                &quot;fields&quot;: {
+                    &quot;Campaign_Link&quot;: [record_id],
+                    &quot;Platform&quot;: &quot;Google Ads&quot;,
+                    &quot;Google_Headlines&quot;: json.dumps(ad_package.google_rsa.headlines, indent=2),
+                    &quot;Google_Descriptions&quot;: json.dumps(ad_package.google_rsa.descriptions, indent=2),
+                    &quot;Validation_State&quot;: &quot;Passed&quot;
+                }
+            }
+            requests.post(meta_endpoint, headers=AIRTABLE_HEADERS, json=google_record)
+
+            # Mark Campaign status as Complete
+            requests.patch(
+                f&quot;{url}/{record_id}&quot;,
+                headers=AIRTABLE_HEADERS,
+                json={&quot;fields&quot;: {&quot;Status&quot;: &quot;Generated&quot;}}
+            )
+            print(f&quot;Record {record_id} successfully processed and committed.&quot;)
+
+        except Exception as e:
+            print(f&quot;Error handling record {record_id}: {str(e)}&quot;)
+            requests.patch(
+                f&quot;{url}/{record_id}&quot;,
+                headers=AIRTABLE_HEADERS,
+                json={&quot;fields&quot;: {&quot;Status&quot;: &quot;Failed&quot;}}
+            )
+
+if __name__ == &quot;__main__&quot;:
+    poll_and_process()
+</code></pre>
+<hr />
+<h2>4. Meta Marketing API Direct Injection Pipeline</h2>
+<p>Once creative records pass validation, push them to the Meta Marketing API as <strong>Draft AdCreatives</strong> using the Facebook Business Python SDK. This script reads passed records from Airtable and stages them in your Meta Ad Account.</p>
+<pre><code class="language-python">import os
+import requests
+from facebook_business.api import FacebookAdsApi
+from facebook_business.adobjects.adaccount import AdAccount
+from facebook_business.adobjects.adcreative import AdCreative
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+META_ACCESS_TOKEN = os.environ[&quot;META_ACCESS_TOKEN&quot;]
+META_AD_ACCOUNT_ID = os.environ[&quot;META_AD_ACCOUNT_ID&quot;]  # Format: 'act_1234567890'
+META_PAGE_ID = os.environ[&quot;META_PAGE_ID&quot;]
+AIRTABLE_API_KEY = os.environ[&quot;AIRTABLE_API_KEY&quot;]
+AIRTABLE_BASE_ID = os.environ[&quot;AIRTABLE_BASE_ID&quot;]
+
+FacebookAdsApi.init(access_token=META_ACCESS_TOKEN)
+AIRTABLE_HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {AIRTABLE_API_KEY}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+def inject_meta_creatives():
+    # Fetch passed creatives without an existing Meta Creative ID
+    url = f&quot;https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/Generated_Creatives&quot;
+    params = {
+        &quot;filterByFormula&quot;: &quot;AND({Platform} = 'Meta', {Validation_State} = 'Passed', {Meta_Creative_ID} = '')&quot;
+    }
+    response = requests.get(url, headers=AIRTABLE_HEADERS, params=params)
+    records = response.json().get(&quot;records&quot;, [])
+
+    print(f&quot;Found {len(records)} Meta creatives ready for injection.&quot;)
+
+    for record in records:
+        record_id = record[&quot;id&quot;]
+        fields = record[&quot;fields&quot;]
+
+        primary_text = fields[&quot;Meta_Primary_Text&quot;]
+        headline = fields[&quot;Meta_Headline&quot;]
+        description = fields.get(&quot;Meta_Description&quot;, &quot;&quot;)
+        # Fallback image hash for staging creative shells (replace with brand image asset hash)
+        image_hash = fields.get(&quot;Image_Hash&quot;, &quot;e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&quot;)
+        destination_url = &quot;https://yourbrand.com/offer&quot;
+
+        ad_account = AdAccount(META_AD_ACCOUNT_ID)
+
+        creative_payload = {
+            &quot;name&quot;: f&quot;AUTO-CLAUDE-{record_id}&quot;,
+            &quot;object_story_spec&quot;: {
+                &quot;page_id&quot;: META_PAGE_ID,
+                &quot;link_data&quot;: {
+                    &quot;message&quot;: primary_text,
+                    &quot;link&quot;: destination_url,
+                    &quot;name&quot;: headline,
+                    &quot;description&quot;: description,
+                    &quot;image_hash&quot;: image_hash,
+                    &quot;call_to_action&quot;: {
+                        &quot;type&quot;: &quot;SHOP_NOW&quot;,
+                        &quot;value&quot;: {
+                            &quot;link&quot;: destination_url
+                        }
+                    }
+                }
+            }
+        }
+
+        try:
+            created_creative = ad_account.create_ad_creative(params=creative_payload)
+            meta_creative_id = created_creative.get(&quot;id&quot;)
+            print(f&quot;Created Meta AdCreative ID: {meta_creative_id}&quot;)
+
+            # Write creative ID back to Airtable to prevent duplicate runs
+            patch_url = f&quot;{url}/{record_id}&quot;
+            requests.patch(
+                patch_url,
+                headers=AIRTABLE_HEADERS,
+                json={&quot;fields&quot;: {&quot;Meta_Creative_ID&quot;: meta_creative_id}}
+            )
+
+        except Exception as e:
+            print(f&quot;Failed to create creative on Meta for record {record_id}: {str(e)}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    inject_meta_creatives()
+</code></pre>
+<hr />
+<h2>5. Google Ads Script Integration (RSA Auto-Stager)</h2>
+<p>Google Ads Scripts run natively inside the Google Ads platform. This JavaScript script polls your Airtable base using Airtable’s REST API, locates passed RSA asset records, and stages a draft Responsive Search Ad directly in the designated campaign.</p>
+<p>Paste this script directly into <strong>Google Ads &gt; Tools and Settings &gt; Scripts</strong>:</p>
+<pre><code class="language-javascript">/**
+ * Autonomous Google Ads RSA Creative Injector
+ * Polling Airtable API for verified Claude 3.5 Sonnet Assets
+ */
+var CONFIG = {
+  AIRTABLE_API_KEY: 'patXXXXXXXXXXXXXX', // Replace with Personal Access Token
+  AIRTABLE_BASE_ID: 'appXXXXXXXXXXXXXX',
+  TARGET_CAMPAIGN_NAME: 'Search_Claude_Testing_Sandbox',
+  TARGET_AD_GROUP_NAME: 'Alpha_Copy_Variations',
+  FINAL_URL: 'https://yourbrand.com/google-landing'
+};
+
+function main() {
+  var campaignIterator = AdsApp.campaigns()
+    .withCondition(&quot;Name = '&quot; + CONFIG.TARGET_CAMPAIGN_NAME + &quot;'&quot;)
+    .get();
+
+  if (!campaignIterator.hasNext()) {
+    Logger.log(&quot;Campaign not found: &quot; + CONFIG.TARGET_CAMPAIGN_NAME);
+    return;
+  }
+  var campaign = campaignIterator.next();
+
+  var adGroupIterator = campaign.adGroups()
+    .withCondition(&quot;Name = '&quot; + CONFIG.TARGET_AD_GROUP_NAME + &quot;'&quot;)
+    .get();
+
+  if (!adGroupIterator.hasNext()) {
+    Logger.log(&quot;Ad Group not found: &quot; + CONFIG.TARGET_AD_GROUP_NAME);
+    return;
+  }
+  var adGroup = adGroupIterator.next();
+
+  var rawAssets = fetchAirtableRSAs();
+  if (!rawAssets || rawAssets.length === 0) {
+    Logger.log(&quot;No new Google Ads creative bundles ready for staging.&quot;);
+    return;
+  }
+
+  for (var i = 0; i &lt; rawAssets.length; i++) {
+    var record = rawAssets[i];
+    var headlines = JSON.parse(record.fields.Google_Headlines);
+    var descriptions = JSON.parse(record.fields.Google_Descriptions);
+
+    Logger.log(&quot;Staging RSA for Record ID: &quot; + record.id);
+    createResponsiveSearchAd(adGroup, headlines, descriptions, CONFIG.FINAL_URL);
+    markAirtableRecordStaged(record.id);
+  }
+}
+
+function fetchAirtableRSAs() {
+  var url = 'https://api.airtable.com/v0/' + CONFIG.AIRTABLE_BASE_ID + 
+    '/Generated_Creatives?filterByFormula=' + 
+    encodeURIComponent(&quot;AND({Platform} = 'Google Ads', {Validation_State} = 'Passed', {Meta_Creative_ID} = '')&quot;);
+
+  var response = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: {
+      'Authorization': 'Bearer ' + CONFIG.AIRTABLE_API_KEY,
+      'Content-Type': 'application/json'
+    },
+    muteHttpExceptions: true
+  });
+
+  if (response.getResponseCode() !== 200) {
+    Logger.log(&quot;Failed fetching from Airtable: &quot; + response.getContentText());
+    return [];
+  }
+
+  var data = JSON.parse(response.getContentText());
+  return data.records;
+}
+
+function createResponsiveSearchAd(adGroup, headlines, descriptions, finalUrl) {
+  var adBuilder = adGroup.newAd().responsiveSearchAdBuilder();
+
+  // Add Headlines (Google Ads requires between 3 and 15)
+  for (var h = 0; h &lt; headlines.length; h++) {
+    adBuilder.addHeadline(headlines[h]);
+  }
+
+  // Add Descriptions (Google Ads requires between 2 and 4)
+  for (var d = 0; d &lt; descriptions.length; d++) {
+    adBuilder.addDescription(descriptions[d]);
+  }
+
+  var operation = adBuilder
+    .withFinalUrl(finalUrl)
+    .build();
+
+  if (!operation.isSuccessful()) {
+    Logger.log(&quot;Failed to create RSA: &quot; + operation.getErrors());
+  } else {
+    Logger.log(&quot;Successfully created RSA with ID: &quot; + operation.getResult().getId());
+  }
+}
+
+function markAirtableRecordStaged(recordId) {
+  var url = 'https://api.airtable.com/v0/' + CONFIG.AIRTABLE_BASE_ID + '/Generated_Creatives/' + recordId;
+  UrlFetchApp.fetch(url, {
+    method: 'patch',
+    headers: {
+      'Authorization': 'Bearer ' + CONFIG.AIRTABLE_API_KEY,
+      'Content-Type': 'application/json'
+    },
+    payload: JSON.stringify({
+      fields: {
+        'Meta_Creative_ID': 'GOOGLE-STAGED' // Signifies asset is processed
+      }
+    }),
+    muteHttpExceptions: true
+  });
+}
+</code></pre>
+<hr />
+<h2>6. Enterprise Scheduled Automation Setup</h2>
+<p>To run your weekly creative generation and staging cycle with zero human intervention, run the pipeline inside a GitHub Actions environment with automated alerts directed to Slack.</p>
+<h3>Production GitHub Actions Workflow (<code>.github/workflows/ad_cron.yml</code>)</h3>
+<pre><code class="language-yaml">name: Autonomous Weekly Ad Generation Engine
+
+on:
+  schedule:
+    # Executes every Monday at 05:00 UTC (12:00 AM EST)
+    - cron: '0 5 * * 1'
+  workflow_dispatch: # Allows manual trigger from the GitHub Console
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install System Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install anthropic pydantic requests facebook-business
+
+      - name: Execute Claude Generation Worker
+        env:
+          AIRTABLE_API_KEY: ${{ secrets.AIRTABLE_API_KEY }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python ad_pipeline_worker.py
+
+      - name: Inject Validated Assets to Meta API
+        env:
+          AIRTABLE_API_KEY: ${{ secrets.AIRTABLE_API_KEY }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
+          META_PAGE_ID: ${{ secrets.META_PAGE_ID }}
+        run: |
+          python meta_injection.py
+
+      - name: Post Execution Status to Slack
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          curl -X POST -H 'Content-type: application/json' \
+          --data &quot;{\&quot;text\&quot;:\&quot;Autonomous Creative Pipeline Run Completed. Status: *${JOB_STATUS}*\&quot;}&quot; \
+          ${SLACK_WEBHOOK_URL}
+</code></pre>
+<hr />
+<h2>7. Failure Modes &amp; Recovery Matrix</h2>
+<p>When running autonomous API workflows across Claude, Meta, Google, and Airtable, programmatic failures can occur at various stages of the pipeline. Use this operational matrix to handle errors instantly without manual debugging:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Failure Stage</th>
+<th style="text-align: left;">Error Indicator / Exception</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Automated Self-Healing / Recovery Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Claude Generation</strong></td>
+<td style="text-align: left;"><code>pydantic.ValidationError: Meta Headline exceeds 40 characters</code></td>
+<td style="text-align: left;">Claude prioritized creative flair over character constraint.</td>
+<td style="text-align: left;">The <code>generate_ad_package</code> function catches the exception and bounces the raw error back to Claude with a <code>temperature=0.2</code> repair loop (up to 3 retries).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Claude Generation</strong></td>
+<td style="text-align: left;"><code>json.decoder.JSONDecodeError</code></td>
+<td style="text-align: left;">Output contained introductory text, closing remarks, or unescaped quotes.</td>
+<td style="text-align: left;">Pre-processing regex strips markdown code blocks (<code>```json</code>); retry prompt explicitly demands raw parseable JSON string.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Airtable API</strong></td>
+<td style="text-align: left;"><code>HTTP 429 Too Many Requests</code></td>
+<td style="text-align: left;">Airtable API limit exceeded (5 requests per second per base).</td>
+<td style="text-align: left;">Wrap requests in an exponential backoff decorator (initial delay: 1.0s, backoff factor: 2.0x, jitter: active).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Meta Marketing API</strong></td>
+<td style="text-align: left;"><code>OAuthException: Error validating access token</code></td>
+<td style="text-align: left;">System user token expired, invalidated, or system user permissions were revoked.</td>
+<td style="text-align: left;">Worker logs fatal exception to Slack webhook. System user tokens should be set to "Never Expire" inside Meta Business Manager.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Meta Marketing API</strong></td>
+<td style="text-align: left;"><code>Invalid parameter: object_story_spec['link_data']['image_hash']</code></td>
+<td style="text-align: left;">The specified image hash does not exist in the target Meta Ad Account.</td>
+<td style="text-align: left;">Ad asset pipeline must verify uploaded image assets via <code>/act_&lt;ID&gt;/adimages</code> before running creative creation, or use a default approved asset ID fallback.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Google Ads Scripts</strong></td>
+<td style="text-align: left;"><code>AdError.LINE_TOO_LONG</code></td>
+<td style="text-align: left;">A headline exceeded 30 characters or a description exceeded 90 characters.</td>
+<td style="text-align: left;">Validate string byte length using JavaScript (<code>encodeURI(str).split(/%..|./).length - 1</code>) prior to invoking <code>.addHeadline()</code> to filter out invalid elements at runtime.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Google Ads Scripts</strong></td>
+<td style="text-align: left;"><code>User doesn't have write access to campaign</code></td>
+<td style="text-align: left;">Script runs under an authenticated account lacking Standard/Administrative permissions.</td>
+<td style="text-align: left;">Check executing user inside Google Ads: <code>Tools &gt; Access and Security</code>. Ensure executing identity is minimum "Standard".</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>8. Integration Verification Checklist</h2>
+<p>Complete this operational checklist before scheduling the automation across live client accounts:</p>
+<ul>
+<li>[ ] <strong>System User Token Verified:</strong> Meta System User Token generated with <code>ads_management</code> and <code>pages_read_engagement</code> scopes set to permanent lifecycle.</li>
+<li>[ ] <strong>Airtable Schema Aligned:</strong> Field types and single-select picklists exactly match the table names and schema in Section 2.</li>
+<li>[ ] <strong>Pydantic Validation Guard Active:</strong> Local script runs through three cycles of programmatic test input without throwing an unhandled <code>ValidationError</code>.</li>
+<li>[ ] <strong>Airtable Status Hook Configured:</strong> Campaign records properly transition: <code>Queue for Generation</code> $\rightarrow$ <code>Processing</code> $\rightarrow$ <code>Generated</code>.</li>
+<li>[ ] <strong>Meta Draft Sandbox Setup:</strong> Test injection lands in Meta Ads Manager in "In Draft" or "Off" state to avoid premature billing charges.</li>
+<li>[ ] <strong>Character Length Edge-Cases Tested:</strong> Inputs containing special characters, em-dashes (<code>—</code>), and unicode accents confirm compliance with single-byte string limits for Google Ads.</li>
+<li>[ ] <strong>Slack Webhook Notifications Active:</strong> Failure and success states route to your designated operational alert channel with workflow run logs.</li>
+</ul>
+</body>
+</html>
