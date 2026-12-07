@@ -3,11 +3,13 @@ import json
 import sys
 from pathlib import Path
 from .auto_pipeline import (
+    publish_bluesky_post_for_slug,
     publish_devto_post_for_slug,
     publish_product_by_slug,
     publish_x_post_for_slug,
     run_autonomous_cycle,
 )
+from .bluesky_client import BlueskyAPIError
 from .config import is_auto_publish_enabled, ENV_PATH
 from .devto_client import DevToAPIError
 from .gemini_generator import GeminiGeneratorError
@@ -107,6 +109,11 @@ def cmd_publish_x(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_publish_bluesky(args: argparse.Namespace) -> None:
+    result = publish_bluesky_post_for_slug(slug=args.slug, live=not args.dry_run)
+    print(json.dumps(result, indent=2))
+
+
 def cmd_auto_run(args: argparse.Namespace) -> None:
     should_publish = args.live or is_auto_publish_enabled()
     categories = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
@@ -156,6 +163,10 @@ def main() -> None:
     p_x.add_argument("--slug", required=True, help="Product slug inside products/")
     p_x.add_argument("--dry-run", action="store_true", help="Generate dist/x_post.txt without posting to X")
 
+    p_bsky = sub.add_parser("publish-bluesky", help="Generate and publish a Bluesky post for a product")
+    p_bsky.add_argument("--slug", required=True, help="Product slug inside products/")
+    p_bsky.add_argument("--dry-run", action="store_true", help="Generate dist/bluesky_post.txt without posting")
+
     p_auto = sub.add_parser(
         "auto-run",
         help="Autonomous end-to-end run: scan trends -> Gemini ideate & author -> render cover/thumbnail -> publish",
@@ -186,9 +197,11 @@ def main() -> None:
             cmd_publish_devto(args)
         elif args.command == "publish-x":
             cmd_publish_x(args)
+        elif args.command == "publish-bluesky":
+            cmd_publish_bluesky(args)
         elif args.command == "auto-run":
             cmd_auto_run(args)
-    except (GumroadAPIError, GeminiGeneratorError, DevToAPIError, XAPIError) as exc:
+    except (GumroadAPIError, GeminiGeneratorError, DevToAPIError, XAPIError, BlueskyAPIError) as exc:
         print(json.dumps({"status": "error", "message": str(exc)}, indent=2), file=sys.stderr)
         sys.exit(1)
 

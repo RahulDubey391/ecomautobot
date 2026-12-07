@@ -370,5 +370,49 @@ Requirements:
             tweet = f"{without_url[:max_prefix].rstrip()} {buy_url}"
         return tweet
 
+    def generate_bluesky_post(
+        self,
+        blueprint: Dict[str, Any],
+        buy_url: str,
+    ) -> str:
+        """Generate an informational, eye-catching <= 285 char Bluesky post (no ad framing, no price)."""
+        system_instruction = (
+            "You are a senior engineer sharing crisp, eye-catching technical insights on Bluesky. "
+            "Do NOT write ads or sales copy. Lead with a genuinely useful engineering fact, pitfall, or "
+            "2-3 mini bullet tips that make developers stop scrolling, then naturally bridge to the resource link "
+            "and 2-3 hashtags. NEVER mention any price, dollar amount, '$', or 'free'/'paid'/'buy'. "
+            "STRICT LIMIT: Total post MUST be 285 characters or fewer (including the URL and hashtags)."
+        )
+
+        prompt = f"""Write a single informational Bluesky post (MAX 285 characters total) inspired by this topic:
+
+Topic: {blueprint.get('name', '')}
+Core Insight / Context: {blueprint.get('custom_summary', '')}
+Link: {buy_url}
+Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
+
+Requirements:
+- Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
+- Naturally lure the reader to the link at the end (e.g., "Full blueprints & templates:") followed by {buy_url}
+- Include 2-3 relevant hashtags (e.g. #AI #DataEngineering #DevTools).
+- Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
+- MUST be <= 285 characters total. Return ONLY the raw post text, no quotes or markdown fences.
+"""
+        raw = self._call_gemini(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            response_mime_type="text/plain",
+            temperature=0.75,
+        )
+        post_text = raw.strip().strip('"').strip("'")
+        if buy_url not in post_text:
+            post_text = f"{post_text[:220].rstrip()} {buy_url}"
+        if len(post_text) > 300:
+            without_url = post_text.replace(buy_url, "").strip()
+            max_prefix = 300 - len(buy_url) - 1
+            post_text = f"{without_url[:max_prefix].rstrip()} {buy_url}"
+        return post_text
+
+
 
 

@@ -2,7 +2,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List
-from .config import PRODUCTS_DIR, get_devto_api_key, get_settings, get_x_credentials
+from .bluesky_client import BlueskyAPIError, BlueskyClient
+from .config import PRODUCTS_DIR, get_bluesky_credentials, get_devto_api_key, get_settings, get_x_credentials
 from .devto_client import DevToAPIError, DevToClient, sanitize_devto_tags
 from .gemini_generator import GeminiContentGenerator
 from .gumroad_client import GumroadAPIError, GumroadClient
@@ -157,6 +158,14 @@ def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
         except Exception as exc:
             x_result = {"status": "error", "error": str(exc)}
 
+    # 6. Generate (and optionally publish) Bluesky post with resource link
+    bluesky_result: Dict[str, Any] = {"status": "skipped"}
+    if manifest.get("gumroad_short_url") and not manifest.get("bluesky_post_url"):
+        try:
+            bluesky_result = publish_bluesky_post_for_slug(slug=slug, live=live)
+        except Exception as exc:
+            bluesky_result = {"status": "error", "error": str(exc)}
+
     return {
         "status": "published" if manifest["published"] else "draft_synced",
         "slug": slug,
@@ -174,6 +183,7 @@ def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
         "publish_warning": publish_warning,
         "devto": devto_result,
         "x": x_result,
+        "bluesky": bluesky_result,
     }
 
 
@@ -293,6 +303,52 @@ def publish_x_post_for_slug(slug: str, live: bool = True) -> Dict[str, Any]:
         "x_post_url": posted.get("url"),
         "text": tweet_text,
         "x_post_path": str(x_post_path),
+    }
+
+
+def publish_bluesky_post_for_slug(slug: str, live: bool = True) -> Dict[str, Any]:
+    """Generate a Gemini-authored Bluesky post with resource link & tags, save to dist/, and post if configured."""
+    builder = ProductBuilder()
+    prod_dir = builder.get_product_dir(slug)
+    manifest_path = prod_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    buy_url = manifest.get("gumroad_short_url")
+    if not buy_url:
+        raise GumroadAPIError(f"Product '{slug}' has no gumroad_short_url yet. Publish to Gumroad first.")
+
+    gemini = GeminiContentGenerator()
+    post_text = gemini.generate_bluesky_post(blueprint=manifest, buy_url=buy_url)
+
+    dist_dir = prod_dir / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    bsky_post_path = dist_dir / "bluesky_post.txt"
+    bsky_post_path.write_text(post_text + "\n", encoding="utf-8")
+
+    creds = get_bluesky_credentials()
+    missing_keys = [k for k, v in creds.items() if not v]
+    if missing_keys or not live:
+        return {
+            "status": "generated_only",
+            "reason": (
+                f"Missing Bluesky credentials ({', '.join(missing_keys)}) or live=False; saved locally to dist/bluesky_post.txt"
+            ),
+            "bluesky_post_path": str(bsky_post_path),
+            "text": post_text,
+        }
+
+    bsky = BlueskyClient()
+    posted = bsky.post(post_text)
+    manifest["bluesky_post_uri"] = posted.get("uri")
+    manifest["bluesky_post_url"] = posted.get("url")
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "status": "published",
+        "bluesky_post_uri": posted.get("uri"),
+        "bluesky_post_url": posted.get("url"),
+        "text": post_text,
+        "bluesky_post_path": str(bsky_post_path),
     }
 
 

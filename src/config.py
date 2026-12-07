@@ -28,6 +28,8 @@ KEY_ALIASES = {
     "CONSUMER_KEY_SECRET": "X_API_KEY_SECRET",
     "ACCESS_TOKEN": "X_ACCESS_TOKEN",
     "ACCESS_TOKEN_SECRET": "X_ACCESS_TOKEN_SECRET",
+    "BLUESKY HANDLE": "BLUESKY_HANDLE",
+    "BLUESKY APP PASSWORD": "BLUESKY_APP_PASSWORD",
 }
 
 
@@ -105,6 +107,14 @@ def get_x_credentials() -> dict:
         "access_token": (os.getenv("X_ACCESS_TOKEN", "") or os.getenv("ACCESS_TOKEN", "")).strip(),
         "access_token_secret": (os.getenv("X_ACCESS_TOKEN_SECRET", "") or os.getenv("ACCESS_TOKEN_SECRET", "")).strip(),
     }
+
+
+def get_bluesky_credentials() -> dict:
+    return {
+        "handle": os.getenv("BLUESKY_HANDLE", "").strip().lstrip("@"),
+        "app_password": os.getenv("BLUESKY_APP_PASSWORD", "").strip(),
+    }
+
 
 
 
