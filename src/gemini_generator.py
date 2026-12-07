@@ -314,7 +314,7 @@ Return a single JSON object with these exact keys:
 Strict Rules:
 - Do NOT mention any price, dollar amount, '$', or 'free'/'paid' anywhere in the title or body.
 - Exactly 4 tags.
-- Lowercase alphanumeric ONLY (no spaces, no hyphens, no #). Pick high-reach Dev.to tags like: ai, programming, webdev, typescript, python, productivity, devops, tutorial, opensource, saas, nextjs, automation.
+- Lowercase alphanumeric ONLY (no spaces, no hyphens, no #). Always prioritize the highest-traffic, trending Dev.to tags matching the topic, such as: ai, programming, webdev, productivity, devops, typescript, python, dataengineering, opensource, tutorial, saas, machinelearning.
 """
         raw = self._call_gemini(
             prompt=prompt,
@@ -351,9 +351,9 @@ Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
 Requirements:
 - Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
 - Naturally lure the reader to the link at the end (e.g., "Full architecture & templates:" or "Deep dive + ready-to-use blueprints:") followed by {buy_url}
-- Include 2-3 relevant hashtags (e.g. #TypeScript #AI #DevTools).
+- Include 3-4 of the most common, trending, high-reach hashtags mixing broad discovery tags (e.g. #AI, #Tech, #BuildInPublic, #IndieHackers, #DataEngineering) with niche tags (e.g. #AIAgents, #AgenticAI, #DataLakehouse, #CursorAI).
 - Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
-- MUST be <= 270 characters total. Return ONLY the raw tweet text, no quotes or markdown fences.
+- MUST be <= 275 characters total. Return ONLY the raw tweet text, no quotes or markdown fences.
 """
         raw = self._call_gemini(
             prompt=prompt,
@@ -394,9 +394,9 @@ Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
 Requirements:
 - Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
 - Naturally lure the reader to the link at the end (e.g., "Full blueprints & templates:") followed by {buy_url}
-- Include 2-3 relevant hashtags (e.g. #AI #DataEngineering #DevTools).
+- Include 3-4 of the most common, trending, high-reach hashtags mixing broad discovery tags (e.g. #AI, #Tech, #BuildInPublic, #OpenSource, #DataEngineering) with niche tags (e.g. #AIAgents, #AgenticAI, #DataLakehouse, #DevTools).
 - Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
-- MUST be <= 285 characters total. Return ONLY the raw post text, no quotes or markdown fences.
+- MUST be <= 295 characters total. Return ONLY the raw post text, no quotes or markdown fences.
 """
         raw = self._call_gemini(
             prompt=prompt,
