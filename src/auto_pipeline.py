@@ -19,7 +19,13 @@ def _sanitize_slug(raw_slug: str) -> str:
     return slug[:48].strip("-") or "ai-digital-vault"
 
 
-def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
+def publish_product_by_slug(
+    slug: str,
+    live: bool = True,
+    publish_devto: bool = True,
+    publish_x: bool = True,
+    publish_bluesky: bool = True,
+) -> Dict[str, Any]:
     """Build, upload deliverables/cover/thumbnail, embed rich_content, and publish a product slug."""
     builder = ProductBuilder()
     build_info = builder.build_product(slug)
@@ -144,7 +150,7 @@ def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
 
     # 4. Generate (and optionally publish) Dev.to marketing article with buy link
     devto_result: Dict[str, Any] = {"status": "skipped"}
-    if manifest.get("gumroad_short_url") and not manifest.get("devto_url"):
+    if publish_devto and manifest.get("gumroad_short_url") and not manifest.get("devto_url"):
         try:
             devto_result = publish_devto_post_for_slug(slug=slug, live=live)
         except Exception as exc:
@@ -152,7 +158,7 @@ def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
 
     # 5. Generate (and optionally publish) X (Twitter) post with buy link
     x_result: Dict[str, Any] = {"status": "skipped"}
-    if manifest.get("gumroad_short_url") and not manifest.get("x_post_url"):
+    if publish_x and manifest.get("gumroad_short_url") and not manifest.get("x_post_url"):
         try:
             x_result = publish_x_post_for_slug(slug=slug, live=live)
         except Exception as exc:
@@ -160,7 +166,7 @@ def publish_product_by_slug(slug: str, live: bool = True) -> Dict[str, Any]:
 
     # 6. Generate (and optionally publish) Bluesky post with resource link
     bluesky_result: Dict[str, Any] = {"status": "skipped"}
-    if manifest.get("gumroad_short_url") and not manifest.get("bluesky_post_url"):
+    if publish_bluesky and manifest.get("gumroad_short_url") and not manifest.get("bluesky_post_url"):
         try:
             bluesky_result = publish_bluesky_post_for_slug(slug=slug, live=live)
         except Exception as exc:
@@ -352,7 +358,14 @@ def publish_bluesky_post_for_slug(slug: str, live: bool = True) -> Dict[str, Any
     }
 
 
-def run_autonomous_cycle(count: int = 1, live: bool = True, categories: List[str] | None = None) -> Dict[str, Any]:
+def run_autonomous_cycle(
+    count: int = 1,
+    live: bool = True,
+    categories: List[str] | None = None,
+    publish_devto: bool = True,
+    publish_x: bool = True,
+    publish_bluesky: bool = True,
+) -> Dict[str, Any]:
     """Full autonomous pipeline: Scan Trends -> Gemini Ideation -> Author Content -> Render Media -> Publish."""
     client = GumroadClient()
     scanner = TrendScanner()
@@ -455,7 +468,13 @@ def run_autonomous_cycle(count: int = 1, live: bool = True, categories: List[str
         media.generate_cover_and_thumbnail(prod_dir, bp)
 
         # 8. Build & Publish to Gumroad
-        pub_result = publish_product_by_slug(slug=slug, live=live)
+        pub_result = publish_product_by_slug(
+            slug=slug,
+            live=live,
+            publish_devto=publish_devto,
+            publish_x=publish_x,
+            publish_bluesky=publish_bluesky,
+        )
         published_results.append(pub_result)
 
     return {

@@ -95,7 +95,13 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 def cmd_publish(args: argparse.Namespace) -> None:
     should_publish = args.live or is_auto_publish_enabled()
-    result = publish_product_by_slug(slug=args.slug, live=should_publish)
+    result = publish_product_by_slug(
+        slug=args.slug,
+        live=should_publish,
+        publish_devto=not args.skip_devto,
+        publish_x=not args.skip_x,
+        publish_bluesky=not args.skip_bluesky,
+    )
     print(json.dumps(result, indent=2))
 
 
@@ -121,6 +127,9 @@ def cmd_auto_run(args: argparse.Namespace) -> None:
         count=args.count,
         live=should_publish,
         categories=categories,
+        publish_devto=not args.skip_devto,
+        publish_x=not args.skip_x,
+        publish_bluesky=not args.skip_bluesky,
     )
     print(json.dumps(result, indent=2))
 
@@ -154,6 +163,9 @@ def main() -> None:
     p_pub = sub.add_parser("publish", help="Sync and publish a built product to Gumroad")
     p_pub.add_argument("--slug", required=True, help="Product slug inside products/")
     p_pub.add_argument("--live", action="store_true", help="Publish live immediately instead of keeping as draft")
+    p_pub.add_argument("--skip-devto", action="store_true", help="Skip Dev.to article publishing")
+    p_pub.add_argument("--skip-x", action="store_true", help="Skip X (Twitter) post publishing")
+    p_pub.add_argument("--skip-bluesky", action="store_true", help="Skip Bluesky post publishing")
 
     p_devto = sub.add_parser("publish-devto", help="Generate and publish a Dev.to article for a product")
     p_devto.add_argument("--slug", required=True, help="Product slug inside products/")
@@ -174,6 +186,9 @@ def main() -> None:
     p_auto.add_argument("--count", type=int, default=1, help="Number of new trending products to create & publish")
     p_auto.add_argument("--categories", default="", help="Optional comma-separated categories to scan")
     p_auto.add_argument("--live", action="store_true", help="Publish live immediately on Gumroad")
+    p_auto.add_argument("--skip-devto", action="store_true", help="Skip Dev.to article publishing")
+    p_auto.add_argument("--skip-x", action="store_true", help="Skip X (Twitter) post publishing")
+    p_auto.add_argument("--skip-bluesky", action="store_true", help="Skip Bluesky post publishing")
 
     args = parser.parse_args()
     try:
