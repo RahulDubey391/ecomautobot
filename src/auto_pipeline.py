@@ -405,7 +405,12 @@ def publish_linkedin_post_for_slug(slug: str, live: bool = True) -> Dict[str, An
         }
 
     li = LinkedInClient()
-    posted = li.publish_post(post_text)
+    posted = li.publish_post(
+        post_text,
+        link_url=buy_url,
+        link_title=manifest.get("name"),
+        link_description=manifest.get("custom_summary"),
+    )
     manifest["linkedin_post_id"] = posted.get("id")
     manifest["linkedin_post_url"] = posted.get("url")
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

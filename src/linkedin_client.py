@@ -79,12 +79,26 @@ class LinkedInClient:
             raise LinkedInAPIError(f"LinkedIn userinfo error ({resp.status_code}): {data}")
         return f"urn:li:person:{data['sub']}"
 
-    def publish_post(self, commentary: str) -> Dict[str, Any]:
-        """Publish a text/link post directly to the authenticated member's LinkedIn feed."""
+    @staticmethod
+    def _escape_little_text(text: str) -> str:
+        """Escape characters reserved by LinkedIn's LittleText commentary parser so text/URLs never truncate."""
+        for ch in ("\\", "(", ")", "[", "]", "{", "}", "<", ">"):
+            text = text.replace(ch, f"\\{ch}")
+        return text
+
+    def publish_post(
+        self,
+        commentary: str,
+        link_url: Optional[str] = None,
+        link_title: Optional[str] = None,
+        link_description: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publish a post with an optional clickable article link card to the member's LinkedIn feed."""
         author_urn = self.get_person_urn()
-        payload = {
+        safe_commentary = self._escape_little_text(commentary)[:2900]
+        payload: Dict[str, Any] = {
             "author": author_urn,
-            "commentary": commentary[:2900],
+            "commentary": safe_commentary,
             "visibility": "PUBLIC",
             "distribution": {
                 "feedDistribution": "MAIN_FEED",
@@ -94,6 +108,14 @@ class LinkedInClient:
             "lifecycleState": "PUBLISHED",
             "isReshareDisabledByAuthor": False,
         }
+        if link_url:
+            article: Dict[str, str] = {
+                "source": link_url,
+                "title": (link_title or "Full Blueprints & Templates")[:200],
+            }
+            if link_description:
+                article["description"] = link_description[:256]
+            payload["content"] = {"article": article}
         resp = requests.post(
             self.POSTS_URL,
             headers={
