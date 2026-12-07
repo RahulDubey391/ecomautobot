@@ -246,101 +246,6 @@ Structure the Markdown sales copy with:
         raw = re.sub(r"\s*```$", "", raw.strip())
         return raw + "\n"
 
-    def generate_devto_post(
-        self,
-        blueprint: Dict[str, Any],
-        buy_url: str,
-        deliverable_snippet: str = "",
-    ) -> Dict[str, Any]:
-        """Generate a high-value educational Dev.to article with popular tags and a buy CTA."""
-        system_instruction = (
-            "You are a senior developer advocate and technical writer on Dev.to. "
-            "Write genuinely useful, educational technical articles that solve a real engineering problem, "
-            "include concrete code/config/workflow examples, and naturally link to the full resource at the end. "
-            "Never write clickbait or spammy ad copy—Dev.to readers reward practical value."
-        )
-        price_cents = int(blueprint.get("price_cents", 0) or 0)
-        price_label = "Free ($0+ Pay What You Want)" if price_cents == 0 else f"${price_cents / 100:.0f}"
-
-        prompt = f"""Write a Dev.to article for this developer resource and return valid JSON.
-
-Product Title: {blueprint.get('name', '')}
-Summary: {blueprint.get('custom_summary', '')}
-Price: {price_label}
-Buy / Download Link: {buy_url}
-Existing Gumroad Tags: {json.dumps(blueprint.get('tags', []))}
-Sample Deliverable Excerpt (use real technical details from this if helpful):
-{deliverable_snippet[:2500]}
-
-Return a single JSON object with these exact keys:
-{{
-  "title": "Practical, developer-focused Dev.to article title (60-90 chars, no emojis, not an ad)",
-  "tags": ["tag1", "tag2", "tag3", "tag4"],
-  "body_markdown": "Complete 500-800 word Markdown article with: (1) Hook & real technical problem, (2) 2-3 actionable patterns/code blocks/checklists readers can use immediately, (3) Natural CTA section at the end linking to {buy_url} ({price_label}) explaining what else is in the full bundle."
-}}
-
-Tag rules (STRICT):
-- Exactly 4 tags.
-- Lowercase alphanumeric ONLY (no spaces, no hyphens, no #). Pick high-reach Dev.to tags like: ai, programming, webdev, typescript, python, productivity, devops, tutorial, opensource, saas, nextjs, automation.
-"""
-        raw = self._call_gemini(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            temperature=0.7,
-        )
-        parsed = self._parse_json_response(raw)
-        if not isinstance(parsed, dict):
-            raise GeminiGeneratorError("Gemini returned non-object JSON for Dev.to post.")
-        return parsed
-
-    def generate_x_post(
-        self,
-        blueprint: Dict[str, Any],
-        buy_url: str,
-    ) -> str:
-        """Generate a high-converting <= 270 char X (Twitter) post with hashtags and buy link."""
-        system_instruction = (
-            "You are a top indie-hacker growth copywriter on X (Twitter). "
-            "Write punchy, high-signal posts that hook developers/founders with a concrete problem or takeaway, "
-            "include the buy/download link, and end with 2-3 relevant hashtags. "
-            "STRICT LIMIT: Total post MUST be 270 characters or fewer (including the URL and hashtags)."
-        )
-        price_cents = int(blueprint.get("price_cents", 0) or 0)
-        price_label = "Free ($0+)" if price_cents == 0 else f"${price_cents / 100:.0f}"
-
-        prompt = f"""Write a single X (Twitter) post (MAX 270 characters total) for this digital product:
-
-Product: {blueprint.get('name', '')}
-Summary: {blueprint.get('custom_summary', '')}
-Price: {price_label}
-Link: {buy_url}
-Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
-
-Requirements:
-- Hook with a specific pain point or concrete benefit in 1 short line.
-- Include the exact link: {buy_url}
-- Include 2-3 high-reach hashtags (e.g. #AI #TypeScript #IndieHackers).
-- MUST be <= 270 characters total. Return ONLY the raw tweet text, no quotes or markdown fences.
-"""
-        raw = self._call_gemini(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            response_mime_type="text/plain",
-            temperature=0.7,
-        )
-        tweet = raw.strip().strip('"').strip("'")
-        if buy_url not in tweet:
-            tweet = f"{tweet[:210].rstrip()} {buy_url}"
-        if len(tweet) > 280:
-            # Preserve buy_url at the end if slightly over 280
-            without_url = tweet.replace(buy_url, "").strip()
-            max_prefix = 280 - len(buy_url) - 1
-            tweet = f"{without_url[:max_prefix].rstrip()} {buy_url}"
-        return tweet
-
-
-
     def generate_deliverable_module(
         self,
         blueprint: Dict[str, Any],
@@ -382,34 +287,32 @@ Requirements:
         buy_url: str,
         deliverable_snippet: str = "",
     ) -> Dict[str, Any]:
-        """Generate a high-value educational Dev.to article with popular tags and a buy CTA."""
+        """Generate a high-value educational Dev.to article with popular tags and a resource link (no price)."""
         system_instruction = (
             "You are a senior developer advocate and technical writer on Dev.to. "
             "Write genuinely useful, educational technical articles that solve a real engineering problem, "
             "include concrete code/config/workflow examples, and naturally link to the full resource at the end. "
-            "Never write clickbait or spammy ad copy—Dev.to readers reward practical value."
+            "Never write clickbait, never sound like an ad, and NEVER mention any price or dollar amount."
         )
-        price_cents = int(blueprint.get("price_cents", 0) or 0)
-        price_label = "Free ($0+ Pay What You Want)" if price_cents == 0 else f"${price_cents / 100:.0f}"
 
         prompt = f"""Write a Dev.to article for this developer resource and return valid JSON.
 
-Product Title: {blueprint.get('name', '')}
+Topic / Resource: {blueprint.get('name', '')}
 Summary: {blueprint.get('custom_summary', '')}
-Price: {price_label}
-Buy / Download Link: {buy_url}
-Existing Gumroad Tags: {json.dumps(blueprint.get('tags', []))}
-Sample Deliverable Excerpt (use real technical details from this if helpful):
+Resource Link: {buy_url}
+Existing Tags: {json.dumps(blueprint.get('tags', []))}
+Sample Technical Excerpt (use real details from this):
 {deliverable_snippet[:2500]}
 
 Return a single JSON object with these exact keys:
 {{
   "title": "Practical, developer-focused Dev.to article title (60-90 chars, no emojis, not an ad)",
   "tags": ["tag1", "tag2", "tag3", "tag4"],
-  "body_markdown": "Complete 500-800 word Markdown article with: (1) Hook & real technical problem, (2) 2-3 actionable patterns/code blocks/checklists readers can use immediately, (3) Natural CTA section at the end linking to {buy_url} ({price_label}) explaining what else is in the full bundle."
+  "body_markdown": "Complete 500-800 word Markdown article with: (1) Hook & real technical problem, (2) 2-3 actionable patterns/code blocks/checklists readers can use immediately, (3) Natural CTA section at the end linking to {buy_url} for the full templates and playbook."
 }}
 
-Tag rules (STRICT):
+Strict Rules:
+- Do NOT mention any price, dollar amount, '$', or 'free'/'paid' anywhere in the title or body.
 - Exactly 4 tags.
 - Lowercase alphanumeric ONLY (no spaces, no hyphens, no #). Pick high-reach Dev.to tags like: ai, programming, webdev, typescript, python, productivity, devops, tutorial, opensource, saas, nextjs, automation.
 """
@@ -429,41 +332,39 @@ Tag rules (STRICT):
         blueprint: Dict[str, Any],
         buy_url: str,
     ) -> str:
-        """Generate a high-converting <= 270 char X (Twitter) post with hashtags and buy link."""
+        """Generate an informational, eye-catching <= 270 char X post (no ad framing, no price)."""
         system_instruction = (
-            "You are a top indie-hacker growth copywriter on X (Twitter). "
-            "Write punchy, high-signal posts that hook developers/founders with a concrete problem or takeaway, "
-            "include the buy/download link, and end with 2-3 relevant hashtags. "
+            "You are a senior engineer sharing crisp, eye-catching technical insights on X (Twitter). "
+            "Do NOT write ads or sales copy. Lead with a genuinely useful, surprising, or actionable engineering "
+            "fact/tip/pattern that makes developers stop scrolling, then casually invite them to check out the "
+            "full templates/guide at the link. NEVER mention any price, dollar amount, or 'free'/'buy'/'get it for'. "
             "STRICT LIMIT: Total post MUST be 270 characters or fewer (including the URL and hashtags)."
         )
-        price_cents = int(blueprint.get("price_cents", 0) or 0)
-        price_label = "Free ($0+)" if price_cents == 0 else f"${price_cents / 100:.0f}"
 
-        prompt = f"""Write a single X (Twitter) post (MAX 270 characters total) for this digital product:
+        prompt = f"""Write a single informational X (Twitter) post (MAX 270 characters total) inspired by this topic:
 
-Product: {blueprint.get('name', '')}
-Summary: {blueprint.get('custom_summary', '')}
-Price: {price_label}
+Topic: {blueprint.get('name', '')}
+Core Insight / Context: {blueprint.get('custom_summary', '')}
 Link: {buy_url}
 Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
 
 Requirements:
-- Hook with a specific pain point or concrete benefit in 1 short line.
-- Include the exact link: {buy_url}
-- Include 2-3 high-reach hashtags (e.g. #AI #TypeScript #IndieHackers).
+- Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
+- Naturally lure the reader to the link at the end (e.g., "Full architecture & templates:" or "Deep dive + ready-to-use blueprints:") followed by {buy_url}
+- Include 2-3 relevant hashtags (e.g. #TypeScript #AI #DevTools).
+- Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
 - MUST be <= 270 characters total. Return ONLY the raw tweet text, no quotes or markdown fences.
 """
         raw = self._call_gemini(
             prompt=prompt,
             system_instruction=system_instruction,
             response_mime_type="text/plain",
-            temperature=0.7,
+            temperature=0.75,
         )
         tweet = raw.strip().strip('"').strip("'")
         if buy_url not in tweet:
             tweet = f"{tweet[:210].rstrip()} {buy_url}"
         if len(tweet) > 280:
-            # Preserve buy_url at the end if slightly over 280
             without_url = tweet.replace(buy_url, "").strip()
             max_prefix = 280 - len(buy_url) - 1
             tweet = f"{without_url[:max_prefix].rstrip()} {buy_url}"
