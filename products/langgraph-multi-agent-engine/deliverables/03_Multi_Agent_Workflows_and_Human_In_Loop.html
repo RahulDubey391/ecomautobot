@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The LangGraph Production Engine: Multi-Agent State Machines, Human-in-the-Loop & Cyclic Workflows</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Human-in-the-Loop Approvals, Time Travel &amp; Real-World Blueprints</h1>
+<p>Human-in-the-Loop (HITL) architecture in LangGraph is not an afterthought implemented via UI blocking calls or polling databases; it is a native primitive of the state machine. When an agentic system modifies infrastructure, writes code to repositories, executes financial transactions, or contacts clients, non-deterministic language model behavior demands deterministic human oversight.</p>
+<p>This module provides the complete architectural blueprint and production-grade code for building stateful, resumable, and auditable HITL multi-agent systems. You will implement active approval gates using LangGraph interrupts, manage long-term state persistence with PostgreSQL, and perform arbitrary historical rollbacks ("time travel") using state forks.</p>
+<hr />
+<h2>1. Architectural Foundations of HITL State Machines</h2>
+<h3>Interrupt Semantics: Dynamic vs. Static Interrupts</h3>
+<p>LangGraph provides two distinct mechanisms to halt graph execution for human intervention:</p>
+<ol>
+<li><strong>Static Interrupts (<code>interrupt_before</code> and <code>interrupt_after</code>)</strong>: Configured at graph compilation time. The graph halts deterministically before or after a designated node runs.</li>
+<li><strong>Dynamic Interrupts (<code>langgraph.types.interrupt</code>)</strong>: Invoked programmatically inside a node's execution logic based on runtime criteria (e.g., risk scoring, validation failure, API call costs exceeding thresholds).</li>
+</ol>
+<pre><code>[Agent Execution Node]
+         │
+         ▼
+[Check Risk / Policy] ──── (Risk &lt; Threshold) ────► [Automatic Execution]
+         │
+  (Risk &gt;= Threshold)
+         │
+         ▼
+ ╔═══════════════════════════════════════════╗
+ ║ Dynamic interrupt({&quot;payload&quot;: diff})     ║ &lt;--- Execution Suspends
+ ╚═══════════════════════════════════════════╝
+         │
+         │ (State Persisted to Postgres Checkpointer)
+         │
+  [Human Reviews Via Dashboard / CLI / Webhook]
+         │
+         ├─── Approved (with optional state modifications)
+         └─── Rejected (with feedback routing)
+         │
+         ▼
+ ╔═══════════════════════════════════════════╗
+ ║ graph.invoke(Command(resume=payload))     ║ &lt;--- Execution Resumes
+ ╚═══════════════════════════════════════════╝
+         │
+         ▼
+[Execute Tool / Commit Changes]
+</code></pre>
+<h3>The State Lifecycle Under Interruption</h3>
+<p>When an interrupt fires:
+1. The node execution pauses immediately at the line of invocation.
+2. The current state snapshot, channel values, next node pointers, and the value passed to <code>interrupt()</code> are serialized to the checkpointer under the current <code>thread_id</code>.
+3. The execution engine exits cleanly, yielding control back to the caller (API route, CLI runner, or background worker).
+4. No background threads, long-lived sockets, or in-memory worker states are kept alive. The process can safely terminate or reboot.
+5. Resumption occurs by invoking the graph with a <code>Command(resume=...)</code> payload or updating the state via <code>graph.update_state()</code>.</p>
+<hr />
+<h2>2. Production Blueprint: The Research-to-Code Synthesis Team</h2>
+<p>The following end-to-end blueprint implements a multi-agent software engineering team composed of:
+- <strong>Lead Architect</strong>: Translates requirements into an architectural specification.
+- <strong>Software Engineer</strong>: Generates the implementation code and test suite.
+- <strong>Human Review Gate</strong>: An interactive interrupt point where an engineer inspects the proposed implementation, modifies code directly, approves, or rejects with corrective guidance.
+- <strong>Deployment Runner</strong>: Commits the approved artifacts.</p>
+<h3>State Schema &amp; System Prompts</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+State schema and system prompts for the Research-to-Code Synthesis Team.
+Filename: state_and_prompts.py
+&quot;&quot;&quot;
+
+from typing import Annotated, List, Dict, Any, Optional, Literal
+from typing_extensions import TypedDict
+from pydantic import BaseModel, Field
+import operator
+
+# ============================================================================
+# STATE DEFINITION
+# ============================================================================
+
+def merge_artifacts(current: Dict[str, str], update: Dict[str, str]) -&gt; Dict[str, str]:
+    &quot;&quot;&quot;Merges newly created or modified file artifacts into the global workspace.&quot;&quot;&quot;
+    merged = current.copy()
+    merged.update(update)
+    return merged
+
+def append_audit_log(current: List[str], update: List[str]) -&gt; List[str]:
+    &quot;&quot;&quot;Maintains an immutable append-only audit trail.&quot;&quot;&quot;
+    return current + update
+
+class SynthesisState(TypedDict):
+    # Core tracking
+    task_id: str
+    feature_request: str
+    iteration: int
+    max_iterations: int
+
+    # Generated Artifacts
+    architecture_spec: str
+    source_code: Annotated[Dict[str, str], merge_artifacts]
+    test_suite: Annotated[Dict[str, str], merge_artifacts]
+
+    # HITL Approvals and Feedback
+    human_approved: bool
+    human_feedback: Optional[str]
+    audit_log: Annotated[List[str], append_audit_log]
+
+
+# ============================================================================
+# PRODUCTION PROMPTS
+# ============================================================================
+
+ARCHITECT_SYSTEM_PROMPT = &quot;&quot;&quot;You are the Lead Systems Architect.
+Your objective is to consume a high-level feature request and generate a bulletproof,
+production-ready technical specification.
+
+You must define:
+1. System boundary and component responsibilities.
+2. Data contracts, schemas, and error-handling requirements.
+3. Edge cases, concurrency constraints, and performance bottlenecks.
+4. Concrete file layout for the implementation.
+
+Do NOT write full implementation code. Write concrete technical architecture specs.&quot;&quot;&quot;
+
+ENGINEER_SYSTEM_PROMPT = &quot;&quot;&quot;You are the Principal Software Engineer.
+Your objective is to implement production-grade Python code based strictly on the
+provided Architectural Specification and prior feedback.
+
+Strict Requirements:
+1. Fully type-annotated code (Python 3.11+).
+2. Comprehensive unit test coverage using pytest.
+3. Defensive programming: explicit exception handling and zero implicit any-types.
+4. Format your output strictly as a structured JSON object containing files.
+
+Never write pseudo-code or use comments like '# Implementation goes here'.
+Every function must be fully written, documented, and operational.&quot;&quot;&quot;
+
+ROUTER_SYSTEM_PROMPT = &quot;&quot;&quot;You evaluate human feedback and determine whether the revision
+requires an architectural update or direct code-level fixes.&quot;&quot;&quot;
+</code></pre>
+<h3>Complete Multi-Agent Workflow Implementation</h3>
+<p>The implementation below demonstrates dynamic interrupt points, database checkpoint persistence via PostgreSQL, and cycle handling.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+End-to-end Multi-Agent HITL pipeline with PostgreSQL Checkpointing.
+Filename: hitl_pipeline.py
+&quot;&quot;&quot;
+
+import json
+import os
+from typing import Literal
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt, Command
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg_pool import ConnectionPool
+
+from state_and_prompts import (
+    SynthesisState,
+    ARCHITECT_SYSTEM_PROMPT,
+    ENGINEER_SYSTEM_PROMPT,
+)
+
+# Initialize LLM models
+llm = ChatOpenAI(
+    model=&quot;gpt-4o&quot;,
+    temperature=0.0,
+    streaming=False
+)
+
+# ============================================================================
+# NODE DEFINITIONS
+# ============================================================================
+
+def architect_node(state: SynthesisState) -&gt; Command[Literal[&quot;software_engineer&quot;]]:
+    &quot;&quot;&quot;Generates the architecture design specification.&quot;&quot;&quot;
+    current_iter = state.get(&quot;iteration&quot;, 0) + 1
+
+    prompt = [
+        SystemMessage(content=ARCHITECT_SYSTEM_PROMPT),
+        HumanMessage(content=(
+            f&quot;Feature Request: {state['feature_request']}\n\n&quot;
+            f&quot;Historical Feedback: {state.get('human_feedback', 'None')}&quot;
+        ))
+    ]
+
+    response = llm.invoke(prompt)
+    spec = response.content
+
+    return Command(
+        update={
+            &quot;architecture_spec&quot;: spec,
+            &quot;iteration&quot;: current_iter,
+            &quot;audit_log&quot;: [f&quot;Iteration {current_iter}: Architecture specification generated.&quot;]
+        },
+        goto=&quot;software_engineer&quot;
+    )
+
+
+def engineer_node(state: SynthesisState) -&gt; Command[Literal[&quot;human_review_gate&quot;]]:
+    &quot;&quot;&quot;Generates source code and unit tests based on the architectural spec.&quot;&quot;&quot;
+    prompt = [
+        SystemMessage(content=ENGINEER_SYSTEM_PROMPT),
+        HumanMessage(content=(
+            f&quot;Specification:\n{state['architecture_spec']}\n\n&quot;
+            f&quot;Human Feedback to Address:\n{state.get('human_feedback', 'None')}\n\n&quot;
+            f&quot;Generate JSON with keys 'source_code' (dict of filename -&gt; code) &quot;
+            f&quot;and 'test_suite' (dict of filename -&gt; code).&quot;
+        ))
+    ]
+
+    # Request structured output
+    structured_llm = llm.bind(response_format={&quot;type&quot;: &quot;json_object&quot;})
+    response = structured_llm.invoke(prompt)
+
+    parsed = json.loads(response.content)
+    source_files = parsed.get(&quot;source_code&quot;, {})
+    test_files = parsed.get(&quot;test_suite&quot;, {})
+
+    return Command(
+        update={
+            &quot;source_code&quot;: source_files,
+            &quot;test_suite&quot;: test_files,
+            &quot;audit_log&quot;: [
+                f&quot;Generated {len(source_files)} source files and {len(test_files)} test files.&quot;
+            ]
+        },
+        goto=&quot;human_review_gate&quot;
+    )
+
+
+def human_review_gate_node(state: SynthesisState) -&gt; Command[Literal[&quot;deployment_node&quot;, &quot;architect_node&quot;, &quot;software_engineer&quot;]]:
+    &quot;&quot;&quot;
+    Suspends execution and exposes artifacts to human operator.
+    Resumes based on human approval, manual edits, or actionable feedback.
+    &quot;&quot;&quot;
+    # Payload surfaced to the human reviewer through the interrupt call
+    review_request = {
+        &quot;task_id&quot;: state[&quot;task_id&quot;],
+        &quot;iteration&quot;: state[&quot;iteration&quot;],
+        &quot;source_code&quot;: state[&quot;source_code&quot;],
+        &quot;test_suite&quot;: state[&quot;test_suite&quot;],
+        &quot;message&quot;: &quot;Verify implementation matches security and architecture criteria.&quot;
+    }
+
+    # Execution halts here. The response payload passed to Command(resume=...) is returned.
+    human_response = interrupt(review_request)
+
+    # Expected human_response schema:
+    # {
+    #     &quot;action&quot;: &quot;approve&quot; | &quot;reject&quot; | &quot;override&quot;,
+    #     &quot;feedback&quot;: str (optional),
+    #     &quot;code_overrides&quot;: dict (optional, maps filename -&gt; edited_content)
+    # }
+    action = human_response.get(&quot;action&quot;)
+    feedback = human_response.get(&quot;feedback&quot;, &quot;&quot;)
+    code_overrides = human_response.get(&quot;code_overrides&quot;, {})
+
+    if action == &quot;approve&quot;:
+        return Command(
+            update={
+                &quot;human_approved&quot;: True,
+                &quot;human_feedback&quot;: None,
+                &quot;audit_log&quot;: [&quot;Human Reviewer: Approved for deployment.&quot;]
+            },
+            goto=&quot;deployment_node&quot;
+        )
+
+    elif action == &quot;override&quot;:
+        # Human manually edited code artifacts directly in the UI/CLI
+        return Command(
+            update={
+                &quot;human_approved&quot;: True,
+                &quot;source_code&quot;: code_overrides,
+                &quot;audit_log&quot;: [&quot;Human Reviewer: Injected manual overrides and approved.&quot;]
+            },
+            goto=&quot;deployment_node&quot;
+        )
+
+    else: # action == &quot;reject&quot;
+        if state[&quot;iteration&quot;] &gt;= state[&quot;max_iterations&quot;]:
+            return Command(
+                update={
+                    &quot;human_approved&quot;: False,
+                    &quot;human_feedback&quot;: f&quot;Aborted: Maximum iterations reached. Last feedback: {feedback}&quot;,
+                    &quot;audit_log&quot;: [&quot;Pipeline terminated: Max iteration threshold hit during rejection.&quot;]
+                },
+                goto=END
+            )
+
+        # Determine routing based on feedback scope
+        routing_target = &quot;software_engineer&quot;
+        if &quot;architecture&quot; in feedback.lower() or &quot;redesign&quot; in feedback.lower():
+            routing_target = &quot;architect_node&quot;
+
+        return Command(
+            update={
+                &quot;human_approved&quot;: False,
+                &quot;human_feedback&quot;: feedback,
+                &quot;audit_log&quot;: [f&quot;Human Reviewer Rejected: '{feedback}'. Re-routing to {routing_target}.&quot;]
+            },
+            goto=routing_target
+        )
+
+
+def deployment_node(state: SynthesisState) -&gt; Command[Literal[&quot;__end__&quot;]]:
+    &quot;&quot;&quot;Simulates production deployment of generated code.&quot;&quot;&quot;
+    # Write files to target deployment directory
+    output_dir = f&quot;./deployments/{state['task_id']}&quot;
+    os.makedirs(output_dir, exist_ok=True)
+
+    for filename, content in {**state[&quot;source_code&quot;], **state[&quot;test_suite&quot;]}.items():
+        filepath = os.path.join(output_dir, filename)
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        with open(filepath, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            f.write(content)
+
+    return Command(
+        update={
+            &quot;audit_log&quot;: [f&quot;Deployment successfully completed to directory: {output_dir}&quot;]
+        },
+        goto=END
+    )
+
+
+# ============================================================================
+# GRAPH COMPILATION WITH POSTGRES PERSISTENCE
+# ============================================================================
+
+def build_synthesis_graph(checkpointer: PostgresSaver):
+    builder = StateGraph(SynthesisState)
+
+    builder.add_node(&quot;architect_node&quot;, architect_node)
+    builder.add_node(&quot;software_engineer&quot;, engineer_node)
+    builder.add_node(&quot;human_review_gate&quot;, human_review_gate_node)
+    builder.add_node(&quot;deployment_node&quot;, deployment_node)
+
+    builder.add_edge(START, &quot;architect_node&quot;)
+
+    # Graph is compiled with persistent checkpointer to allow pausing &amp; resuming
+    return builder.compile(checkpointer=checkpointer)
+</code></pre>
+<hr />
+<h2>3. End-to-End Execution, Interruption, and Resumption</h2>
+<p>Below is a complete execution script demonstrating how an external application orchestrates the graph: triggering the run, catching the interrupt, inspecting the output, and submitting human approval with runtime modifications.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Execution harness for running, pausing, and resuming the HITL pipeline.
+Filename: run_pipeline.py
+&quot;&quot;&quot;
+
+import os
+from psycopg_pool import ConnectionPool
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
+from hitl_pipeline import build_synthesis_graph
+
+DATABASE_URL = os.getenv(&quot;DATABASE_URL&quot;, &quot;postgresql://postgres:postgres@localhost:5432/langgraph_db&quot;)
+
+def main():
+    # Setup PostgreSQL connection pool
+    with ConnectionPool(conninfo=DATABASE_URL, max_size=10, kwargs={&quot;autocommit&quot;: True}) as pool:
+        checkpointer = PostgresSaver(pool)
+
+        # Ensure checkpoint tables are created
+        checkpointer.setup()
+
+        graph = build_synthesis_graph(checkpointer)
+
+        # Unique identifier representing this pipeline execution run
+        thread_id = &quot;feature-ticket-8924&quot;
+        config = {&quot;configurable&quot;: {&quot;thread_id&quot;: thread_id}}
+
+        initial_input = {
+            &quot;task_id&quot;: &quot;AUTH-01&quot;,
+            &quot;feature_request&quot;: &quot;Implement an HMAC-SHA256 API signature verification middleware with replay protection.&quot;,
+            &quot;iteration&quot;: 0,
+            &quot;max_iterations&quot;: 3,
+            &quot;architecture_spec&quot;: &quot;&quot;,
+            &quot;source_code&quot;: {},
+            &quot;test_suite&quot;: {},
+            &quot;human_approved&quot;: False,
+            &quot;human_feedback&quot;: None,
+            &quot;audit_log&quot;: [&quot;Pipeline initialized.&quot;]
+        }
+
+        print(&quot;\n--- PHASE 1: STARTING EXECUTION UNTIL INTERRUPT ---&quot;)
+        # The graph will run architect -&gt; software_engineer -&gt; human_review_gate
+        # At human_review_gate, the dynamic interrupt() will pause execution.
+        for event in graph.stream(initial_input, config, stream_mode=&quot;updates&quot;):
+            for node, payload in event.items():
+                print(f&quot;[Finished Step]: {node}&quot;)
+
+        # Verify current state and check that the graph is indeed interrupted
+        state_snapshot = graph.get_state(config)
+        print(f&quot;\nExecution Paused. Next scheduled nodes: {state_snapshot.next}&quot;)
+
+        # Access the interrupt information exposed to the human
+        pending_interrupts = state_snapshot.tasks[0].interrupts
+        if pending_interrupts:
+            interrupt_payload = pending_interrupts[0].value
+            print(&quot;\n--- INTERRUPT PAYLOAD RECEIVED ---&quot;)
+            print(f&quot;Task ID: {interrupt_payload['task_id']}&quot;)
+            print(f&quot;Message: {interrupt_payload['message']}&quot;)
+            print(&quot;Generated Source Files:&quot;)
+            for fname in interrupt_payload[&quot;source_code&quot;].keys():
+                print(f&quot;  - {fname}&quot;)
+
+        print(&quot;\n--- PHASE 2: HUMAN REVIEWER INTERVENES ---&quot;)
+        # Scenario: The reviewer notices an edge case missing in tests and rejects the first pass
+        human_rejection = {
+            &quot;action&quot;: &quot;reject&quot;,
+            &quot;feedback&quot;: &quot;Add timestamp-based replay protection with a 5-minute sliding window.&quot;,
+            &quot;code_overrides&quot;: {}
+        }
+
+        print(&quot;Submitting rejection and feedback back into graph...&quot;)
+        # Resume execution by passing Command(resume=...)
+        for event in graph.stream(Command(resume=human_rejection), config, stream_mode=&quot;updates&quot;):
+            for node, payload in event.items():
+                print(f&quot;[Finished Step]: {node}&quot;)
+
+        # The graph routed back to engineer_node, updated the code, and hit human_review_gate AGAIN.
+        state_snapshot = graph.get_state(config)
+        print(f&quot;\nExecution Paused Again. Next node: {state_snapshot.next}&quot;)
+
+        print(&quot;\n--- PHASE 3: FINAL HUMAN APPROVAL ---&quot;)
+        # Reviewer checks the updated code and approves
+        human_approval = {
+            &quot;action&quot;: &quot;approve&quot;,
+            &quot;feedback&quot;: None,
+            &quot;code_overrides&quot;: {}
+        }
+
+        for event in graph.stream(Command(resume=human_approval), config, stream_mode=&quot;updates&quot;):
+            for node, payload in event.items():
+                print(f&quot;[Finished Step]: {node}&quot;)
+
+        final_state = graph.get_state(config)
+        print(&quot;\nPipeline Complete!&quot;)
+        print(f&quot;Approved: {final_state.values['human_approved']}&quot;)
+        print(f&quot;Audit Log History:&quot;)
+        for log in final_state.values[&quot;audit_log&quot;]:
+            print(f&quot;  &gt; {log}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>4. State Forking and Time Travel (The Rollback Engine)</h2>
+<p>Time Travel in LangGraph is the ability to inspect the complete historical tree of state checkpoints, check out an arbitrary point in the past, update the state channels, and resume execution along an alternate branch.</p>
+<h3>Understanding Checkpoint Identifiers</h3>
+<p>Every state update writes a new checkpoint record identified by a UUID-style <code>checkpoint_id</code>. 
+The checkpointer maintains:
+- <code>checkpoint_id</code>: Unique snapshot hash.
+- <code>parent_checkpoint_id</code>: The direct ancestor snapshot hash.
+- <code>thread_id</code>: The logical conversation/task stream.
+- <code>channel_values</code>: The exact serialized state attributes.</p>
+<h3>Time Travel Execution Pattern</h3>
+<pre><code>Checkpoint 1 (Architect) ──► Checkpoint 2 (Engineer v1) ──► Checkpoint 3 (Gate - Rejected)
+                                       │
+                                       │ [FORK / ROLLBACK]
+                                       ▼
+                             Checkpoint 4 (Manual State Edit)
+                                       │
+                                       ▼
+                             Checkpoint 5 (Deployment - Success)
+</code></pre>
+<p>The following script inspects historical checkpoints, selects a past checkpoint, edits the payload to fix a security flaw directly, and creates a fork that bypasses unnecessary LLM cycles.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Inspection, Rollback, and State Forking Harness.
+Filename: time_travel_rollback.py
+&quot;&quot;&quot;
+
+import os
+from psycopg_pool import ConnectionPool
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
+from hitl_pipeline import build_synthesis_graph
+
+DATABASE_URL = os.getenv(&quot;DATABASE_URL&quot;, &quot;postgresql://postgres:postgres@localhost:5432/langgraph_db&quot;)
+
+def time_travel_demo():
+    with ConnectionPool(conninfo=DATABASE_URL, max_size=5, kwargs={&quot;autocommit&quot;: True}) as pool:
+        checkpointer = PostgresSaver(pool)
+        graph = build_synthesis_graph(checkpointer)
+
+        thread_id = &quot;feature-ticket-8924&quot;
+        base_config = {&quot;configurable&quot;: {&quot;thread_id&quot;: thread_id}}
+
+        print(&quot;\n=== HISTORICAL CHECKPOINT AUDIT ===&quot;)
+        # Fetch the entire history in reverse chronological order
+        history = list(graph.get_state_history(base_config))
+
+        for idx, snapshot in enumerate(history):
+            print(f&quot;\nIndex: {idx}&quot;)
+            print(f&quot;  Checkpoint ID: {snapshot.config['configurable']['checkpoint_id']}&quot;)
+            print(f&quot;  Next Executable Node: {snapshot.next}&quot;)
+            print(f&quot;  Created At: {snapshot.created_at}&quot;)
+            print(f&quot;  Audit Entries: {len(snapshot.values.get('audit_log', []))}&quot;)
+            if &quot;source_code&quot; in snapshot.values and snapshot.values[&quot;source_code&quot;]:
+                print(f&quot;  Files present: {list(snapshot.values['source_code'].keys())}&quot;)
+
+        # Target a specific checkpoint where the engineer finished work
+        # Find the snapshot right before the human gate ran
+        target_snapshot = None
+        for snapshot in history:
+            if snapshot.next == (&quot;human_review_gate&quot;,):
+                target_snapshot = snapshot
+                break
+
+        if not target_snapshot:
+            raise RuntimeError(&quot;Target checkpoint for rollback not found.&quot;)
+
+        target_checkpoint_id = target_snapshot.config[&quot;configurable&quot;][&quot;checkpoint_id&quot;]
+        print(f&quot;\nTargeting Checkpoint for Fork: {target_checkpoint_id}&quot;)
+
+        # Fork Configuration
+        fork_config = {
+            &quot;configurable&quot;: {
+                &quot;thread_id&quot;: thread_id,
+                &quot;checkpoint_id&quot;: target_checkpoint_id
+            }
+        }
+
+        # Extract existing code and apply a manual security patch
+        current_source = target_snapshot.values[&quot;source_code&quot;].copy()
+
+        # Inject our security hotfix directly into the source file
+        patch_file = &quot;auth_middleware.py&quot;
+        if patch_file in current_source:
+            current_source[patch_file] += &quot;\n# SECURITY PATCH: Constant time comparison enforced.\n&quot;
+        else:
+            current_source[patch_file] = &quot;# SECURITY PATCH: Base HMAC file.\n&quot;
+
+        print(&quot;\nApplying state modification (Forking state tree)...&quot;)
+        # update_state commits a new checkpoint rooted at 'target_checkpoint_id'
+        forked_config = graph.update_state(
+            fork_config,
+            values={
+                &quot;source_code&quot;: current_source,
+                &quot;audit_log&quot;: [f&quot;Rollback to {target_checkpoint_id}. Manually applied patch to {patch_file}.&quot;]
+            },
+            as_node=&quot;software_engineer&quot; # Simulate that the patch came from the software_engineer
+        )
+
+        print(f&quot;Fork created successfully!&quot;)
+        print(f&quot;New Fork Checkpoint ID: {forked_config['configurable']['checkpoint_id']}&quot;)
+
+        # Verify the state at the new fork
+        forked_state = graph.get_state(forked_config)
+        print(f&quot;Next node to run in this fork: {forked_state.next}&quot;)
+
+        # Resume execution from the fork through the human review gate
+        print(&quot;\nResuming execution along the new fork...&quot;)
+        approval_command = Command(resume={
+            &quot;action&quot;: &quot;approve&quot;,
+            &quot;feedback&quot;: &quot;Manual security patch applied and validated.&quot;,
+            &quot;code_overrides&quot;: {}
+        })
+
+        for event in graph.stream(approval_command, forked_config, stream_mode=&quot;updates&quot;):
+            for node, payload in event.items():
+                print(f&quot;[Finished Step on Fork]: {node}&quot;)
+
+        print(&quot;\nFork branch executed to completion.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    time_travel_demo()
+</code></pre>
+<hr />
+<h2>5. Enterprise Webhook &amp; External System Integration</h2>
+<p>In real-world setups, human approval does not occur in an active terminal session. LangGraph workflows run asynchronously in background workers, and approvals originate from Slack buttons, Jira state changes, or internal admin dashboards.</p>
+<h3>Production Interrupt Notification Pattern</h3>
+<pre><code>[Agent Node: Human Review Gate] 
+         │
+         ▼
+   (Fires interrupt)
+         │
+         ▼
+[Postgres Checkpoint Saved]
+         │
+         ▼
+[Event Bridge / Outbox Worker] ──► Dispatches Webhook to Slack / PagerDuty / Web UI
+                                            │
+                                            ▼
+                               [Human Clicks &quot;Approve&quot; in UI]
+                                            │
+                                            ▼
+                               [FastAPI Ingestion Endpoint]
+                                            │
+                                            ▼
+                         [graph.invoke(Command(resume=...))]
+</code></pre>
+<h3>FastAPI Ingestion &amp; Webhook Bridge Implementation</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+Production FastAPI Webhook endpoint to safely resume LangGraph workflows.
+Filename: api_bridge.py
+&quot;&quot;&quot;
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends
+from pydantic import BaseModel
+from typing import Dict, Any, Optional, Literal
+from psycopg_pool import ConnectionPool
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
+import os
+
+from hitl_pipeline import build_synthesis_graph
+
+app = FastAPI(title=&quot;LangGraph HITL Approval Engine&quot;)
+
+DATABASE_URL = os.getenv(&quot;DATABASE_URL&quot;, &quot;postgresql://postgres:postgres@localhost:5432/langgraph_db&quot;)
+pool = ConnectionPool(conninfo=DATABASE_URL, max_size=20, kwargs={&quot;autocommit&quot;: True})
+
+def get_graph():
+    checkpointer = PostgresSaver(pool)
+    return build_synthesis_graph(checkpointer)
+
+class ReviewSubmission(BaseModel):
+    thread_id: str
+    action: Literal[&quot;approve&quot;, &quot;reject&quot;, &quot;override&quot;]
+    feedback: Optional[str] = None
+    code_overrides: Optional[Dict[str, str]] = None
+
+@app.get(&quot;/tasks/{thread_id}/pending-review&quot;)
+async def get_pending_review(thread_id: str, graph=Depends(get_graph)):
+    &quot;&quot;&quot;Surfaces the pending interrupt payload for UI or Slack integration.&quot;&quot;&quot;
+    config = {&quot;configurable&quot;: {&quot;thread_id&quot;: thread_id}}
+    state = graph.get_state(config)
+
+    if not state.next:
+        return {&quot;status&quot;: &quot;completed&quot;, &quot;message&quot;: &quot;Graph execution has concluded.&quot;}
+
+    tasks = state.tasks
+    if not tasks or not tasks[0].interrupts:
+        return {&quot;status&quot;: &quot;running&quot;, &quot;message&quot;: &quot;No active interrupts waiting for input.&quot;}
+
+    interrupt_payload = tasks[0].interrupts[0].value
+    return {
+        &quot;status&quot;: &quot;waiting_human_action&quot;,
+        &quot;thread_id&quot;: thread_id,
+        &quot;current_node&quot;: state.next[0],
+        &quot;checkpoint_id&quot;: state.config[&quot;configurable&quot;][&quot;checkpoint_id&quot;],
+        &quot;payload&quot;: interrupt_payload
+    }
+
+@app.post(&quot;/tasks/submit-review&quot;)
+async def submit_review(submission: ReviewSubmission, background_tasks: BackgroundTasks, graph=Depends(get_graph)):
+    &quot;&quot;&quot;Receives human decision from Slack/UI and resumes graph execution.&quot;&quot;&quot;
+    config = {&quot;configurable&quot;: {&quot;thread_id&quot;: submission.thread_id}}
+    state = graph.get_state(config)
+
+    if not state.next:
+        raise HTTPException(status_code=400, detail=&quot;Cannot resume an unpaused or finished workflow.&quot;)
+
+    resume_payload = {
+        &quot;action&quot;: submission.action,
+        &quot;feedback&quot;: submission.feedback,
+        &quot;code_overrides&quot;: submission.code_overrides or {}
+    }
+
+    # Define worker to process the resumed workflow asynchronously
+    def process_resumption():
+        try:
+            for event in graph.stream(Command(resume=resume_payload), config, stream_mode=&quot;updates&quot;):
+                print(f&quot;[Worker] Thread {submission.thread_id} step completed: {list(event.keys())}&quot;)
+        except Exception as e:
+            print(f&quot;[Worker Error] Thread {submission.thread_id} failed: {str(e)}&quot;)
+
+    # Dispatch to background task to immediately free the HTTP response
+    background_tasks.add_task(process_resumption)
+
+    return {
+        &quot;status&quot;: &quot;resumed&quot;,
+        &quot;thread_id&quot;: submission.thread_id,
+        &quot;action_taken&quot;: submission.action
+    }
+</code></pre>
+<hr />
+<h2>6. Enterprise Data Schema Reference</h2>
+<p>For regulatory audits, SOC2 compliance, and operational observability, store graph checkpoints in dedicated Postgres tables. LangGraph's <code>PostgresSaver</code> uses the following layout:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Table Name</th>
+<th style="text-align: left;">Column Name</th>
+<th style="text-align: left;">Type</th>
+<th style="text-align: left;">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>thread_id</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Unique identifier of the process or workflow run.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>checkpoint_ns</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Subgraph namespace; empty for top-level graph.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>checkpoint_id</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Monotonically increasing or UUID-based snapshot key.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>parent_checkpoint_id</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Self-referencing key pointing to preceding state snapshot.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>type</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">State serializer type identifier (e.g., <code>json</code>, <code>msgpack</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>checkpoint</code></td>
+<td style="text-align: left;"><code>BYTEA</code> / <code>JSONB</code></td>
+<td style="text-align: left;">Serialized channel values and interrupt state.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoints</code></td>
+<td style="text-align: left;"><code>metadata</code></td>
+<td style="text-align: left;"><code>JSONB</code></td>
+<td style="text-align: left;">Node identifiers, execution metrics, and trigger origins.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoint_blobs</code></td>
+<td style="text-align: left;"><code>thread_id</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Namespace key for out-of-band large object payloads.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoint_blobs</code></td>
+<td style="text-align: left;"><code>checkpoint_id</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Links blob versions to specific state snapshots.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoint_blobs</code></td>
+<td style="text-align: left;"><code>channel</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">State channel name associated with stored blob.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoint_blobs</code></td>
+<td style="text-align: left;"><code>type</code></td>
+<td style="text-align: left;"><code>VARCHAR</code></td>
+<td style="text-align: left;">Serialization format of blob payload.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>checkpoint_blobs</code></td>
+<td style="text-align: left;">`blob</td>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"></td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
