@@ -306,9 +306,9 @@ Sample Technical Excerpt (use real details from this):
 
 Return a single JSON object with these exact keys:
 {{
-  "title": "Practical, developer-focused Dev.to article title (60-90 chars, no emojis, not an ad)",
+  "title": "Practical, developer-focused Dev.to article title (60-90 chars, not an ad)",
   "tags": ["tag1", "tag2", "tag3", "tag4"],
-  "body_markdown": "Complete 500-800 word Markdown article with: (1) Hook & real technical problem, (2) 2-3 actionable patterns/code blocks/checklists readers can use immediately, (3) Natural CTA section at the end linking to {buy_url} for the full templates and playbook."
+  "body_markdown": "Complete 500-800 word Markdown article with: (1) Hook & real technical problem, (2) 2-3 actionable patterns/code blocks/checklists readers can use immediately (use tasteful emojis like ⚡, 🛠️, 📌, 🚀 in headings/callouts for readability), (3) Natural CTA section at the end with 👉 linking to {buy_url} for the full templates and playbook."
 }}
 
 Strict Rules:
@@ -350,7 +350,8 @@ Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
 
 Requirements:
 - Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
-- Naturally lure the reader to the link at the end (e.g., "Full architecture & templates:" or "Deep dive + ready-to-use blueprints:") followed by {buy_url}
+- Use 2-3 tasteful, eye-catching emojis (e.g. ⚡, 🛠️, 📌, 👉) to make the hook, bullets, and link stand out.
+- Naturally lure the reader to the link at the end (e.g., "👉 Full blueprints & templates:") followed by {buy_url}
 - Include 3-4 of the most common, trending, high-reach hashtags mixing broad discovery tags (e.g. #AI, #Tech, #BuildInPublic, #IndieHackers, #DataEngineering) with niche tags (e.g. #AIAgents, #AgenticAI, #DataLakehouse, #CursorAI).
 - Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
 - MUST be <= 275 characters total. Return ONLY the raw tweet text, no quotes or markdown fences.
@@ -393,7 +394,8 @@ Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:5])}
 
 Requirements:
 - Lead with an eye-catching technical insight, common mistake, or 2-3 mini bullet tips (value-first, NOT an ad).
-- Naturally lure the reader to the link at the end (e.g., "Full blueprints & templates:") followed by {buy_url}
+- Use 2-3 tasteful, eye-catching emojis (e.g. ⚡, 🛠️, 📌, 👉) to make the hook, bullets, and link stand out.
+- Naturally lure the reader to the link at the end (e.g., "👉 Full blueprints & templates:") followed by {buy_url}
 - Include 3-4 of the most common, trending, high-reach hashtags mixing broad discovery tags (e.g. #AI, #Tech, #BuildInPublic, #OpenSource, #DataEngineering) with niche tags (e.g. #AIAgents, #AgenticAI, #DataLakehouse, #DevTools).
 - Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'steal', 'discount', or 'free'.
 - MUST be <= 295 characters total. Return ONLY the raw post text, no quotes or markdown fences.
@@ -434,9 +436,9 @@ Link: {buy_url}
 Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:6])}
 
 Requirements:
-- Line 1-2: Eye-catching architectural hook or common production failure mode.
-- Body: 3-4 concise, high-value technical takeaways or patterns (with short bullet points).
-- CTA: Natural closing line pointing to {buy_url} for the full templates and implementation blueprints.
+- Line 1-2: Eye-catching architectural hook or common production failure mode with a punchy emoji (e.g. ⚡ or 🚨).
+- Body: 3-4 concise, high-value technical takeaways or patterns using clean emoji bullets (e.g. 🔹, 🛠️, ✅).
+- CTA: Natural closing line with 👉 pointing to {buy_url} for the full templates and implementation blueprints.
 - Footer: 4-5 common, trending LinkedIn hashtags (e.g. #AI #DataEngineering #AgenticAI #SoftwareArchitecture #Tech).
 - Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'discount', or 'free'.
 - Return ONLY the raw post text (no markdown code fences).
