@@ -3,10 +3,18 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 from .bluesky_client import BlueskyAPIError, BlueskyClient
-from .config import PRODUCTS_DIR, get_bluesky_credentials, get_devto_api_key, get_settings, get_x_credentials
+from .config import (
+    PRODUCTS_DIR,
+    get_bluesky_credentials,
+    get_devto_api_key,
+    get_linkedin_credentials,
+    get_settings,
+    get_x_credentials,
+)
 from .devto_client import DevToAPIError, DevToClient, sanitize_devto_tags
 from .gemini_generator import GeminiContentGenerator
 from .gumroad_client import GumroadAPIError, GumroadClient
+from .linkedin_client import LinkedInAPIError, LinkedInClient
 from .media_generator import MediaGenerator
 from .product_builder import ProductBuilder
 from .trend_scanner import TrendScanner
@@ -25,6 +33,7 @@ def publish_product_by_slug(
     publish_devto: bool = True,
     publish_x: bool = True,
     publish_bluesky: bool = True,
+    publish_linkedin: bool = True,
 ) -> Dict[str, Any]:
     """Build, upload deliverables/cover/thumbnail, embed rich_content, and publish a product slug."""
     builder = ProductBuilder()
@@ -172,6 +181,14 @@ def publish_product_by_slug(
         except Exception as exc:
             bluesky_result = {"status": "error", "error": str(exc)}
 
+    # 7. Generate (and optionally publish) LinkedIn post with resource link
+    linkedin_result: Dict[str, Any] = {"status": "skipped"}
+    if publish_linkedin and manifest.get("gumroad_short_url") and not manifest.get("linkedin_post_url"):
+        try:
+            linkedin_result = publish_linkedin_post_for_slug(slug=slug, live=live)
+        except Exception as exc:
+            linkedin_result = {"status": "error", "error": str(exc)}
+
     return {
         "status": "published" if manifest["published"] else "draft_synced",
         "slug": slug,
@@ -190,6 +207,7 @@ def publish_product_by_slug(
         "devto": devto_result,
         "x": x_result,
         "bluesky": bluesky_result,
+        "linkedin": linkedin_result,
     }
 
 
@@ -358,6 +376,49 @@ def publish_bluesky_post_for_slug(slug: str, live: bool = True) -> Dict[str, Any
     }
 
 
+def publish_linkedin_post_for_slug(slug: str, live: bool = True) -> Dict[str, Any]:
+    """Generate a Gemini-authored LinkedIn post with resource link & tags, save to dist/, and post if token is set."""
+    builder = ProductBuilder()
+    prod_dir = builder.get_product_dir(slug)
+    manifest_path = prod_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    buy_url = manifest.get("gumroad_short_url")
+    if not buy_url:
+        raise GumroadAPIError(f"Product '{slug}' has no gumroad_short_url yet. Publish to Gumroad first.")
+
+    gemini = GeminiContentGenerator()
+    post_text = gemini.generate_linkedin_post(blueprint=manifest, buy_url=buy_url)
+
+    dist_dir = prod_dir / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    li_post_path = dist_dir / "linkedin_post.txt"
+    li_post_path.write_text(post_text + "\n", encoding="utf-8")
+
+    creds = get_linkedin_credentials()
+    if not creds.get("access_token") or not live:
+        return {
+            "status": "generated_only",
+            "reason": "LINKEDIN_ACCESS_TOKEN not set or live=False; saved locally to dist/linkedin_post.txt",
+            "linkedin_post_path": str(li_post_path),
+            "text": post_text,
+        }
+
+    li = LinkedInClient()
+    posted = li.publish_post(post_text)
+    manifest["linkedin_post_id"] = posted.get("id")
+    manifest["linkedin_post_url"] = posted.get("url")
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "status": "published",
+        "linkedin_post_id": posted.get("id"),
+        "linkedin_post_url": posted.get("url"),
+        "text": post_text,
+        "linkedin_post_path": str(li_post_path),
+    }
+
+
 def run_autonomous_cycle(
     count: int = 1,
     live: bool = True,
@@ -365,6 +426,7 @@ def run_autonomous_cycle(
     publish_devto: bool = True,
     publish_x: bool = True,
     publish_bluesky: bool = True,
+    publish_linkedin: bool = True,
 ) -> Dict[str, Any]:
     """Full autonomous pipeline: Scan Trends -> Gemini Ideation -> Author Content -> Render Media -> Publish."""
     client = GumroadClient()
@@ -474,6 +536,7 @@ def run_autonomous_cycle(
             publish_devto=publish_devto,
             publish_x=publish_x,
             publish_bluesky=publish_bluesky,
+            publish_linkedin=publish_linkedin,
         )
         published_results.append(pub_result)
 

@@ -34,9 +34,13 @@ KEY_ALIASES = {
 
 
 def _load_kv_file(path: Path) -> None:
-    if not path.exists():
+    try:
+        if not path.exists():
+            return
+        content = path.read_text(encoding="utf-8")
+    except OSError:
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -113,6 +117,15 @@ def get_bluesky_credentials() -> dict:
     return {
         "handle": os.getenv("BLUESKY_HANDLE", "").strip().lstrip("@"),
         "app_password": os.getenv("BLUESKY_APP_PASSWORD", "").strip(),
+    }
+
+
+def get_linkedin_credentials() -> dict:
+    return {
+        "client_id": os.getenv("LINKEDIN_CLIENT_ID", "").strip(),
+        "client_secret": os.getenv("LINKEDIN_CLIENT_SECRET", "").strip(),
+        "redirect_uri": os.getenv("LINKEDIN_REDIRECT_URI", "http://localhost:8080/callback").strip(),
+        "access_token": os.getenv("LINKEDIN_ACCESS_TOKEN", "").strip(),
     }
 
 

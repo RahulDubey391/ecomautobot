@@ -413,6 +413,45 @@ Requirements:
             post_text = f"{without_url[:max_prefix].rstrip()} {buy_url}"
         return post_text
 
+    def generate_linkedin_post(
+        self,
+        blueprint: Dict[str, Any],
+        buy_url: str,
+    ) -> str:
+        """Generate an informational, high-signal LinkedIn post with trending tags and resource link (no price)."""
+        system_instruction = (
+            "You are a senior AI & Data Systems Architect sharing practical engineering insights on LinkedIn. "
+            "Write a clean, scannable, value-first LinkedIn post (NOT an ad). Lead with a sharp industry observation "
+            "or architectural lesson, share 3-4 concrete technical bullets, and naturally invite readers to check out "
+            "the full blueprints/templates at the link. NEVER mention any price, dollar amount, '$', or 'free'/'paid'/'buy'."
+        )
+
+        prompt = f"""Write an informational LinkedIn post (700-1,200 characters) inspired by this topic:
+
+Topic: {blueprint.get('name', '')}
+Context: {blueprint.get('custom_summary', '')}
+Link: {buy_url}
+Suggested Hashtags: {json.dumps(blueprint.get('hashtags', [])[:6])}
+
+Requirements:
+- Line 1-2: Eye-catching architectural hook or common production failure mode.
+- Body: 3-4 concise, high-value technical takeaways or patterns (with short bullet points).
+- CTA: Natural closing line pointing to {buy_url} for the full templates and implementation blueprints.
+- Footer: 4-5 common, trending LinkedIn hashtags (e.g. #AI #DataEngineering #AgenticAI #SoftwareArchitecture #Tech).
+- Do NOT mention any price, '$', dollar amount, or sales words like 'buy', 'discount', or 'free'.
+- Return ONLY the raw post text (no markdown code fences).
+"""
+        raw = self._call_gemini(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            response_mime_type="text/plain",
+            temperature=0.7,
+        )
+        post_text = raw.strip()
+        if buy_url not in post_text:
+            post_text = f"{post_text}\n\nFull blueprints & templates: {buy_url}"
+        return post_text[:2900]
+
 
 
 
