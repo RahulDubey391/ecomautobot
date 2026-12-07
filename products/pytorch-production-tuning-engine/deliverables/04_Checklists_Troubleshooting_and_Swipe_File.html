@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Production PyTorch 2.x & Fine-Tuning Engine: Distributed FSDP, LoRA, FlashAttention & Serving Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: CUDA OOM Diagnostics, Profiler Audits &amp; High-Throughput Performance Cheatsheet</h1>
+<hr />
+<h2>1. Exhaustive CUDA OOM Diagnostic Matrix &amp; Decision Tree</h2>
+<p>CUDA Out of Memory (OOM) errors in PyTorch 2.x stem from one of five distinct memory allocations:
+1. <strong>Static Model Memory</strong>: Parameters, persistent buffers, and frozen weights.
+2. <strong>Dynamic Activation Memory</strong>: Intermediate tensors retained during the forward pass for gradient computation.
+3. <strong>Optimizer State Memory</strong>: FP32 master weights, momentum, and variance tensors (e.g., AdamW consumes 8 bytes per parameter in FP32).
+4. <strong>Workspace / Ephemeral Memory</strong>: Kernel workspace buffers allocated by cuBLAS, cuDNN, or FlashAttention during tensor operations.
+5. <strong>Memory Fragmentation</strong>: Inability of the PyTorch caching allocator to find a contiguous block of virtual memory despite having sufficient free aggregate memory.</p>
+<h3>1.1 The Root Cause Diagnostic Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Error Signature / Symptom</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Immediate Remediation</th>
+<th style="text-align: left;">Permanent Architectural Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>CUDA out of memory. Tried to allocate X MiB (GPU Y; Z GiB total capacity; A GiB already allocated; B GiB free; C GiB reserved in total by PyTorch)</code> where <code>B</code> is large.</td>
+<td style="text-align: left;"><strong>Virtual Memory Fragmentation</strong>. Small variable-length tensors broke contiguous blocks.</td>
+<td style="text-align: left;">Set <code>export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code></td>
+<td style="text-align: left;">Use fixed sequence length packing (<code>DataCollatorWithFlattening</code>) to prevent allocator churn.</td>
+</tr>
+<tr>
+<td style="text-align: left;">OOM occurs strictly on Step 1, before loss computation finishes.</td>
+<td style="text-align: left;"><strong>Batch/Sequence Dimensions Exceed Activation Budget</strong>.</td>
+<td style="text-align: left;">Reduce micro-batch size by 50% and double gradient accumulation steps.</td>
+<td style="text-align: left;">Enable FlashAttention-2 and full activation checkpointing (<code>checkpoint_wrapper</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;">OOM occurs strictly during the backward pass (<code>loss.backward()</code>).</td>
+<td style="text-align: left;"><strong>Activation Memory Retention</strong> or gradient accumulation buffer collision.</td>
+<td style="text-align: left;">Apply activation checkpointing to transformer layers; verify non-retention of graph.</td>
+<td style="text-align: left;">Set <code>gradient_accumulation_steps</code> properly; avoid retaining references to <code>loss</code> directly.</td>
+</tr>
+<tr>
+<td style="text-align: left;">OOM occurs on Step 1 at <code>optimizer.step()</code>.</td>
+<td style="text-align: left;"><strong>Optimizer State Initialization</strong>. AdamW instantiates two FP32 states per trainable parameter on step 1.</td>
+<td style="text-align: left;">Offload optimizer states to CPU using FSDP CPU offload or DeepSpeed ZeRO-Offload.</td>
+<td style="text-align: left;">Migrate optimizer to 8-bit AdamW (<code>bitsandbytes.optim.AdamW8bit</code>) to drop state footprint from 8 bytes/param to 2 bytes/param.</td>
+</tr>
+<tr>
+<td style="text-align: left;">OOM occurs gradually over $N$ iterations (Memory Leak).</td>
+<td style="text-align: left;"><strong>Python Reference Retention</strong> keeping computational graphs alive across iterations.</td>
+<td style="text-align: left;">Locate <code>.append(loss)</code> or telemetry holding tensor references; replace with <code>.item()</code>.</td>
+<td style="text-align: left;">Audit hooks and callbacks; explicitly run <code>del loss, outputs</code> and <code>gc.collect()</code> at iteration boundaries.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>CUDA error: out of memory</code> thrown from inside NCCL collectives (<code>all_gather</code>, <code>reduce_scatter</code>).</td>
+<td style="text-align: left;"><strong>FSDP / DDP Ring Buffer Overflow</strong>. Communication buffers overlap with peak activation tensors.</td>
+<td style="text-align: left;">Decrease <code>limit_all_gathers=True</code> in FSDP; lower <code>bucket_cap_mb</code> in DDP.</td>
+<td style="text-align: left;">Set <code>export NCCL_BUFFSIZE=4194304</code> (4MB down from default 8MB/16MB if GPU memory headroom is critical).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>1.2 Automated CUDA Memory Snapshot Capture Recipe</h3>
+<p>Run this drop-in diagnostic context manager to intercept CUDA OOM events. It generates a comprehensive trace file compatible with the PyTorch Memory Visualizer (<code>https://pytorch.org/memory_viz</code>).</p>
+<pre><code class="language-python">import os
+import sys
+import torch
+from contextlib import contextmanager
+from typing import Generator
+
+@contextmanager
+def record_cuda_memory_on_oom(
+    dump_path: str = &quot;oom_memory_snapshot.pickle&quot;,
+    trace_alloc_history: bool = True,
+    max_entries: int = 100000
+) -&gt; Generator[None, None, None]:
+    &quot;&quot;&quot;
+    Context manager that records CUDA memory allocation history and automatically
+    dumps a snapshot file if a torch.cuda.OutOfMemoryError is raised.
+    Load the resulting pickle file into: https://pytorch.org/memory_viz
+    &quot;&quot;&quot;
+    if not torch.cuda.is_available():
+        yield
+        return
+
+    if trace_alloc_history:
+        # Enable tracking of stack traces for allocations
+        try:
+            torch.cuda.memory._record_memory_history(
+                enabled=True,
+                alloc_trace_max_entries=max_entries,
+                alloc_trace_record_context=True
+            )
+        except Exception as e:
+            print(f&quot;[WARN] Failed to enable CUDA memory history: {str(e)}&quot;, file=sys.stderr)
+
+    try:
+        yield
+    except torch.cuda.OutOfMemoryError as oom_err:
+        print(&quot;\n&quot; + &quot;=&quot; * 80, file=sys.stderr)
+        print(f&quot;[FATAL] CUDA OutOfMemoryError detected! Dumping trace to {dump_path}&quot;, file=sys.stderr)
+        print(f&quot;Allocated: {torch.cuda.memory_allocated() / (1024 ** 2):.2f} MiB&quot;, file=sys.stderr)
+        print(f&quot;Reserved:  {torch.cuda.memory_reserved() / (1024 ** 2):.2f} MiB&quot;, file=sys.stderr)
+        print(f&quot;Max Allocated: {torch.cuda.max_memory_allocated() / (1024 ** 2):.2f} MiB&quot;, file=sys.stderr)
+        print(&quot;=&quot; * 80 + &quot;\n&quot;, file=sys.stderr)
+
+        try:
+            torch.cuda.memory._dump_snapshot(dump_path)
+            print(f&quot;[SUCCESS] Snapshot written to {os.path.abspath(dump_path)}&quot;, file=sys.stderr)
+        except Exception as dump_err:
+            print(f&quot;[ERROR] Could not dump snapshot: {str(dump_err)}&quot;, file=sys.stderr)
+
+        # Re-raise the original OOM for upstream handling
+        raise oom_err
+    finally:
+        if trace_alloc_history:
+            try:
+                torch.cuda.memory._record_memory_history(enabled=False)
+            except Exception:
+                pass
+</code></pre>
+<h4>Usage in Training Loop:</h4>
+<pre><code class="language-python">model = ...
+optimizer = ...
+dataloader = ...
+
+with record_cuda_memory_on_oom(dump_path=&quot;trace_rank_0.pickle&quot;):
+    for step, batch in enumerate(dataloader):
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(**batch)
+        loss = outputs.loss
+        loss.backward()
+        optimizer.step()
+</code></pre>
+<hr />
+<h2>2. PyTorch Profiler Bottleneck Audit Checklist &amp; Recipe</h2>
+<p>High-throughput distributed systems require balancing data ingestion (CPU/Disk), memory bandwidth (GPU HBM), and inter-node networking (NCCL/InfiniBand). Use this checklist and recipe to identify microsecond-level latency traps.</p>
+<h3>2.1 The 10-Point Performance Killer Checklist</h3>
+<ul>
+<li>[ ] <strong>Item Copying During Step Executions</strong>: Any invocation of <code>tensor.item()</code>, <code>tensor.tolist()</code>, or <code>float(loss)</code> inside the hot iteration loop causes an explicit host-device synchronization point, stalling the GPU pipeline while the CPU waits for PCIe transfers.</li>
+<li>[ ] <strong>Dataloader Worker Starvation</strong>: Check for <code>pin_memory=True</code>, <code>num_workers &gt;= 4 * (num_gpus_per_node)</code>, and <code>persistent_workers=True</code>. If GPU utilization drops to 0% at iteration boundaries, the batch loading pipeline is compute-bound or disk-bound.</li>
+<li>[ ] <strong>Optimizer Zeroing Overhead</strong>: <code>optimizer.zero_grad(set_to_none=True)</code> must be used instead of <code>optimizer.zero_grad()</code>. Setting to <code>None</code> avoids reading every tensor element to overwrite it with zero, freeing the backing memory immediately.</li>
+<li>[ ] <strong>FlashAttention Kernel Fallbacks</strong>: Confirm <code>torch.nn.functional.scaled_dot_product_attention</code> (SDPA) executes <code>FlashAttentionV2</code> rather than the <code>Math</code> or <code>MemEfficient</code> fallback. Non-contiguous inputs force memory copies or drop back to slow uncoalesced math paths.</li>
+<li>[ ] <strong>Improper Dynamic Shapes with <code>torch.compile</code></strong>: Dynamically changing sequence lengths trigger constant recompilations (<code>guard failures</code>), stalling execution. Always pad to fixed multiple buckets (e.g., 512, 1024, 2048) or mark shapes dynamic via <code>torch._dynamo.mark_dynamic(tensor, dim)</code>.</li>
+<li>[ ] <strong>CPU-GPU IPC Synchronization via Logging</strong>: Passing CUDA tensors to logging libraries (e.g., WandB, TensorBoard, MLflow) without detachment or on every micro-step forces asynchronous CUDA queues to flush completely.</li>
+<li>[ ] <strong>Suboptimal FSDP Communication Overlap</strong>: If <code>Backward Execution</code> finishes entirely before <code>AllGather</code> or <code>ReduceScatter</code> occurs, forward/backward execution is not overlapping with network communication. <code>limit_all_gathers</code> must be properly balanced.</li>
+<li>[ ] <strong>Redundant Tensor Casts in Hot Loops</strong>: Calling <code>.to(device)</code> or <code>.to(torch.bfloat16)</code> inside model sub-modules repeatedly rather than preparing tensors uniformly inside the <code>collate_fn</code> wastes CUDA stream resources.</li>
+<li>[ ] <strong>Uncoalesced Memory Accesses in Custom Triton / CUDA Kernels</strong>: Strided tensor layouts prevent parallel memory transactions across warps. Ensure tensors passed into custom kernels are made contiguous with <code>.contiguous()</code> at allocation boundaries.</li>
+<li>[ ] <strong>DDP / FSDP Broadcast of Unused Parameters</strong>: Training with <code>find_unused_parameters=True</code> forces a full traversal of the computational graph to detect dead branches, introducing substantial backward-pass latency.</li>
+</ul>
+<hr />
+<h3>2.2 Drop-In PyTorch Profiler Context Wrapper</h3>
+<p>This profiler recipe tracks CPU usage, CUDA runtimes, GPU memory deltas, tensor shapes, and source code callstacks. It exports both Chrome Tracing JSON format (viewable at <code>chrome://tracing</code> or <code>ui.perfetto.dev</code>) and human-readable aggregate metrics.</p>
+<pre><code class="language-python">import os
+import torch
+from contextlib import contextmanager
+from typing import Generator
+
+@contextmanager
+def profile_training_iterations(
+    output_dir: str = &quot;./profiles&quot;,
+    wait_steps: int = 5,
+    warmup_steps: int = 5,
+    active_steps: int = 3,
+    repeat: int = 1
+) -&gt; Generator[torch.profiler.profile, None, None]:
+    &quot;&quot;&quot;
+    Automated PyTorch 2.x profiler with kinetic traces, stack tracing, and memory recording.
+    &quot;&quot;&quot;
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Schedule: Wait -&gt; Warmup -&gt; Active Profiling -&gt; Repeat
+    schedule = torch.profiler.schedule(
+        wait=wait_steps,
+        warmup=warmup_steps,
+        active=active_steps,
+        repeat=repeat
+    )
+
+    def on_trace_ready(prof: torch.profiler.profile):
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        step = prof.step_num
+        trace_file = os.path.join(output_dir, f&quot;trace_rank_{rank}_step_{step}.json.gz&quot;)
+        prof.export_chrome_trace(trace_file)
+
+        # Dump top CPU and CUDA operations by total time
+        table = prof.key_averages(group_by_input_shape=True).table(
+            sort_by=&quot;cuda_time_total&quot;, row_limit=25
+        )
+        with open(os.path.join(output_dir, f&quot;metrics_rank_{rank}_step_{step}.txt&quot;), &quot;w&quot;) as f:
+            f.write(table)
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ],
+        schedule=schedule,
+        on_trace_ready=on_trace_ready,
+        record_shapes=True,
+        profile_memory=True,
+        with_stack=True,
+        with_flops=True
+    ) as prof:
+        yield prof
+</code></pre>
+<h4>Integration Loop:</h4>
+<pre><code class="language-python">with profile_training_iterations(output_dir=&quot;./perf_logs&quot;) as profiler:
+    for step, batch in enumerate(train_dataloader):
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(**batch)
+        loss = outputs.loss
+        loss.backward()
+        optimizer.step()
+
+        profiler.step()  # Advances schedule (wait -&gt; warmup -&gt; active)
+        if step &gt;= (5 + 5 + 3) * 1:  # (wait + warmup + active) * repeat
+            break
+</code></pre>
+<hr />
+<h2>3. Mixed-Precision (AMP bf16/fp16) Sanity Rubric &amp; Instability Matrix</h2>
+<h3>3.1 <code>bfloat16</code> vs <code>float16</code>: Operational Directives</h3>
+<pre><code>                Sign Bit   Exponent Bits   Mantissa (Significand)   Dynamic Range
+FP32               1             8                   23               ~1e-38 to ~3e38
+FP16               1             5                   10               ~6e-5  to 65,504
+BF16               1             8                    7               ~1e-38 to ~3e38
+</code></pre>
+<ol>
+<li><strong>Precision Rule</strong>: Always default to <code>bfloat16</code> on Ampere, Ada Lovelace, and Hopper architectures (A100, H100, L40S). It matches the 8-bit dynamic exponent range of <code>float32</code>, eliminating structural underflow and overflow conditions.</li>
+<li><strong>GradScaler Rule</strong>: </li>
+<li><strong>Under <code>fp16</code></strong>: <code>torch.cuda.amp.GradScaler()</code> is <strong>strictly mandatory</strong>. Without dynamic loss scaling, gradients below $2^{-14}$ ($6.1 \times 10^{-5}$) underflow entirely to zero.</li>
+<li><strong>Under <code>bf16</code></strong>: <code>GradScaler</code> is <strong>prohibited/disabled</strong> (<code>GradScaler(enabled=False)</code>). Scaling provides no numerical advantage because the exponent dynamic range matches FP32, and the scaler operations add runtime latency.</li>
+<li><strong>Module Blacklisting</strong>: Never cast Normalization layers (<code>RMSNorm</code>, <code>LayerNorm</code>) to half-precision (<code>fp16</code> or <code>bf16</code>). Variance computation requires FP32 summation to avoid catastrophic cancellation:
+   $$\sigma = \sqrt{\frac{1}{N} \sum_{i=1}^N (x_i - \mu)^2}$$</li>
+</ol>
+<hr />
+<h3>3.2 Automated Gradient Anomaly and NaN/Inf Diagnostics</h3>
+<p>Use this production monitoring utility to wrap training steps. It identifies precisely which layer introduces a non-finite value into the computational graph during forward or backward passes.</p>
+<pre><code class="language-python">import torch
+import torch.nn as nn
+from typing import Dict, Any
+
+class PrecisionGuard:
+    &quot;&quot;&quot;
+    Monitors, logs, and protects PyTorch modules against NaN/Inf generation
+    during mixed-precision training.
+    &quot;&quot;&quot;
+    def __init__(self, model: nn.Module, enabled: bool = True):
+        self.model = model
+        self.enabled = enabled
+        self._hooks = []
+        if self.enabled:
+            self._register_diagnostic_hooks()
+
+    def _register_diagnostic_hooks(self):
+        for name, module in self.model.named_modules():
+            # Skip parent containers to avoid redundant checks
+            if len(list(module.children())) &gt; 0:
+                continue
+
+            hook_fwd = module.register_forward_hook(self._make_fwd_hook(name))
+            hook_bwd = module.register_full_backward_hook(self._make_bwd_hook(name))
+            self._hooks.extend([hook_fwd, hook_bwd])
+
+    def _make_fwd_hook(self, layer_name: str):
+        def hook(mod, inputs, output):
+            if isinstance(output, torch.Tensor):
+                self._check_tensor(output, f&quot;Forward activation: {layer_name}&quot;)
+            elif isinstance(output, (tuple, list)):
+                for idx, t in enumerate(output):
+                    if isinstance(t, torch.Tensor):
+                        self._check_tensor(t, f&quot;Forward activation: {layer_name}[{idx}]&quot;)
+        return hook
+
+    def _make_bwd_hook(self, layer_name: str):
+        def hook(mod, grad_input, grad_output):
+            if grad_output is not None:
+                for idx, g in enumerate(grad_output):
+                    if isinstance(g, torch.Tensor):
+                        self._check_tensor(g, f&quot;Backward grad_output: {layer_name}[{idx}]&quot;)
+            if grad_input is not None:
+                for idx, g in enumerate(grad_input):
+                    if isinstance(g, torch.Tensor):
+                        self._check_tensor(g, f&quot;Backward grad_input: {layer_name}[{idx}]&quot;)
+        return hook
+
+    @staticmethod
+    def _check_tensor(t: torch.Tensor, location_info: str):
+        if not t.is_floating_point():
+            return
+        if torch.isnan(t).any():
+            raise FloatingPointError(f&quot;[CRITICAL] NaN encountered in: {location_info}&quot;)
+        if torch.isinf(t).any():
+            raise FloatingPointError(f&quot;[CRITICAL] Inf encountered in: {location_info}&quot;)
+
+    def teardown(self):
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+
+def train_step_amp_safe(
+    model: nn.Module,
+    batch: Dict[str, torch.Tensor],
+    optimizer: torch.optim.Optimizer,
+    device_type: str = &quot;cuda&quot;,
+    precision: torch.dtype = torch.bfloat16,
+) -&gt; float:
+    &quot;&quot;&quot;
+    Executes a hardened forward/backward pass with bfloat16 mixed precision.
+    &quot;&quot;&quot;
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+
+    with torch.autocast(device_type=device_type, dtype=precision):
+        outputs = model(**batch)
+        loss = outputs[&quot;loss&quot;] if isinstance(outputs, dict) else outputs[0]
+
+    # Check for loss stability before calling backward
+    if torch.isnan(loss) or torch.isinf(loss):
+        raise FloatingPointError(f&quot;Step aborted: Non-finite loss value {loss.item()}&quot;)
+
+    loss.backward()
+
+    # Pre-step gradient unscaling and clipping
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+    optimizer.step()
+
+    return loss.detach().item()
+</code></pre>
+<hr />
+<h2>4. Hardware Scaling Cheatsheet: A100, H100, L40S Clusters</h2>
+<p>Hardware parameters dictate optimal sharding strategies, micro-batch sizes, and network transport configurations.</p>
+<h3>4.1 Comparative Micro-Architecture Specifications</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric / Parameter</th>
+<th style="text-align: left;">NVIDIA A100-80GB (SXM4)</th>
+<th style="text-align: left;">NVIDIA H100-80GB (SXM5)</th>
+<th style="text-align: left;">NVIDIA L40S-48GB (PCIe Gen4)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Compute Architecture</strong></td>
+<td style="text-align: left;">Ampere (SM80)</td>
+<td style="text-align: left;">Hopper (SM90)</td>
+<td style="text-align: left;">Ada Lovelace (SM89)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>HBM / VRAM Capacity</strong></td>
+<td style="text-align: left;">80 GiB HBM2e</td>
+<td style="text-align: left;">80 GiB HBM3</td>
+<td style="text-align: left;">48 GiB GDDR6 (Non-HBM)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Peak Memory Bandwidth</strong></td>
+<td style="text-align: left;">2,039 GB/s</td>
+<td style="text-align: left;">3,350 GB/s</td>
+<td style="text-align: left;">864 GB/s</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tensor Core Flops (BF16)</strong></td>
+<td style="text-align: left;">312 TFLOPS</td>
+<td style="text-align: left;">989 TFLOPS (1,979 w/ Sparsity)</td>
+<td style="text-align: left;">366 TFLOPS (733 w/ Sparsity)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FP8 Support</strong></td>
+<td style="text-align: left;">No (Emulated via SW)</td>
+<td style="text-align: left;">Native (Transformer Engine)</td>
+<td style="text-align: left;">Native (Ada Tensor Cores)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Interconnect Type</strong></td>
+<td style="text-align: left;">NVLink 3 (Crossbar)</td>
+<td style="text-align: left;">NVLink 4 (Direct Non-blocking)</td>
+<td style="text-align: left;">PCIe Gen4 x16 Only</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Interconnect Bandwidth</strong></td>
+<td style="text-align: left;">600 GB/s (Bidirectional)</td>
+<td style="text-align: left;">900 GB/s (Bidirectional)</td>
+<td style="text-align: left;">64 GB/s (Bidirectional)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Max Recommended Sequence</strong></td>
+<td style="text-align: left;">8k - 16k context</td>
+<td style="text-align: left;">32k - 64k+ context</td>
+<td style="text-align: left;">4k - 8k context</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Distributed Bottleneck</strong></td>
+<td style="text-align: left;">Compute Bound (BF16)</td>
+<td style="text-align: left;">Memory Bandwidth Bound</td>
+<td style="text-align: left;">Interconnect / Comm Bound</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>4.2 Optimal Execution Strategies per Architecture</h3>
+<pre><code>                    ┌────────────────────────────────────────────────────────┐
+                    │               Hardware Decision Strategy               │
+                    └────────────────────────────────────────────────────────┘
+                                                 │
+                   Is multi-GPU connected via NVLink (SXM)?
+                                ├── YES ──► A100 / H100 (SXM)
+                                └── NO  ──► L40S (PCIe)
+                                                 │
+        ┌────────────────────────────────────────┴────────────────────────────────────────┐
+        ▼                                                                                 ▼
+┌─────────────────────────────────┐                                       ┌─────────────────────────────────┐
+│       A100 / H100 (SXM)         │                                       │           L40S (PCIe)           │
+├─────────────────────────────────┤                                       ├─────────────────────────────────┤
+│ • Full FSDP Sharding (ZeRO-3)   │                                       │ • Avoid Full FSDP (AllGather    │
+│ • High Comm Overlap Efficiency  │                                       │   chokes 64 GB/s PCIe)          │
+│ • SXM HBM handles large buckets │                                       │ • Use DDP or FSDP Shard-Grad-Op │
+│ • NCCL over crossbar NVLink     │                                       │   (ZeRO-2 equivalent)           │
+│ • H100: Use Native FP8 + TMA    │                                       │ • FlashAttention-2 Required to  │
+│   (Tensor Memory Accelerator)   │                                       │   compensate for 864 GB/s GDDR6 │
+└─────────────────────────────────┘                                       └─────────────────────────────────┘
+</code></pre>
+<h4>Architecture-Specific Tuning Directives:</h4>
+<ol>
+<li><strong>NVIDIA A100-SXM4</strong>:</li>
+<li>Optimal Sharding: <code>FSDP ShardingStrategy.FULL_SHARD</code>.</li>
+<li><code>torch.compile</code>: Mode <code>default</code>. Dynamic shapes are preferred to avoid high compile-time overhead.</li>
+<li>
+<p>Attention: FlashAttention-2 via PyTorch native SDPA (<code>torch.backends.cuda.enable_flash_sdp(True)</code>).</p>
+</li>
+<li>
+<p><strong>NVIDIA H100-SXM5</strong>:</p>
+</li>
+<li>Optimal Sharding: <code>FSDP ShardingStrategy.HYBRID_SHARD</code> across nodes, <code>FULL_SHARD</code> intra-node.</li>
+<li><code>torch.compile</code>: Mode <code>max-autotune</code> with inductor FP8 matrix multiplication paths.</li>
+<li>Precision: Use <code>torch.float8_e4m3fn</code> for forward GEMMs and <code>torch.float8_e5m2</code> for gradients.</li>
+<li>
+<p>Set environment variable: <code>export TORCH_CUDA_ARCH_LIST="9.0"</code>.</p>
+</li>
+<li>
+<p><strong>NVIDIA L40S-PCIe</strong>:</p>
+</li>
+<li>Optimal Sharding: <strong>Never</strong> run <code>FULL_SHARD</code> on clusters $&gt; 8$ GPUs. PCIe bandwidth (64 GB/s) is $14\times$ slower than H100 NVLink, which creates massive AllGather bottlenecks.</li>
+<li>Use <code>FSDP ShardingStrategy.SHARD_GRAD_OP</code> (ZeRO-2). Keeps model parameters resident across the forward pass, transmitting only during the backward gradient reduction.</li>
+<li>Set micro-batch size low ($1$ to $2$) and leverage DeepSpeed or FSDP CPU-offloading if parameter footprint approaches 38 GiB.</li>
+</ol>
+<hr />
+<h2>5. The High-Throughput Training Swipe File</h2>
+<h3>5.1 Hardened NCCL Cluster Launch Shell Script</h3>
+<p>Execute this configuration script to run multi-node distributed training jobs. It tunes OS socket buffers, InfiniBand settings, and PyTorch allocator variables.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ==============================================================================
+# Production PyTorch 2.x Distributed Launch Configuration
+# Optimized for A100/H100 SXM and L40S Clustered Instances
+# ==============================================================================
+
+set -eo pipefail
+
+# --- Memory Allocation &amp; PyTorch 2.x Dynamics ---
+export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=&quot;expandable_segments:True,max_split_size_mb:128&quot;
+export CUDA_DEVICE_MAX_CONNECTIONS=1  # Ensures strict compute/comm overlap consistency
+
+# --- NCCL Network Performance Tuning ---
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT,COLL,ENV
+export NCCL_BUFFSIZE=8388608          # 8MB internal communication buffer per channel
+export NCCL_NET_GDR_LEVEL=5           # Direct GPU-to-InfiniBand RDMA (NVLink Bridge + NIC)
+export NCCL_P2P_DISABLE=0             # Enable Peer-to-Peer direct access over NVLink
+export NCCL_IB_DISABLE=0              # Use InfiniBand where detected
+export NCCL_IB_CUDA_SUPPORT=1         # Enable CUDA-aware InfiniBand verbs
+
+# Explicit interface selection (Adjust `bond0` or `eth0` per host setup)
+# export NCCL_SOCKET_IFNAME=&quot;eth0,bond0&quot;
+
+# --- Hardware Architecture Flags ---
+# Set for Hopper (SM90) or Ampere (SM80)
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+export TORCH_DISTRIBUTED_DEBUG=INFO
+
+NUM_GPUS=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
+NODE_RANK=${NODE_RANK:-0}
+NNODES=${NNODES:-1}
+MASTER_ADDR=${MASTER_ADDR:-&quot;127.0.0.1&quot;}
+MASTER_PORT=${MASTER_PORT:-29500}
+
+echo &quot;Detected ${NUM_GPUS} GPUs on Node ${NODE_RANK} of ${NNODES}. Master: ${MASTER_ADDR}:${MASTER_PORT}&quot;
+
+# Launch via torchrun
+torchrun \
+    --nproc_per_node=&quot;${NUM_GPUS}&quot; \
+    --nnodes=&quot;${NNODES}&quot; \
+    --node_rank=&quot;${NODE_RANK}&quot; \
+    --master_addr=&quot;${MASTER_ADDR}&quot; \
+    --master_port=&quot;${MASTER_PORT}&quot; \
+    train_engine.py &quot;$@&quot;
+</code></pre>
+<hr />
+<h3>5.2 Enterprise Production Engine: FSDP + FlashAttention + <code>torch.compile</code></h3>
+<p>This template runs a standard HuggingFace-compatible Transformer model with mixed precision (<code>bfloat16</code>), activation checkpointing, explicit FSDP sharding wrapping, and PyTorch 2.x Inductor compilation.</p>
+<p>```python
+import os
+import functools
+import torch
+import torch.nn as nn
+import torch.distributed as dist
+from torch.distributed.fsdp import (
+    FullyShardedDataParallel as FSDP,
+    ShardingStrategy,
+    MixedPrecision,
+    BackwardPrefetch,
+    CPUOffload,
+)
+from torch.distributed.fsdp.wrap import (
+    transformer_auto_wrap_policy,
+    size_based_auto_wrap_policy,
+)
+from transformers import AutoModelForCausalLM, AutoConfig</p>
+<p>def setup_distributed():
+    """Initializes standard PyTorch distributed process groups."""
+    dist.init_process_group(backend="nccl")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    return local_rank</p>
+<p>def clean_distributed():
+    """Destroys process groups to avoid leaked IPC handles."""
+    dist.barrier()
+    dist.destroy_process_group()</p>
+<p>def build_production_fsdp_model(
+    model_name: str,
+    target_transformer_layer_cls: set,
+    use_cpu_offload: bool = False,
+    compile_model: bool = True
+) -&gt; nn.Module:
+    """
+    Constructs, shards, wraps, and compiles a large transformer model.
+    """
+    local_rank = int(os.environ["LOCAL_RANK"])</p>
+<pre><code># 1. Mixed Precision Setup
+# Keep Norms and Buffers in float32 for training stability
+fsdp_mixed_precision = MixedPrecision(
+    param_dtype=torch.bfloat16,
+    reduce_dtype=torch.bfloat16,
+    buffer_dtype=torch.float32,
+)
+
+# 2. Layer-wise Auto-Wrap Policy
+# Prevents huge activation accumulation by keeping boundaries shard-aware
+auto_wrap_policy = functools.partial(
+    transformer_auto_wrap_policy,
+    transformer_layer_cls=target_transformer_layer_cls,
+)
+
+# 3. Instantiate model directly on meta device to prevent host memory exhaustion
+# For large checkpoints, load via streaming state dict
+config = AutoConfig.from_pretrained(model_name)
+</code></pre>
+</body>
+</html>
