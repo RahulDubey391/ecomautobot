@@ -92,7 +92,6 @@ def publish_product_by_slug(
             customizable_price=bool(manifest.get("customizable_price", False)),
             suggested_price_cents=manifest.get("suggested_price_cents"),
             tags=manifest.get("tags", []),
-            file_urls=file_urls,
         )
 
     # 1b. Embed the attached deliverable file directly onto the Gumroad Content tab (`rich_content` fileEmbed)
