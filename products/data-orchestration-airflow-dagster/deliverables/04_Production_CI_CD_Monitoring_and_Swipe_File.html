@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Data Orchestration Engineering Manual: Production Airflow, Dagster, Dynamic Pipelines & Resilient DAGs</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Enterprise CI/CD, Pytest DAG Validation &amp; Production Swipe File</h1>
+<p>This module provides the production testing suite, automated deployment pipelines, telemetry infrastructure, and incident runbooks required to operate Apache Airflow and Dagster at scale without unhandled runtime failures.</p>
+<hr />
+<h2>1. Automated Testing Suite for Orchestration</h2>
+<p>Pipeline failures should be intercepted before code enters a staging or production branch. Orchestration testing requires a tiered testing pyramid:</p>
+<ol>
+<li><strong>AST-Based Static Analysis:</strong> Parses the raw Python syntax tree to block architectural anti-patterns (such as top-level network requests or unconfigured timeouts) without executing the Python runtime.</li>
+<li><strong>DAG Integrity &amp; Graph Topology Unit Testing:</strong> Verifies that the orchestration engine can parse all DAG objects, cycles do not exist, and enterprise-mandated default configurations are present.</li>
+<li><strong>Data Asset Logic Testing:</strong> Evaluates individual transformation logic within Dagster Software-Defined Assets and Airflow <code>@task</code> definitions using mocked dependencies and in-memory execution contexts.</li>
+</ol>
+<pre><code>                    ┌───────────────────────────────┐
+                    │     Integration &amp; Staging     │  &lt;-- Mock External Systems
+                    │      End-to-End Triggers      │      (S3, Snowflake, Trino)
+                    ├───────────────────────────────┤
+                    │    Asset &amp; Task Unit Tests    │  &lt;-- Pure Python Logic / Mocked
+                    │ (Dagster Assets, @task units) │      I/O Managers / build_op_context
+                    ├───────────────────────────────┤
+                    │    DAG Structural Integrity   │  &lt;-- Pytest DAG Engine Imports,
+                    │ (Cyclicity, Retries, SLAs)    │      DAGBag Parse Validation
+                    ├───────────────────────────────┤
+                    │    AST Static Linting Suite   │  &lt;-- ast.NodeVisitor: Blocks Top-Level
+                    │  (Zero Code Execution Layer)  │      I/O, Enforces Retries/Timeouts
+                    └───────────────────────────────┘
+</code></pre>
+<hr />
+<h3>AST-Based Orchestration Linter</h3>
+<p>Running top-level code (such as database queries, API calls, or dynamic imports inside global scope) degrades scheduler performance. When an Airflow Scheduler loops through the <code>dags/</code> directory every 30 seconds, top-level network calls induce high latency, leading to scheduler heartbeat timeouts.</p>
+<p>The following script uses Python's native <code>ast</code> (Abstract Syntax Tree) module to lint orchestration code before imports are resolved:</p>
+<pre><code class="language-python"># scripts/lint_dag_ast.py
+&quot;&quot;&quot;
+Enterprise AST Static Analysis for Airflow and Dagster Pipeline Definitions.
+Validates structural invariants without importing DAG code into the runtime.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import ast
+import os
+import sys
+from pathlib import Path
+
+
+class OrchestrationASTLinter(ast.NodeVisitor):
+    def __init__(self, filename: str) -&gt; None:
+        self.filename = filename
+        self.errors: list[str] = []
+        self._in_dag_context = False
+        self._has_valid_dag_assignment = False
+
+    def visit_Import(self, node: ast.Import) -&gt; None:
+        for alias in node.names:
+            if alias.name in (&quot;requests&quot;, &quot;urllib3&quot;, &quot;httpx&quot;, &quot;socket&quot;):
+                self.errors.append(
+                    f&quot;{self.filename}:{node.lineno}: Banned network library '{alias.name}' &quot;
+                    &quot;imported at top-level. Wrap network calls inside a TaskFlow decorated &quot;
+                    &quot;function or custom Operator.&quot;
+                )
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -&gt; None:
+        if node.module in (&quot;requests&quot;, &quot;urllib3&quot;, &quot;httpx&quot;, &quot;psycopg2&quot;, &quot;snowflake.connector&quot;):
+            self.errors.append(
+                f&quot;{self.filename}:{node.lineno}: Banned database/network client module '{node.module}' &quot;
+                &quot;imported at top-level. Defer imports inside task execution context.&quot;
+            )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -&gt; None:
+        # Detect calls to banned direct engine executions (e.g., requests.get(), engine.execute())
+        if isinstance(node.func, ast.Attribute):
+            if node.func.attr in (&quot;execute&quot;, &quot;fetchall&quot;, &quot;get&quot;, &quot;post&quot;, &quot;put&quot;, &quot;delete&quot;):
+                # Permit if inside a function definition, reject if at module top-level
+                if not self._is_inside_function(node):
+                    self.errors.append(
+                        f&quot;{self.filename}:{node.lineno}: Forbidden dynamic execution call &quot;
+                        f&quot;'.{node.func.attr}()' detected at top-level scope.&quot;
+                    )
+
+        # Inspect DAG constructor signatures for mandatory configuration
+        if isinstance(node.func, ast.Name) and node.func.id == &quot;DAG&quot;:
+            self._validate_dag_constructor(node)
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == &quot;DAG&quot;:
+            self._validate_dag_constructor(node)
+
+        self.generic_visit(node)
+
+    def _is_inside_function(self, node: ast.AST) -&gt; bool:
+        &quot;&quot;&quot;Determines if a node is nested within a FunctionDef or AsyncFunctionDef.&quot;&quot;&quot;
+        parent = getattr(node, &quot;_parent&quot;, None)
+        while parent:
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return True
+            parent = getattr(parent, &quot;_parent&quot;, None)
+        return False
+
+    def _validate_dag_constructor(self, node: ast.Call) -&gt; None:
+        expected_params = {&quot;dag_id&quot;, &quot;default_args&quot;, &quot;schedule&quot;}
+        assigned_params = set()
+
+        # Check positional arguments (pos 0 is dag_id)
+        if node.args:
+            assigned_params.add(&quot;dag_id&quot;)
+
+        for kw in node.keywords:
+            if kw.arg:
+                assigned_params.add(kw.arg)
+
+        # Verify DAG ID matches filename conventions
+        if node.keywords:
+            for kw in node.keywords:
+                if kw.arg == &quot;dag_id&quot; and isinstance(kw.value, ast.Constant):
+                    dag_id_val = kw.value.value
+                    expected_prefix = Path(self.filename).stem
+                    if not dag_id_val.startswith(expected_prefix):
+                        self.errors.append(
+                            f&quot;{self.filename}:{node.lineno}: dag_id '{dag_id_val}' must be &quot;
+                            f&quot;prefixed with or match the filename '{expected_prefix}'.&quot;
+                        )
+
+        # Enforce execution timeout / default_args presence
+        if &quot;default_args&quot; not in assigned_params:
+            self.errors.append(
+                f&quot;{self.filename}:{node.lineno}: Airflow DAG instantiated without 'default_args'. &quot;
+                &quot;Must supply default_args with retries, retry_delay, and execution_timeout.&quot;
+            )
+
+
+def set_ast_parents(root: ast.AST) -&gt; None:
+    &quot;&quot;&quot;Populates _parent references on AST nodes for ancestry tracing.&quot;&quot;&quot;
+    for parent in ast.walk(root):
+        for child in ast.iter_child_nodes(parent):
+            setattr(child, &quot;_parent&quot;, parent)
+
+
+def lint_file(file_path: Path) -&gt; list[str]:
+    try:
+        source = file_path.read_text(encoding=&quot;utf-8&quot;)
+        tree = ast.parse(source, filename=str(file_path))
+    except SyntaxError as e:
+        return [f&quot;{file_path}:{e.lineno}: SyntaxError while parsing AST: {e.msg}&quot;]
+
+    set_ast_parents(tree)
+    linter = OrchestrationASTLinter(str(file_path))
+    linter.visit(tree)
+    return linter.errors
+
+
+def main() -&gt; None:
+    dag_directories = [&quot;dags&quot;, &quot;orchestration/dags&quot;]
+    files_to_check: list[Path] = []
+
+    for d in dag_directories:
+        p = Path(d)
+        if p.exists():
+            files_to_check.extend([f for f in p.rglob(&quot;*.py&quot;) if not f.name.startswith(&quot;__&quot;)])
+
+    if not files_to_check:
+        print(&quot;[AST Linter] No pipeline files found to analyze.&quot;)
+        sys.exit(0)
+
+    total_violations: list[str] = []
+    for file_path in files_to_check:
+        violations = lint_file(file_path)
+        total_violations.extend(violations)
+
+    if total_violations:
+        print(f&quot;[AST Linter] FAILED: {len(total_violations)} syntax policy violations detected:\n&quot;)
+        for err in total_violations:
+            print(f&quot;  [ERROR] {err}&quot;)
+        sys.exit(1)
+
+    print(f&quot;[AST Linter] SUCCESS: {len(files_to_check)} DAG files verified. No AST anti-patterns detected.&quot;)
+    sys.exit(0)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h3>Pytest DAG Structural Integrity Engine</h3>
+<p>This test suite executes in your CI runner under standard Python execution. It imports the Airflow <code>DagBag</code> using production parameters, checking for cyclicity, import timeouts, missing tags, and unhandled task-level exceptions.</p>
+<pre><code class="language-python"># tests/test_dag_integrity.py
+&quot;&quot;&quot;
+Structural and behavioral integrity suite for Apache Airflow DAGs.
+Evaluates parsing success, acyclicity, timeout bounds, and default argument enforcement.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import datetime
+from pathlib import Path
+
+import pytest
+from airflow.models import DagBag
+from airflow.utils.dag_cycle_tester import check_cycle
+
+DAGS_FOLDER = Path(__file__).parent.parent / &quot;dags&quot;
+
+
+@pytest.fixture(scope=&quot;session&quot;)
+def dag_bag() -&gt; DagBag:
+    &quot;&quot;&quot;Loads the production DagBag with full processing and cycle detection.&quot;&quot;&quot;
+    return DagBag(
+        dag_folder=str(DAGS_FOLDER),
+        include_examples=False,
+        read_dags_from_db=False,
+    )
+
+
+def test_dag_bag_import_errors(dag_bag: DagBag) -&gt; None:
+    &quot;&quot;&quot;Validates that all DAG files parse without import exceptions or syntax failures.&quot;&quot;&quot;
+    error_traces = []
+    for filepath, error in dag_bag.import_errors.items():
+        error_traces.append(f&quot;File: {filepath}\nTraceback: {error}\n{'-' * 80}&quot;)
+
+    assert not dag_bag.import_errors, (
+        f&quot;DagBag imported with {len(dag_bag.import_errors)} errors:\n&quot;
+        + &quot;\n&quot;.join(error_traces)
+    )
+
+
+def test_dags_exist(dag_bag: DagBag) -&gt; None:
+    &quot;&quot;&quot;Ensures that the DAG loading mechanism discovered pipeline definitions.&quot;&quot;&quot;
+    assert len(dag_bag.dags) &gt; 0, f&quot;No DAGs located in path: {DAGS_FOLDER}&quot;
+
+
+@pytest.mark.parametrize(
+    &quot;dag_id&quot;,
+    [
+        dag_id
+        for dag_id, dag in DagBag(
+            dag_folder=str(DAGS_FOLDER),
+            include_examples=False,
+            read_dags_from_db=False,
+        ).dags.items()
+    ],
+)
+class TestDAGPolicies:
+    def test_acyclic_topology(self, dag_bag: DagBag, dag_id: str) -&gt; None:
+        &quot;&quot;&quot;Enforces that DAGs do not contain cyclic dependencies.&quot;&quot;&quot;
+        dag = dag_bag.get_dag(dag_id)
+        assert dag is not None
+        # Airflow's internal cycle checker raises AirflowDagCycleException if cycles exist
+        check_cycle(dag)
+
+    def test_mandatory_tags(self, dag_bag: DagBag, dag_id: str) -&gt; None:
+        &quot;&quot;&quot;Enforces operational discovery metadata through mandatory tags.&quot;&quot;&quot;
+        dag = dag_bag.get_dag(dag_id)
+        assert dag.tags, f&quot;DAG '{dag_id}' must define at least one tag.&quot;
+
+        required_tag_domains = {&quot;tier-1&quot;, &quot;tier-2&quot;, &quot;tier-3&quot;, &quot;analytics&quot;, &quot;infrastructure&quot;}
+        has_valid_domain_tag = any(tag in required_tag_domains for tag in dag.tags)
+        assert has_valid_domain_tag, (
+            f&quot;DAG '{dag_id}' tags {dag.tags} do not contain an approved domain tag: {required_tag_domains}&quot;
+        )
+
+    def test_default_args_retries(self, dag_bag: DagBag, dag_id: str) -&gt; None:
+        &quot;&quot;&quot;Ensures transient failure mitigation is enabled on all tasks.&quot;&quot;&quot;
+        dag = dag_bag.get_dag(dag_id)
+        for task in dag.tasks:
+            assert task.retries is not None, f&quot;Task '{task.task_id}' in DAG '{dag_id}' has retries set to None.&quot;
+            assert task.retries &gt;= 1, (
+                f&quot;Task '{task.task_id}' in DAG '{dag_id}' must have at least 1 retry configured. Current: {task.retries}&quot;
+            )
+
+    def test_task_execution_timeouts(self, dag_bag: DagBag, dag_id: str) -&gt; None:
+        &quot;&quot;&quot;Ensures every individual task has a defined execution timeout to prevent worker starvation.&quot;&quot;&quot;
+        dag = dag_bag.get_dag(dag_id)
+        for task in dag.tasks:
+            assert task.execution_timeout is not None, (
+                f&quot;Task '{task.task_id}' in DAG '{dag_id}' must define an explicit 'execution_timeout' &quot;
+                f&quot;(datetime.timedelta) to prevent slot-hanging deadlocks.&quot;
+            )
+            assert task.execution_timeout &lt;= datetime.timedelta(hours=4), (
+                f&quot;Task '{task.task_id}' in DAG '{dag_id}' timeout ({task.execution_timeout}) exceeds &quot;
+                f&quot;the cluster ceiling of 4 hours.&quot;
+            )
+
+    def test_no_taskflow_raw_dict_returns_without_typing(self, dag_bag: DagBag, dag_id: str) -&gt; None:
+        &quot;&quot;&quot;Validates that dynamically generated tasks provide return annotations.&quot;&quot;&quot;
+        dag = dag_bag.get_dag(dag_id)
+        for task in dag.tasks:
+            # Detect TaskFlow decorated tasks
+            if hasattr(task, &quot;python_callable&quot;) and task.python_callable:
+                callable_obj = task.python_callable
+                annotations = getattr(callable_obj, &quot;__annotations__&quot;, {})
+                if &quot;return&quot; in annotations:
+                    assert annotations[&quot;return&quot;] is not None, (
+                        f&quot;Task '{task.task_id}' in DAG '{dag_id}' explicitly specifies None as return type &quot;
+                        &quot;while utilizing data orchestration flow.&quot;
+                    )
+</code></pre>
+<hr />
+<h3>Dagster Software-Defined Asset Testing</h3>
+<p>Dagster's execution model allows isolated unit testing of data assets using <code>materialize</code> and <code>materialize_to_memory</code>, combined with mocked resources and synthetic upstream dependencies.</p>
+<pre><code class="language-python"># tests/test_dagster_assets.py
+&quot;&quot;&quot;
+Unit test suite for Dagster Software-Defined Assets.
+Executes transformations in memory with mock storage, schemas, and credentials.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+from dagster import (
+    AssetExecutionContext,
+    AssetIn,
+    Config,
+    IOManager,
+    ResourceDefinition,
+    asset,
+    build_asset_context,
+    materialize,
+    materialize_to_memory,
+)
+
+
+# ---------------------------------------------------------
+# Production Asset Definitions
+# ---------------------------------------------------------
+class PipelineRunConfig(Config):
+    environment: str = &quot;staging&quot;
+    batch_size: int = 5000
+
+
+@asset(
+    group_name=&quot;core_finance&quot;,
+    compute_kind=&quot;pandas&quot;,
+    description=&quot;Transforms raw immutable financial transactions into categorized records.&quot;,
+)
+def clean_transactions(
+    context: AssetExecutionContext,
+    config: PipelineRunConfig,
+    raw_transactions: pd.DataFrame,
+) -&gt; pd.DataFrame:
+    context.log.info(f&quot;Processing transactions for env: {config.environment} with batch: {config.batch_size}&quot;)
+
+    # Validation logic
+    required_cols = {&quot;tx_id&quot;, &quot;amount&quot;, &quot;status&quot;}
+    if not required_cols.issubset(raw_transactions.columns):
+        missing = required_cols - set(raw_transactions.columns)
+        raise ValueError(f&quot;Schema violation: Missing required columns: {missing}&quot;)
+
+    # Transformation
+    cleaned = raw_transactions.dropna(subset=[&quot;tx_id&quot;]).copy()
+    cleaned[&quot;amount&quot;] = cleaned[&quot;amount&quot;].astype(float)
+    cleaned = cleaned[cleaned[&quot;status&quot;] == &quot;SUCCESS&quot;]
+    cleaned[&quot;processed_at&quot;] = pd.Timestamp.utcnow()
+
+    return cleaned
+
+
+@asset(
+    group_name=&quot;core_finance&quot;,
+    ins={&quot;clean_transactions&quot;: AssetIn(key=&quot;clean_transactions&quot;)},
+)
+def transaction_metrics(clean_transactions: pd.DataFrame) -&gt; dict[str, float]:
+    return {
+        &quot;total_volume&quot;: float(clean_transactions[&quot;amount&quot;].sum()),
+        &quot;average_transaction&quot;: float(clean_transactions[&quot;amount&quot;].mean()),
+        &quot;count&quot;: float(len(clean_transactions)),
+    }
+
+
+# ---------------------------------------------------------
+# Test Cases
+# ---------------------------------------------------------
+def test_clean_transactions_direct_execution() -&gt; None:
+    &quot;&quot;&quot;Executes the asset function directly with synthetic data and a mock context.&quot;&quot;&quot;
+    raw_data = pd.DataFrame(
+        {
+            &quot;tx_id&quot;: [&quot;a1&quot;, &quot;b2&quot;, None, &quot;d4&quot;],
+            &quot;amount&quot;: [&quot;120.50&quot;, &quot;450.00&quot;, &quot;99.00&quot;, &quot;12.00&quot;],
+            &quot;status&quot;: [&quot;SUCCESS&quot;, &quot;FAILED&quot;, &quot;SUCCESS&quot;, &quot;SUCCESS&quot;],
+        }
+    )
+
+    context = build_asset_context()
+    config = PipelineRunConfig(environment=&quot;test&quot;, batch_size=100)
+
+    result_df = clean_transactions(context=context, config=config, raw_transactions=raw_data)
+
+    assert isinstance(result_df, pd.DataFrame)
+    assert len(result_df) == 2  # Filters out null tx_id and FAILED status
+    assert list(result_df[&quot;tx_id&quot;]) == [&quot;a1&quot;, &quot;d4&quot;]
+    assert result_df[&quot;amount&quot;].dtype == float
+    assert result_df[&quot;amount&quot;].sum() == pytest.approx(132.50)
+
+
+def test_clean_transactions_missing_columns() -&gt; None:
+    &quot;&quot;&quot;Validates that the asset raises an informative ValueError on corrupted inputs.&quot;&quot;&quot;
+    invalid_data = pd.DataFrame({&quot;incorrect_column&quot;: [1, 2, 3]})
+    context = build_asset_context()
+    config = PipelineRunConfig()
+
+    with pytest.raises(ValueError, match=&quot;Schema violation: Missing required columns&quot;):
+        clean_transactions(context=context, config=config, raw_transactions=invalid_data)
+
+
+def test_asset_graph_materialization_to_memory() -&gt; None:
+    &quot;&quot;&quot;Materializes the multi-asset dependency graph end-to-end entirely in RAM.&quot;&quot;&quot;
+    raw_data = pd.DataFrame(
+        {
+            &quot;tx_id&quot;: [&quot;tx-001&quot;, &quot;tx-002&quot;, &quot;tx-003&quot;],
+            &quot;amount&quot;: [100.0, 250.0, 50.0],
+            &quot;status&quot;: [&quot;SUCCESS&quot;, &quot;SUCCESS&quot;, &quot;SUCCESS&quot;],
+        }
+    )
+
+    @asset
+    def raw_transactions() -&gt; pd.DataFrame:
+        return raw_data
+
+    result = materialize_to_memory(
+        [raw_transactions, clean_transactions, transaction_metrics],
+        run_config={&quot;ops&quot;: {&quot;clean_transactions&quot;: {&quot;config&quot;: {&quot;environment&quot;: &quot;test&quot;, &quot;batch_size&quot;: 10}}}},
+    )
+
+    assert result.success
+    metrics = result.output_for_node(&quot;transaction_metrics&quot;)
+    assert metrics[&quot;total_volume&quot;] == 400.0
+    assert metrics[&quot;count&quot;] == 3.0
+</code></pre>
+<hr />
+<h2>2. Enterprise CI/CD Deployment Pipelines</h2>
+<p>Deploying orchestrator state across cloud systems requires strict separation of steps: parallel linting and unit verification must execute entirely before deployment jobs trigger.</p>
+<h3>GitHub Actions Matrix Workflow</h3>
+<p>The following complete pipeline enforces automated static analysis, Pytest unit tests, and conditional deployments for Astronomer, Google Cloud Composer, and Dagster Cloud:</p>
+<pre><code class="language-yaml"># .github/workflows/deploy_orchestration.yaml
+name: Orchestration CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: &quot;3.11&quot;
+  POETRY_VERSION: &quot;1.8.2&quot;
+
+jobs:
+  lint-and-validate:
+    name: Code Quality &amp; Static Linting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: &quot;pip&quot;
+
+      - name: Install Development Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff black astpretty
+
+      - name: Run Ruff Formatter &amp; Linter
+        run: |
+          ruff check dags/ tests/
+          ruff format --check dags/ tests/
+
+      - name: Execute AST Orchestration Rules Linter
+        run: |
+          python scripts/lint_dag_ast.py
+
+  unit-tests:
+    name: Pytest Unit &amp; Topology Engine
+    runs-on: ubuntu-latest
+    needs: [lint-and-validate]
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python Runtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: &quot;pip&quot;
+
+      - name: Install Test Suite Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-cov pandas \
+            apache-airflow==2.9.1 \
+            dagster==1.7.3 \
+            --constraint &quot;https://raw.githubusercontent.com/apache/airflow/constraints-2.9.1/constraints-3.11.txt&quot;
+
+      - name: Run Pytest Suites
+        env:
+          AIRFLOW__CORE__LOAD_EXAMPLES: &quot;False&quot;
+          AIRFLOW__CORE__UNIT_TEST_MODE: &quot;True&quot;
+        run: |
+          pytest tests/ -v --cov=dags --cov-report=term-missing --cov-report=xml
+
+      - name: Upload Test Coverage Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # -------------------------------------------------------------
+  # DEPLOYMENT TARGET: ASTRONOMER (ASTRO CLI)
+  # -------------------------------------------------------------
+  deploy-astronomer:
+    name: Deploy to Astronomer (Airflow)
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    if: github.ref == 'refs/heads/main' &amp;&amp; github.event_name == 'push'
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+
+      - name: Download Astro CLI
+        run: |
+          curl -sSL install.astronomer.io | sudo bash -s -- v1.25.0
+
+      - name: Deploy Image and DAGs to Astronomer Cloud
+        env:
+          ASTRO_API_TOKEN: ${{ secrets.ASTRO_API_TOKEN }}
+        run: |
+          astro deploy ${{ secrets.ASTRO_DEPLOYMENT_ID }} --force
+
+  # -------------------------------------------------------------
+  # DEPLOYMENT TARGET: GOOGLE CLOUD COMPOSER
+  # -------------------------------------------------------------
+  deploy-composer:
+    name: Deploy to GCP Cloud Composer
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    if: github.ref == 'refs/heads/main' &amp;&amp; github.event_name == 'push'
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Sync DAGs and Plugins to Composer GCS Bucket
+        run: |
+          # Rsync DAGs directory while deleting remote files removed from git
+          gsutil -m rsync -d -r dags/ gs://${{ secrets.COMPOSER_BUCKET_NAME }}/dags/
+          # Sync shared plugins if modified
+          if [ -d &quot;plugins&quot; ]; then
+            gsutil -m rsync -d -r plugins/ gs://${{ secrets.COMPOSER_BUCKET_NAME }}/plugins/
+          fi
+
+  # -------------------------------------------------------------
+  # DEPLOYMENT TARGET: DAGSTER CLOUD
+  # -------------------------------------------------------------
+  deploy-dagster-cloud:
+    name: Deploy to Dagster Cloud Hybrid
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    if: github.ref == 'refs/heads/main' &amp;&amp; github.event_name == 'push'
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Dagster Cloud CLI Tooling
+        run: |
+          pip install dagster-cloud
+
+      - name: Build and Sync Dagster Cloud Location
+        env:
+          DAGSTER_CLOUD_API_TOKEN: ${{ secrets.DAGSTER_CLOUD_API_TOKEN }}
+        run: |
+          dagster-cloud workspace check --url ${{ secrets.DAGSTER_CLOUD_ORG_URL }}
+          dagster-cloud deployment sync-and-deploy \
+            --url ${{ secrets.DAGSTER_CLOUD_ORG_URL }} \
+            --deployment-name prod \
+            --location-file dagster_cloud.yaml
+</code></pre>
+<hr />
+<h2>3. Production Telemetry &amp; Prometheus Stack</h2>
+<p>Orchestrator observability depends on exporting internal engine heartbeats, worker slot saturations, and execution runtimes to Prometheus, which evaluates alerts before failures disrupt downstream systems.</p>
+<pre><code>┌─────────────────────────────────┐
+│ Airflow Scheduler &amp; Celery/K8s  │
+│ Workers (StatsD UDP Output)     │
+└───────────────┬─────────────────┘
+                │ UDP / Port 8125
+                ▼
+┌─────────────────────────────────┐
+│ Prometheus StatsD Exporter      │  &lt;-- Mappings via statsd_exporter.yaml
+│ (Translates to Prometheus format│
+└───────────────┬─────────────────┘
+                │ HTTP Pull / Port 9102
+                ▼
+┌─────────────────────────────────┐
+│ Prometheus Metrics Scraper      │  &lt;-- Evaluates rules.yaml Alerting Engine
+└───────────────┬─────────────────┘
+                │ Alerts / Trigger Webhooks
+                ▼
+┌─────────────────────────────────┐
+│ PagerDuty / Slack Notifications │
+└─────────────────────────────────┘
+</code></pre>
+<h3>StatsD Exporter Mapping Template</h3>
+<p>Airflow outputs raw StatsD metrics using dotted-string identifiers. The <code>statsd_exporter</code> converts these into Prometheus dimensional metrics with labels:</p>
+<pre><code class="language-yaml"># monitoring/statsd_exporter.yaml
+mappings:
+  # Airflow DAG-level duration mappings
+  - match: &quot;airflow.dag.*.*.duration&quot;
+    name: &quot;airflow_dag_run_duration_seconds&quot;
+    labels:
+      dag_id: &quot;$1&quot;
+      run_type: &quot;$2&quot;
+
+  # Task Instance processing durations
+  - match: &quot;airflow.dag.*.*.duration&quot;
+    name: &quot;airflow_task_duration_seconds&quot;
+    labels:
+      dag_id: &quot;$1&quot;
+      task_id: &quot;$2&quot;
+
+  # Task run results (success, failure, retry)
+  - match: &quot;airflow.dag_processing.last_duration.*&quot;
+    name: &quot;airflow_dag_processing_duration_seconds&quot;
+    labels:
+      dag_file: &quot;$1&quot;
+
+  - match: &quot;airflow.operator_failures_*&quot;
+    name: &quot;airflow_operator_failures_total&quot;
+    labels:
+      operator_name: &quot;$1&quot;
+
+  - match: &quot;airflow.operator_successes_*&quot;
+    name: &quot;airflow_operator_successes_total&quot;
+    labels:
+      operator_name: &quot;$1&quot;
+
+  # Executor slot states
+  - match: &quot;airflow.executor.open_slots&quot;
+    name: &quot;airflow_executor_open_slots&quot;
+    labels:
+      engine: &quot;celery_kubernetes&quot;
+
+  - match: &quot;airflow.executor.queued_tasks&quot;
+    name: &quot;airflow_executor_queued_tasks&quot;
+    labels:
+      engine: &quot;celery_kubernetes&quot;
+
+  - match: &quot;airflow.executor.running_tasks&quot;
+    name: &quot;airflow_executor_running_tasks&quot;
+    labels:
+      engine: &quot;celery_kubernetes&quot;
+
+  # Scheduler pulse
+  - match: &quot;airflow.scheduler.heartbeat&quot;
+    name: &quot;airflow_scheduler_heartbeat_total&quot;
+</code></pre>
+<hr />
+<h3>Core SRE Metrics Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric Identifier</th>
+<th style="text-align: left;">Metric Type</th>
+<th style="text-align: left;">Source Component</th>
+<th style="text-align: left;">Warning / Critical Ceiling</th>
+<th style="text-align: left;">Operational Implication</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>airflow_scheduler_heartbeat_total</code></td>
+<td style="text-align: left;">Counter</td>
+<td style="text-align: left;">Airflow Scheduler</td>
+<td style="text-align: left;">Rate = 0 for &gt; 90s</td>
+<td style="text-align: left;">Scheduler process dead or stuck in DB lock deadlock.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>airflow_executor_queued_tasks</code></td>
+<td style="text-align: left;">Gauge</td>
+<td style="text-align: left;">Celery/K8s Executor</td>
+<td style="text-align: left;">&gt; 50 for &gt; 15m</td>
+<td style="text-align: left;">Worker starvation, cluster out of resources, or pool exhausted.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>airflow_dag_processing_duration_seconds</code></td>
+<td style="text-align: left;">Gauge</td>
+<td style="text-align: left;">DAG File Processor</td>
+<td style="text-align: left;">&gt; 30s</td>
+<td style="text-align: left;">Heavy top-level imports blocking process loop.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>airflow_task_duration_seconds</code></td>
+<td style="text-align: left;">Histogram</td>
+<td style="text-align: left;">Airflow Worker</td>
+<td style="text-align: left;">&gt; 2x 7-day P95</td>
+<td style="text-align: left;">Long-running queries, network hangs, or data volume spikes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dagster_run_duration_seconds</code></td>
+<td style="text-align: left;">Histogram</td>
+<td style="text-align: left;">Dagster Daemon</td>
+<td style="text-align: left;">&gt; Expected Asset SLA</td>
+<td style="text-align: left;">Upstream lock contentions, compute node exhaustion.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dagster_asset_failed_materialization</code></td>
+<td style="text-align: left;">Counter</td>
+<td style="text-align: left;">Dagster Asset Node</td>
+<td style="text-align: left;">&gt; 0 on Tier-1 assets</td>
+<td style="text-align: left;">Breaking changes, malformed schema, or network disconnects.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Production Prometheus Alert Rules Engine</h3>
+<p>```yaml</p>
+<h1>monitoring/rules.yaml</h1>
+<p>groups:
+  - name: DataOrchestrationAlerts
+    rules:
+      - alert: AirflowSchedulerUnhealthy
+        expr: rate(airflow_scheduler_heartbeat_total[2m]) == 0
+        for: 1m
+        labels:
+          severity: critical
+          infrastructure</p>
+</body>
+</html>

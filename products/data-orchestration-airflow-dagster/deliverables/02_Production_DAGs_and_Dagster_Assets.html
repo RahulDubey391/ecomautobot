@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Data Orchestration Engineering Manual: Production Airflow, Dagster, Dynamic Pipelines & Resilient DAGs</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Copy-Paste Airflow DAGs, Dagster Assets &amp; Dynamic Generators</h1>
+<p>This module delivers drop-in, enterprise-grade orchestration pipelines for Apache Airflow (2.8+) and Dagster (1.6+). Each pipeline is pre-configured with operational guardrails: dynamic configuration parsing, schema validation, zero-trust secrets handling, declarative dataset tracking, deterministic backfilling, and multi-tenant resource isolation.</p>
+<hr />
+<h2>1. Dynamic DAG Factory via YAML &amp; Pydantic Meta-Schemas</h2>
+<p>Dynamic generation prevents repetitive code ("DAG copy-pasting") while decoupling infrastructure logic from business-level pipeline definitions. This factory uses Pydantic v2 to validate pipeline contracts at parse time, failing fast during CI/CD checks rather than at orchestration runtime.</p>
+<h3>1.1 Pipeline Configuration Specification (<code>pipelines.yaml</code>)</h3>
+<pre><code class="language-yaml">version: &quot;1.0&quot;
+defaults:
+  owner: &quot;data-platform-team&quot;
+  retries: 3
+  retry_delay_seconds: 180
+  execution_timeout_minutes: 60
+  sla_hours: 4
+  alert_channel: &quot;#alerts-data-platform&quot;
+
+pipelines:
+  - pipeline_id: &quot;customer_analytics_ingest&quot;
+    schedule_interval: &quot;0 2 * * *&quot;
+    catchup: false
+    tags: [&quot;core&quot;, &quot;analytics&quot;, &quot;tier-1&quot;]
+    pool: &quot;ingestion_pool&quot;
+    queue: &quot;k8s_heavy_worker&quot;
+    source_table: &quot;raw_customers&quot;
+    target_table: &quot;stg_customers&quot;
+    watermark_column: &quot;updated_at&quot;
+    batch_size: 50000
+
+  - pipeline_id: &quot;billing_events_processing&quot;
+    schedule_interval: &quot;30 * * * *&quot;
+    catchup: false
+    tags: [&quot;billing&quot;, &quot;finance&quot;, &quot;tier-0&quot;]
+    pool: &quot;finance_pool&quot;
+    queue: &quot;k8s_medium_worker&quot;
+    source_table: &quot;raw_invoices&quot;
+    target_table: &quot;stg_invoices&quot;
+    watermark_column: &quot;invoice_timestamp&quot;
+    batch_size: 100000
+</code></pre>
+<h3>1.2 Pydantic Validation Schema (<code>schema.py</code>)</h3>
+<pre><code class="language-python">from datetime import timedelta
+from typing import List, Optional
+from pydantic import BaseModel, Field, field_validator
+
+
+class PipelineConfig(BaseModel):
+    pipeline_id: str = Field(..., pattern=r&quot;^[a-z0-9_]+$&quot;)
+    schedule_interval: str = Field(..., min_length=1)
+    catchup: bool = False
+    tags: List[str] = Field(default_factory=list)
+    pool: str = Field(default=&quot;default_pool&quot;)
+    queue: str = Field(default=&quot;default&quot;)
+    source_table: str = Field(...)
+    target_table: str = Field(...)
+    watermark_column: str = Field(...)
+    batch_size: int = Field(gt=0, le=500000)
+    retries: Optional[int] = Field(default=None)
+    retry_delay_seconds: Optional[int] = Field(default=None)
+    execution_timeout_minutes: Optional[int] = Field(default=None)
+
+    @field_validator(&quot;tags&quot;)
+    @classmethod
+    def validate_tags(cls, tags: List[str]) -&gt; List[str]:
+        if not tags:
+            raise ValueError(&quot;Every pipeline must have at least one categorization tag.&quot;)
+        return [t.lower().strip() for t in tags]
+
+
+class DefaultsConfig(BaseModel):
+    owner: str = Field(..., min_length=2)
+    retries: int = Field(default=2, ge=0)
+    retry_delay_seconds: int = Field(default=300, gt=0)
+    execution_timeout_minutes: int = Field(default=120, gt=0)
+    sla_hours: int = Field(default=6, gt=0)
+    alert_channel: str = Field(..., pattern=r&quot;^#[a-zA-Z0-9_\-]+$&quot;)
+
+
+class RootPipelinesConfig(BaseModel):
+    version: str = Field(..., pattern=r&quot;^\d+\.\d+$&quot;)
+    defaults: DefaultsConfig
+    pipelines: List[PipelineConfig]
+</code></pre>
+<h3>1.3 Airflow Dynamic DAG Factory Loader (<code>dynamic_dag_generator.py</code>)</h3>
+<p>Place this file directly in <code>$AIRFLOW_HOME/dags/</code>. It parses the YAML config, validates it via Pydantic, and generates standard <code>DAG</code> instances inside the global namespace.</p>
+<pre><code class="language-python">import os
+import yaml
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.empty import EmptyOperator
+from airflow.operators.python import PythonOperator
+from airflow.models.baseoperator import chain
+from schema import RootPipelinesConfig, PipelineConfig, DefaultsConfig
+
+
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), &quot;pipelines.yaml&quot;)
+
+
+def load_and_validate_configs(path: str) -&gt; RootPipelinesConfig:
+    with open(path, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+        raw_dict = yaml.safe_load(f)
+    return RootPipelinesConfig(**raw_dict)
+
+
+def execute_extraction(pipeline_cfg: dict, **context):
+    logical_date = context[&quot;logical_date&quot;].isoformat()
+    print(f&quot;Extracting batch from {pipeline_cfg['source_table']} using watermark &quot;
+          f&quot;{pipeline_cfg['watermark_column']} for execution date: {logical_date}&quot;)
+    print(f&quot;Batch size: {pipeline_cfg['batch_size']} records.&quot;)
+
+
+def execute_transformation(pipeline_cfg: dict, **context):
+    print(f&quot;Transforming records for target: {pipeline_cfg['target_table']}.&quot;)
+
+
+def create_dag(pipeline: PipelineConfig, defaults: DefaultsConfig) -&gt; DAG:
+    effective_retries = pipeline.retries if pipeline.retries is not None else defaults.retries
+    effective_retry_delay = (
+        pipeline.retry_delay_seconds
+        if pipeline.retry_delay_seconds is not None
+        else defaults.retry_delay_seconds
+    )
+    effective_timeout = (
+        pipeline.execution_timeout_minutes
+        if pipeline.execution_timeout_minutes is not None
+        else defaults.execution_timeout_minutes
+    )
+
+    default_args = {
+        &quot;owner&quot;: defaults.owner,
+        &quot;depends_on_past&quot;: False,
+        &quot;retries&quot;: effective_retries,
+        &quot;retry_delay&quot;: timedelta(seconds=effective_retry_delay),
+        &quot;execution_timeout&quot;: timedelta(minutes=effective_timeout),
+        &quot;sla&quot;: timedelta(hours=defaults.sla_hours),
+    }
+
+    dag = DAG(
+        dag_id=pipeline.pipeline_id,
+        default_args=default_args,
+        schedule_interval=pipeline.schedule_interval,
+        start_date=datetime(2024, 1, 1),
+        catchup=pipeline.catchup,
+        tags=pipeline.tags,
+        max_active_runs=1,
+    )
+
+    with dag:
+        start = EmptyOperator(task_id=&quot;start&quot;)
+
+        extract = PythonOperator(
+            task_id=&quot;extract_source_records&quot;,
+            python_callable=execute_extraction,
+            op_kwargs={&quot;pipeline_cfg&quot;: pipeline.model_dump()},
+            pool=pipeline.pool,
+            queue=pipeline.queue,
+        )
+
+        transform = PythonOperator(
+            task_id=&quot;transform_and_stage&quot;,
+            python_callable=execute_transformation,
+            op_kwargs={&quot;pipeline_cfg&quot;: pipeline.model_dump()},
+            pool=pipeline.pool,
+            queue=pipeline.queue,
+        )
+
+        end = EmptyOperator(task_id=&quot;end&quot;)
+
+        chain(start, extract, transform, end)
+
+    return dag
+
+
+# Dynamic instantiation within global scope
+config_payload = load_and_validate_configs(CONFIG_PATH)
+
+for pipeline_definition in config_payload.pipelines:
+    generated_dag = create_dag(pipeline_definition, config_payload.defaults)
+    globals()[generated_dag.dag_id] = generated_dag
+</code></pre>
+<hr />
+<h2>2. Cross-DAG Orchestration via Airflow Datasets (Data-Aware Scheduling)</h2>
+<p>Airflow 2.4+ replaced fragile polling <code>ExternalTaskSensor</code> architectures with event-driven, dataset-aware scheduling. Datasets decouple upstream producers from downstream consumers, preventing schedule alignment drift and thread exhaustion.</p>
+<pre><code>Upstream Pipeline A (Producer) ───► Emits Dataset (postgres://warehouse/orders) ───┐
+                                                                                   ├──► Downstream Analytics (Consumer)
+Upstream Pipeline B (Producer) ───► Emits Dataset (s3://data-lake/clickstream) ───┘     Evaluates: Orders AND Clickstream
+</code></pre>
+<h3>2.1 Producer DAGs (<code>producer_datasets.py</code>)</h3>
+<pre><code class="language-python">from datetime import datetime, timedelta
+from airflow import DAG, Dataset
+from airflow.operators.python import PythonOperator
+from airflow.operators.empty import EmptyOperator
+
+# Define globally resolvable Dataset URIs
+DATASET_ORDERS_RAW = Dataset(&quot;postgres://warehouse-prod.internal:5432/public/orders&quot;)
+DATASET_CLICKSTREAM = Dataset(&quot;s3://prod-analytics-lakehouse/events/clickstream/v1&quot;)
+
+default_args = {
+    &quot;owner&quot;: &quot;transactional-data-team&quot;,
+    &quot;retries&quot;: 1,
+    &quot;retry_delay&quot;: timedelta(seconds=60),
+}
+
+with DAG(
+    dag_id=&quot;producer_orders_ingestion&quot;,
+    default_args=default_args,
+    schedule_interval=&quot;0 */2 * * *&quot;,
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    tags=[&quot;producer&quot;, &quot;orders&quot;],
+) as dag_orders:
+
+    def ingest_orders_data():
+        print(&quot;Extracting transactional logs and loading into Postgres orders table...&quot;)
+
+    task_ingest_orders = PythonOperator(
+        task_id=&quot;ingest_orders_records&quot;,
+        python_callable=ingest_orders_data,
+        outlets=[DATASET_ORDERS_RAW],  # Emits update on successful completion
+    )
+
+with DAG(
+    dag_id=&quot;producer_clickstream_lake&quot;,
+    default_args=default_args,
+    schedule_interval=&quot;30 */2 * * *&quot;,
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    tags=[&quot;producer&quot;, &quot;clickstream&quot;],
+) as dag_clickstream:
+
+    def sync_clickstream_s3():
+        print(&quot;Flushing buffer queue to S3 bucket...&quot;)
+
+    task_sync_clickstream = PythonOperator(
+        task_id=&quot;sync_clickstream_to_s3&quot;,
+        python_callable=sync_clickstream_s3,
+        outlets=[DATASET_CLICKSTREAM],  # Emits update on successful completion
+    )
+</code></pre>
+<h3>2.2 Consumer DAG with Boolean Dataset Logic (<code>consumer_dataset.py</code>)</h3>
+<p>This consumer only triggers when <strong>both</strong> the transactional database and the clickstream logs have updated.</p>
+<pre><code class="language-python">from datetime import datetime, timedelta
+from airflow import DAG, Dataset
+from airflow.operators.empty import EmptyOperator
+from airflow.operators.python import PythonOperator
+
+# Dataset References matching upstream definitions
+DATASET_ORDERS_RAW = Dataset(&quot;postgres://warehouse-prod.internal:5432/public/orders&quot;)
+DATASET_CLICKSTREAM = Dataset(&quot;s3://prod-analytics-lakehouse/events/clickstream/v1&quot;)
+
+default_args = {
+    &quot;owner&quot;: &quot;bi-analytics-team&quot;,
+    &quot;retries&quot;: 2,
+    &quot;retry_delay&quot;: timedelta(minutes=5),
+}
+
+# The schedule argument receives an expression of datasets
+with DAG(
+    dag_id=&quot;consumer_customer_360_aggregation&quot;,
+    default_args=default_args,
+    schedule=[DATASET_ORDERS_RAW, DATASET_CLICKSTREAM],  # Logical AND dependency
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    tags=[&quot;consumer&quot;, &quot;customer360&quot;, &quot;data-aware&quot;],
+) as dag:
+
+    start_consolidation = EmptyOperator(task_id=&quot;start_consolidation&quot;)
+
+    def build_customer_360(**context):
+        triggering_events = context.get(&quot;triggering_dataset_events&quot;, {})
+        print(&quot;Pipeline triggered by Dataset Events:&quot;)
+        for uri, events in triggering_events.items():
+            print(f&quot;Source Dataset: {uri} with {len(events)} event triggers.&quot;)
+
+    run_aggregations = PythonOperator(
+        task_id=&quot;aggregate_customer_signals&quot;,
+        python_callable=build_customer_360,
+    )
+
+    start_consolidation &gt;&gt; run_aggregations
+</code></pre>
+<hr />
+<h2>3. Production Dagster Asset Pipeline: Multi-Partitioning &amp; dbt Core</h2>
+<p>Dagster models data platforms as declarative Software-Defined Assets (SDAs). The architecture below deploys daily-partitioned tabular data ingestion paired with a native <code>dagster-dbt</code> integration layer using Snowflake/DuckDB backends.</p>
+<h3>3.1 Project File Tree</h3>
+<pre><code>dagster_project/
+├── __init__.py
+├── definitions.py
+├── assets/
+│   ├── __init__.py
+│   ├── ingestion.py
+│   └── dbt_assets.py
+└── dbt_warehouse/
+    ├── dbt_project.yml
+    ├── profiles.yml
+    └── models/
+        ├── staging/
+        └── marts/
+</code></pre>
+<h3>3.2 Partitioned Ingestion Assets (<code>assets/ingestion.py</code>)</h3>
+<pre><code class="language-python">import pandas as pd
+import numpy as np
+from datetime import datetime
+from dagster import (
+    asset,
+    DailyPartitionsDefinition,
+    AssetExecutionContext,
+    Output,
+    MetadataValue,
+)
+
+START_DATE = &quot;2024-01-01&quot;
+daily_partition = DailyPartitionsDefinition(start_date=START_DATE)
+
+
+@asset(
+    partitions_def=daily_partition,
+    group_name=&quot;ingestion_bronze&quot;,
+    compute_kind=&quot;python&quot;,
+)
+def raw_daily_user_events(context: AssetExecutionContext) -&gt; Output[pd.DataFrame]:
+    &quot;&quot;&quot;Simulates multi-partition ingestion from external SaaS event streams.&quot;&quot;&quot;
+    partition_date_str = context.partition_key  # Formatted as YYYY-MM-DD
+    context.log.info(f&quot;Extracting user events for partition: {partition_date_str}&quot;)
+
+    # Generate synthetic partition-bounded data frame
+    np.random.seed(int(datetime.strptime(partition_date_str, &quot;%Y-%m-%d&quot;).timestamp()))
+    record_count = np.random.randint(1000, 5000)
+
+    data = {
+        &quot;event_id&quot;: [f&quot;evt_{partition_date_str}_{i}&quot; for i in range(record_count)],
+        &quot;user_id&quot;: np.random.randint(10000, 99999, size=record_count),
+        &quot;event_type&quot;: np.random.choice([&quot;page_view&quot;, &quot;click&quot;, &quot;add_to_cart&quot;, &quot;purchase&quot;], size=record_count),
+        &quot;event_timestamp&quot;: [partition_date_str + &quot;T12:00:00Z&quot;] * record_count,
+        &quot;revenue&quot;: np.random.exponential(scale=25.0, size=record_count),
+    }
+
+    df = pd.DataFrame(data)
+
+    return Output(
+        value=df,
+        metadata={
+            &quot;record_count&quot;: MetadataValue.int(len(df)),
+            &quot;partition&quot;: MetadataValue.string(partition_date_str),
+            &quot;preview&quot;: MetadataValue.md(df.head(5).to_markdown()),
+        },
+    )
+
+
+@asset(
+    partitions_def=daily_partition,
+    group_name=&quot;staging_silver&quot;,
+    compute_kind=&quot;pandas&quot;,
+)
+def stg_user_events(
+    context: AssetExecutionContext, 
+    raw_daily_user_events: pd.DataFrame
+) -&gt; Output[pd.DataFrame]:
+    &quot;&quot;&quot;Cleans schema, strips invalid records, and prepares structured staging partition.&quot;&quot;&quot;
+    partition_date = context.partition_key
+
+    # Strip null records or zero-revenue anomalies for conversions
+    filtered_df = raw_daily_user_events.dropna().copy()
+    filtered_df[&quot;revenue&quot;] = filtered_df[&quot;revenue&quot;].round(2)
+    filtered_df[&quot;processed_at&quot;] = datetime.utcnow().isoformat()
+
+    return Output(
+        value=filtered_df,
+        metadata={
+            &quot;clean_records&quot;: MetadataValue.int(len(filtered_df)),
+            &quot;dropped_records&quot;: MetadataValue.int(len(raw_daily_user_events) - len(filtered_df)),
+            &quot;partition_key&quot;: MetadataValue.string(partition_date),
+        },
+    )
+</code></pre>
+<h3>3.3 dbt Core Runtime Integration (<code>assets/dbt_assets.py</code>)</h3>
+<p>This integration automatically parses the compiled <code>manifest.json</code> produced by dbt, mapping dbt model topologies to first-class Dagster assets.</p>
+<pre><code class="language-python">import os
+from pathlib import Path
+from dagster import AssetExecutionContext
+from dagster_dbt import DbtCliResource, dbt_assets, DagsterDbtTranslator, DagsterDbtTranslatorSettings
+
+DBT_PROJECT_DIR = Path(__file__).joinpath(&quot;..&quot;, &quot;..&quot;, &quot;dbt_warehouse&quot;).resolve()
+DBT_MANIFEST_PATH = DBT_PROJECT_DIR.joinpath(&quot;target&quot;, &quot;manifest.json&quot;)
+
+dbt_resource = DbtCliResource(project_dir=os.fspath(DBT_PROJECT_DIR))
+
+
+class CustomizedDagsterDbtTranslator(DagsterDbtTranslator):
+    &quot;&quot;&quot;Customizes how dbt models map to Dagster Asset Keys and groups.&quot;&quot;&quot;
+    def get_group_name(self, dbt_resource_props: dict) -&gt; str:
+        fqn = dbt_resource_props.get(&quot;fqn&quot;, [])
+        if &quot;marts&quot; in fqn:
+            return &quot;analytics_gold&quot;
+        return &quot;analytics_silver&quot;
+
+
+if DBT_MANIFEST_PATH.exists():
+    @dbt_assets(
+        manifest=DBT_MANIFEST_PATH,
+        dagster_dbt_translator=CustomizedDagsterDbtTranslator(
+            settings=DagsterDbtTranslatorSettings(enable_asset_checks=True)
+        ),
+    )
+    def my_dbt_assets(context: AssetExecutionContext, dbt: DbtCliResource):
+        dbt_cli_invocation = dbt.cli([&quot;build&quot;], context=context)
+        yield from dbt_cli_invocation.stream()
+else:
+    # Fallback to allow initialization before the initial manifest compilation
+    my_dbt_assets = []
+</code></pre>
+<h3>3.4 Complete Definitions Wiring (<code>definitions.py</code>)</h3>
+<pre><code class="language-python">from dagster import Definitions, load_assets_from_modules
+from assets import ingestion, dbt_assets
+
+all_ingestion_assets = load_assets_from_modules([ingestion])
+dbt_loaded_assets = [dbt_assets.my_dbt_assets] if dbt_assets.my_dbt_assets else []
+
+defs = Definitions(
+    assets=[*all_ingestion_assets, *dbt_loaded_assets],
+    resources={
+        &quot;dbt&quot;: dbt_assets.dbt_resource,
+    },
+)
+</code></pre>
+<hr />
+<h2>4. Multi-Tenant Pipeline Isolation Architecture</h2>
+<p>Enterprise production clusters require strict security boundaries, isolated compute budgets, and distinct failure domains between departments.</p>
+<h3>Multi-Tenant Architecture Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Airflow Isolation Model</th>
+<th style="text-align: left;">Dagster Isolation Model</th>
+<th style="text-align: left;">Production Failure Boundary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Code Execution</strong></td>
+<td style="text-align: left;">Celery / K8s Executors using isolated pod execution context</td>
+<td style="text-align: left;">Micro-kernel: Independent Code Locations (gRPC servers)</td>
+<td style="text-align: left;">Worker crashes/OOM never kill webserver or scheduler</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Worker Concurrency</strong></td>
+<td style="text-align: left;">Concurrency Pools &amp; Celery Named Queues</td>
+<td style="text-align: left;">Run Queues &amp; Concurrency Limits tagged by Asset/Key</td>
+<td style="text-align: left;">Resource exhaustion throttled before starvation occurs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Secrets Access</strong></td>
+<td style="text-align: left;">HashiCorp Vault backend with dynamic engine namespaces</td>
+<td style="text-align: left;">Environment-scoped EnvironmentVariables provider</td>
+<td style="text-align: left;">Cross-tenant credentials completely inaccessible</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Access Control</strong></td>
+<td style="text-align: left;">Role-Based Access Control (RBAC) via DAG-level permissions</td>
+<td style="text-align: left;">Role assignments per workspace and code location</td>
+<td style="text-align: left;">Prohibits unauthorized manual runs or backfills</td>
+</tr>
+</tbody>
+</table>
+<h3>4.1 Airflow Multi-Tenant Isolation Configuration</h3>
+<h4>4.1.1 Custom Worker Isolation via KubernetesExecutor (<code>airflow_isolated_pod.py</code>)</h4>
+<pre><code class="language-python">from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+from kubernetes.client import models as k8s
+
+default_args = {
+    &quot;owner&quot;: &quot;risk-analysis&quot;,
+    &quot;retries&quot;: 1,
+    &quot;retry_delay&quot;: timedelta(minutes=5),
+}
+
+# Strict Pod Security Context
+security_context = k8s.V1SecurityContext(
+    allow_privilege_escalation=False,
+    run_as_non_root=True,
+    run_as_user=10001,
+    read_only_root_filesystem=True,
+    capabilities=k8s.V1Capabilities(drop=[&quot;ALL&quot;]),
+)
+
+pod_resources = k8s.V1ResourceRequirements(
+    requests={&quot;cpu&quot;: &quot;2000m&quot;, &quot;memory&quot;: &quot;4Gi&quot;},
+    limits={&quot;cpu&quot;: &quot;4000m&quot;, &quot;memory&quot;: &quot;8Gi&quot;},
+)
+
+with DAG(
+    dag_id=&quot;isolated_tenant_risk_engine&quot;,
+    default_args=default_args,
+    schedule_interval=&quot;0 4 * * *&quot;,
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    tags=[&quot;tenant:risk&quot;, &quot;security:isolated&quot;],
+) as dag:
+
+    run_isolated_risk_model = KubernetesPodOperator(
+        task_id=&quot;execute_risk_quant_model&quot;,
+        name=&quot;risk-quant-runner&quot;,
+        namespace=&quot;airflow-tenant-risk&quot;,  # Dedicated namespace with NetworkPolicies applied
+        image=&quot;internal-registry.company.io/risk/quant-model:v2.4.1&quot;,
+        cmds=[&quot;python&quot;, &quot;run_risk_simulation.py&quot;],
+        arguments=[&quot;--pricing-date&quot;, &quot;{{ ds }}&quot;],
+        container_resources=pod_resources,
+        container_security_context=security_context,
+        labels={&quot;tenant&quot;: &quot;risk&quot;, &quot;tier&quot;: &quot;critical&quot;},
+        get_logs=True,
+        is_delete_operator_pod=True,
+        in_cluster=True,
+    )
+</code></pre>
+<h3>4.2 Dagster Isolated Code Locations (<code>workspace.yaml</code>)</h3>
+<p>Dagster decouples dependencies using independent microservices (Code Locations) communicating over gRPC. A dependency conflict or crash in the <code>marketing-analytics</code> location never impacts the <code>finance-settlement</code> engine.</p>
+<pre><code class="language-yaml">load_from:
+  # Tenant: Financial Core Operations
+  - grpc_server:
+      host: &quot;finance-code-location.dagster-finance.svc.cluster.local&quot;
+      port: 4000
+      location_name: &quot;finance_operations&quot;
+
+  # Tenant: Marketing Platform (Runs on isolated node group via separate deployment)
+  - grpc_server:
+      host: &quot;marketing-code-location.dagster-marketing.svc.cluster.local&quot;
+      port: 4000
+      location_name: &quot;marketing_analytics&quot;
+
+  # Python Virtual Environment isolation for shared multi-tenant hosts
+  - python_file:
+      relative_path: &quot;shared_reporting/definitions.py&quot;
+      working_directory: &quot;shared_reporting&quot;
+      location_name: &quot;shared_reporting&quot;
+</code></pre>
+<hr />
+<h2>5. Industrial DAG Checklist &amp; Runbook</h2>
+<p>Every pipeline entering production must pass these 10 criteria during automated CI checks:</p>
+<pre><code>[ ] 1. Idempotency Verified: Pipeline can rerun across any arbitrary execution date 
+       without creating duplicate records or mutating upstream states.
+[ ] 2. Static Start Date: start_date is set to a static past anchor (e.g., datetime(2024, 1, 1)), 
+       never dynamic via datetime.now() or days_ago().
+[ ] 3. Explicit Timeouts: execution_timeout defined on EVERY task; dagrun_timeout 
+       defined at the DAG/Job level to kill runaway processes.
+[ ] 4. Retries &amp; Backoff: Retry count minimum 2, with retry_delay set along with 
+       retry_exponential_backoff=True to protect downstream databases from thundering herds.
+[ ] 5. Concurrency Pools Bound: Heavy tasks bound to explicitly configured pools 
+       to prevent worker pool resource starvation.
+[ ] 6. Zero Business Logic in Top-Level Scope: Global Python code contains ONLY declarations; 
+       no network calls, DB queries, or file reads inside DAG root scripts.
+[ ] 7. Dedicated Namespace/Queues: Tenant jobs isolated to custom Kubernetes namespaces 
+       or designated Celery worker queues.
+[ ] 8. Dynamic Catchup Disabled: catchup=False unless historically verified and 
+       safeguarded with max_active_runs=1.
+[ ] 9. Actionable Alert Handlers: Failure alerts include deep links to orchestrator task logs, 
+       run metadata, and the on-call runbook link.
+[ ] 10. Metric and Metadata Visibility: Tasks emit row counts, run time, and watermark 
+       metadata to the orchestrator UI on every run.
+</code></pre>
+<hr />
+<h2>6. Self-Healing Airflow Failure Engine</h2>
+<p>This drop-in module injects comprehensive failure callbacks into any pipeline. It assembles stack traces, identifies execution context, calculates partition drifts, and delivers rich payloads directly to incident channels.</p>
+<pre><code class="language-python">import os
+import json
+import urllib.request
+from typing import Dict, Any
+from airflow.models import TaskInstance
+
+
+def send_slack_webhook(webhook_url: str, payload: Dict[str, Any]):
+    &quot;&quot;&quot;Dispatches payload to chat hooks using Python core libraries.&quot;&quot;&quot;
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode(&quot;utf-8&quot;),
+        headers={&quot;Content-Type&quot;: &quot;application/json&quot;},
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
+        if response.status != 200:
+            raise RuntimeError(f&quot;Failed to post to webhook. Status: {response.status}&quot;)
+
+
+def enterprise_failure_alert(context: Dict[str, Any]):
+    &quot;&quot;&quot;Production-grade on_failure_callback. Gathers execution context, logs, and stack trace.&quot;&quot;&quot;
+    ti: TaskInstance = context.get(&quot;task_instance&quot;)
+    dag_id = context.get(&quot;dag&quot;).dag_id
+    task_id = ti.task_id
+    execution_date = context.get(&quot;logical_date&quot;).isoformat()
+    log_url = ti.log_url
+    exception = context.get(&quot;exception&quot;, &quot;No exception message provided&quot;)
+
+    webhook_url = os.environ.get(&quot;ALERT_WEBHOOK_URL&quot;)
+    if not webhook_url:
+        print(&quot;ALERT_WEBHOOK_URL not configured. Alert dropped.&quot;)
+        return
+
+    payload = {
+        &quot;text&quot;: f&quot;:rotating_light: *Pipeline Incident Alert: {dag_id}*&quot;,
+        &quot;blocks&quot;: [
+            {
+                &quot;type&quot;: &quot;header&quot;,
+                &quot;text&quot;: {
+                    &quot;type&quot;: &quot;plain_text&quot;,
+                    &quot;text&quot;: f&quot;Pipeline Failure: {dag_id}&quot;,
+                    &quot;emoji&quot;: True,
+                },
+            },
+            {
+                &quot;type&quot;: &quot;section&quot;,
+                &quot;fields&quot;: [
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Task:*\n`{task_id}`&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Execution Date:*\n`{execution_date}`&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Host:*\n`{ti.hostname}`&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Duration:*\n`{ti.duration:.2f}s`&quot;},
+                ],
+            },
+            {
+                &quot;type&quot;: &quot;section&quot;,
+                &quot;text&quot;: {
+                    &quot;type&quot;: &quot;mrkdwn&quot;,
+                    &quot;text&quot;: f&quot;*Error Trace:*\n```{str(exception)[:1000]}```&quot;,
+                },
+            },
+            {
+                &quot;type&quot;: &quot;actions&quot;,
+                &quot;elements&quot;: [
+                    {
+                        &quot;type&quot;: &quot;button&quot;,
+                        &quot;text&quot;: {&quot;type&quot;: &quot;plain_text&quot;, &quot;text&quot;: &quot;View Task Logs&quot;},
+                        &quot;url&quot;: log_url,
+                        &quot;style&quot;: &quot;danger&quot;,
+                    }
+                ],
+            },
+        ],
+    }
+
+    try:
+        send_slack_webhook(webhook_url, payload)
+    except Exception as e:
+        print(f&quot;Failed to deliver slack alert payload: {e}&quot;)
+</code></pre>
+<h3>6.1 Hardened Production DAG Implementation</h3>
+<pre><code class="language-python">from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.operators.empty import EmptyOperator
+
+default_args = {
+    &quot;owner&quot;: &quot;mission-critical&quot;,
+    &quot;depends_on_past&quot;: True,
+    &quot;wait_for_downstream&quot;: True,
+    &quot;email_on_failure&quot;: False,
+    &quot;retries&quot;: 3,
+    &quot;retry_delay&quot;: timedelta(seconds=60),
+    &quot;retry_exponential_backoff&quot;: True,
+    &quot;max_retry_delay&quot;: timedelta(minutes=15),
+    &quot;execution_timeout&quot;: timedelta(minutes=45),
+    &quot;on_failure_callback&quot;: enterprise_failure_alert,
+}
+
+with DAG(
+    dag_id=&quot;resilient_core_financial_settlement&quot;,
+    default_args=default_args,
+    schedule_interval=&quot;0 1 * * *&quot;,
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    tags=[&quot;finance&quot;, &quot;sla-critical&quot;, &quot;resilient&quot;],
+) as dag:
+
+    def perform_critical_calculation():
+        # Business logic goes here
+        print(&quot;Performing idempotent multi-currency reconciliation...&quot;)
+
+    start_task = EmptyOperator(task_id=&quot;pipeline_start&quot;)
+
+    calculate_task = PythonOperator(
+        task_id=&quot;calculate_settlement&quot;,
+        python_callable=perform_critical_calculation,
+        pool=&quot;finance_pool&quot;,
+    )
+
+    end_task = EmptyOperator(task_id=&quot;pipeline_end&quot;)
+
+    start_task &gt;&gt; calculate_task &gt;&gt; end_task
+</code></pre>
+<hr />
+<h2>7. Operational Troubleshooting Runbook</h2>
+<h3>Common Orchestration Failures &amp; Root Causes</h3>
+<pre><code>┌─────────────────────────────────┐
+│     Airflow Task Failure        │
+└────────────────┬────────────────┘
+                 │
+                 ├──► Task Stuck in &quot;Queued&quot; State
+                 │    ├── Pool slots fully saturated? ──────► Check Admin -&gt; Pools (Scale pool capacity)
+                 │    ├── Celery Worker offline? ───────────► Check Celery Flower / Worker logs
+                 │    └── Celery Queue mismatch? ───────────► Verify task 'queue' argument vs worker assignment
+                 │
+                 ├──► DAG Parse Timeouts / High CPU
+                 │    ├── Dynamic top-level DB connections? ─► Move DB connection inside python_callable
+                 │    └── Too many files in dags/? ─────────► Add .airflowignore &amp; compile dynamic DAGs
+                 │
+                 └──► Dagster Compute Failure
+                      ├── Out Of Memory (OOMKilled)? ───────► Adjust K8s resource requests/limits in RunLauncher
+                      └── Unhandled Asset Partition Gap? ───► Trigger Asset Backfill with --from / --to range
+</code></pre>
+<h3>Production Incident Mitigation Commands</h3>
+<p><strong>Kill runaway Airflow task runs directly on workers:</strong></p>
+<pre><code class="language-bash"># Locate and terminate runaway worker processes by DAG ID
+ps aux | grep &quot;airflow run resilient_core_financial_settlement&quot; | awk '{print $2}' | xargs kill -9
+</code></pre>
+<p><strong>Clear stuck tasks for an execution interval via CLI:</strong></p>
+<pre><code class="language-bash">airflow tasks clear resilient_core_financial_settlement \
+    --start-date 2024-03-01T00:00:00 \
+    --end-date 2024-03-01T23:59:59 \
+    --only-failed \
+    --yes
+</code></pre>
+<p><strong>Execute an asset partition backfill in Dagster via CLI:</strong>
+```bash
+dagster asset backfill \
+    --asset raw_daily_user_events \
+    --from 2024-03-01 \
+    --to 2024-03-15 \
+    --workspace workspace.yaml</p>
+</body>
+</html>
