@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Modern Polars & DuckDB Data Pipeline Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Memory Profiling, Cost Audits &amp; Optimization Swipe File</h1>
+<h2>1. The OOM Prevention &amp; Memory Profiling Diagnostic Rubric</h2>
+<p>Out-Of-Memory (OOM) events in hybrid Polars and DuckDB pipelines stem from fundamental differences in how each engine manages system resources. Polars relies on the Rust global allocator (typically jemalloc on Linux) alongside an Apache Arrow memory layout. DuckDB implements its own internal buffer manager that directly controls memory pages, pools memory blocks, and manages explicit spill-to-disk directories.</p>
+<p>When a container or virtual machine dies with <code>Exit Code 137</code> (<code>SIGKILL</code> issued by the Linux kernel OOM Killer), generic system monitoring rarely captures the microsecond-level heap allocation spike. Use this diagnostic rubric to isolate, reproduce, and resolve heap exhaustion.</p>
+<pre><code>Pipeline Termination (Exit Code 137 / SIGKILL)
+ │
+ ├── 1. Check Container/Kernel dmesg
+ │    ├── Invoked oom-killer: gfp_mask=... order=... oom_score_adj=...
+ │    └── Task was killed: total-vm:XXGB, anon-rss:XXGB, file-rss:XXKB
+ │
+ ├── 2. Identify the Active Execution Phase
+ │    ├── A. Scanning Phase (S3 / Parquet decoding) 
+ │    │    └── Root Cause: High schema width, over-parallelized chunk decompression, or lack of projection pushdown.
+ │    ├── B. Transformation Phase (Join, Window, GroupBy)
+ │    │    └── Root Cause: High cardinality hash tables, non-streaming group-by, or exploded arrays.
+ │    └── C. Materialization Phase (collect(), to_pandas(), write_parquet())
+ │         └── Root Cause: Copy-on-write overhead, string cache duplication, or collecting unpartitioned sinks.
+ │
+ └── 3. Isolate the Engine Engine Layer
+      ├── Polars: Engine Heap Allocation -&gt; jemalloc arena fragmentation or lazy unrolling.
+      └── DuckDB: Buffer Manager Spill Failure -&gt; Temporary directory on memory-backed tmpfs or exhausted disk.
+</code></pre>
+<h3>High-Precision Memory Profiling Context Manager</h3>
+<p>Standard Python <code>tracemalloc</code> tracks only allocations routed through the Python C-API allocator; it completely ignores native C++/Rust heap allocations made by DuckDB and Polars. The context manager below tracks true Resident Set Size (RSS) and Virtual Memory Size (VMS) via OS-level kernel APIs at microsecond granularity using background thread polling.</p>
+<pre><code class="language-python">import os
+import resource
+import threading
+import time
+from typing import Dict, Optional
+import psutil
+
+class NativeMemoryProfiler:
+    &quot;&quot;&quot;
+    Tracks native process-level RSS and VMS memory consumption.
+    Safe for profiling Rust (Polars) and C++ (DuckDB) extensions.
+    &quot;&quot;&quot;
+    def __init__(self, sample_interval_sec: float = 0.05):
+        self.interval = sample_interval_sec
+        self.process = psutil.Process(os.getpid())
+        self.peak_rss_bytes = 0
+        self.peak_vms_bytes = 0
+        self.baseline_rss_bytes = 0
+        self.baseline_vms_bytes = 0
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _monitor(self):
+        while not self._stop_event.is_set():
+            try:
+                mem_info = self.process.memory_info()
+                if mem_info.rss &gt; self.peak_rss_bytes:
+                    self.peak_rss_bytes = mem_info.rss
+                if mem_info.vms &gt; self.peak_vms_bytes:
+                    self.peak_vms_bytes = mem_info.vms
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                break
+            time.sleep(self.interval)
+
+    def __enter__(self):
+        # Force garbage collection to isolate run metrics
+        import gc
+        gc.collect()
+
+        base_info = self.process.memory_info()
+        self.baseline_rss_bytes = base_info.rss
+        self.baseline_vms_bytes = base_info.vms
+        self.peak_rss_bytes = base_info.rss
+        self.peak_vms_bytes = base_info.vms
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._monitor, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join()
+
+    @property
+    def metrics(self) -&gt; Dict[str, float]:
+        to_mb = 1024 * 1024
+        return {
+            &quot;baseline_rss_mb&quot;: round(self.baseline_rss_bytes / to_mb, 2),
+            &quot;peak_rss_mb&quot;: round(self.peak_rss_bytes / to_mb, 2),
+            &quot;delta_rss_mb&quot;: round((self.peak_rss_bytes - self.baseline_rss_bytes) / to_mb, 2),
+            &quot;peak_vms_mb&quot;: round(self.peak_vms_bytes / to_mb, 2),
+        }
+</code></pre>
+<h3>Practical Profiling Usage Example</h3>
+<pre><code class="language-python">import polars as pl
+
+with NativeMemoryProfiler(sample_interval_sec=0.01) as profiler:
+    # Simulating a massive scan, join, and aggregation
+    lf = pl.scan_parquet(&quot;s3://telemetry-lakehouse/events/*.parquet&quot;)
+    result = (
+        lf.filter(pl.col(&quot;event_type&quot;).is_in([&quot;SIGN_UP&quot;, &quot;PURCHASE&quot;]))
+        .group_by([&quot;user_id&quot;, &quot;country&quot;])
+        .agg(pl.col(&quot;amount&quot;).sum().alias(&quot;total_spend&quot;))
+        .collect(engine=&quot;streaming&quot;)
+    )
+
+print(f&quot;Memory Profile Results: {profiler.metrics}&quot;)
+</code></pre>
+<hr />
+<h2>2. DuckDB Production Tuning Swipe File &amp; PRAGMA Templates</h2>
+<p>DuckDB’s out-of-the-box defaults prioritize interactive analytics on personal workstations. In high-concurrency cloud batch pipelines, headless ETL containers, and resource-bounded Kubernetes pods, DuckDB requires precise PRAGMA configurations to prevent unmanaged thread spawning, buffer pool thrashing, and disk spill failure.</p>
+<h3>Master Production PRAGMA Configuration Template</h3>
+<p>Run these directives immediately after instantiating your DuckDB connection. </p>
+<pre><code class="language-sql">-- ====================================================================
+-- DUCKDB HIGH-THROUGHPUT PIPELINE CONFIGURATION TEMPLATE
+-- Sized for: 8 vCPU / 32GB RAM Instance (e.g., AWS r7g.xlarge / c7g.2xlarge)
+-- ====================================================================
+
+-- 1. HARD LIMIT BUFFER MANAGER
+-- Never set this to 100% of container memory. Reserve 15-20% for 
+-- OS kernel, Python runtime, thread stacks, and network buffers.
+SET memory_limit = '26GB';
+
+-- 2. THREAD ISOLATION
+-- Limit to physical cores. Hyperthreading / over-subscription yields
+-- CPU cache thrashing on hash aggregation and sort passes.
+SET threads = 8;
+
+-- 3. EXPLICIT NON-EPHEMERAL DISK SPILLING
+-- By default, DuckDB uses a directory adjacent to the process, or /tmp.
+-- In containerized environments, /tmp is often a RAM-backed tmpfs.
+-- Point this directly to an attached NVMe or persistent SSD mount.
+SET temp_directory = '/mnt/nvme-spill/duckdb_temp';
+SET max_temp_directory_size = '250GB';
+
+-- 4. INSERTION ORDER OPTIMIZATION
+-- Disabling insertion order preservation allows DuckDB to process 
+-- parallel vectors asynchronously without enforcing input-ordered output tables.
+SET preserve_insertion_order = false;
+
+-- 5. OBJECT STORE (S3/GCS) STREAMING &amp; NETWORK RETRIES
+-- Tune network chunk pipelines for low S3 TLS latency and zero memory bloating.
+SET http_timeout = 60000;              -- 60 seconds
+SET http_retries = 5;
+SET http_retry_backoff = 2.0;
+SET s3_uploader_max_parts = 10000;
+SET s3_uploader_max_filesize = '64MB'; -- Limit individual multi-part chunk memory
+SET preserve_identifier_case = false;
+</code></pre>
+<h3>Production Python Bootstrapper with Object Store Extensions</h3>
+<pre><code class="language-python">import duckdb
+import os
+from typing import Optional
+
+def get_production_duckdb_session(
+    database_path: str = &quot;:memory:&quot;,
+    memory_limit_gb: int = 26,
+    threads: int = 8,
+    spill_directory: str = &quot;/mnt/nvme-spill/duckdb_temp&quot;,
+    aws_region: str = &quot;us-east-1&quot;,
+    enable_s3: bool = True
+) -&gt; duckdb.DuckDBPyConnection:
+    &quot;&quot;&quot;
+    Initializes a production-hardened DuckDB connection tailored for robust,
+    spill-safe cloud batch operations without unmanaged OOM panics.
+    &quot;&quot;&quot;
+    # Ensure spill path exists on real disk, never on tmpfs
+    os.makedirs(spill_directory, exist_ok=True)
+
+    conn = duckdb.connect(database=database_path)
+
+    # Core Engine Hardening
+    conn.execute(f&quot;SET memory_limit = '{memory_limit_gb}GB';&quot;)
+    conn.execute(f&quot;SET threads = {threads};&quot;)
+    conn.execute(f&quot;SET temp_directory = '{spill_directory}';&quot;)
+    conn.execute(&quot;SET preserve_insertion_order = false;&quot;)
+
+    if enable_s3:
+        conn.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+        conn.execute(f&quot;SET s3_region = '{aws_region}';&quot;)
+        conn.execute(&quot;SET s3_url_style = 'vhost';&quot;)
+        # Leverage default container role credential chain
+        conn.execute(&quot;SET s3_use_ssl = true;&quot;)
+        conn.execute(&quot;SET http_keep_alive = true;&quot;)
+        conn.execute(&quot;SET http_timeout = 30000;&quot;)
+
+    return conn
+</code></pre>
+<h3>DuckDB Tuning Cheat Sheet</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Parameter</th>
+<th style="text-align: left;">Default</th>
+<th style="text-align: left;">Production Value</th>
+<th style="text-align: left;">Failure Mode Prevented</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>memory_limit</code></td>
+<td style="text-align: left;">80% of System RAM</td>
+<td style="text-align: left;">75%–85% of Pod/Instance RAM</td>
+<td style="text-align: left;">Process termination by Linux OOM killer (<code>Exit 137</code>) due to native heap + runtime overhead.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>temp_directory</code></td>
+<td style="text-align: left;">Relative system temp</td>
+<td style="text-align: left;">High-speed absolute path (e.g. <code>/mnt/nvme/</code>)</td>
+<td style="text-align: left;">Crash during complex Sort/HashJoin when default root disk or container tmpfs runs out of space.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>preserve_insertion_order</code></td>
+<td style="text-align: left;"><code>true</code></td>
+<td style="text-align: left;"><code>false</code></td>
+<td style="text-align: left;">Extreme pipeline stalls and high peak heap usage caused by re-ordering partitioned records before write.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>threads</code></td>
+<td style="text-align: left;">System Logical Cores</td>
+<td style="text-align: left;">Physical Core Count (e.g. <code>nproc</code>)</td>
+<td style="text-align: left;">Excessive context switching and L3 cache thrashing across simultaneous aggregation operators.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max_temp_directory_size</code></td>
+<td style="text-align: left;">Unbounded</td>
+<td style="text-align: left;">80% of target scratch mount</td>
+<td style="text-align: left;">Disk exhaustion bringing down the operating system or co-located host processes.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. Polars Lazy Execution Plan Optimization &amp; Explaining Swipe File</h2>
+<p>Polars achieves performance by building a Directed Acyclic Graph (DAG) of logical operations during <code>pl.scan_*</code> calls. Running <code>.explain()</code> reveals whether the optimizer successfully applied Predicate Pushdown, Projection Pushdown, Slice Pushdown, and Common Subexpression Elimination (CSE).</p>
+<h3>Inspecting Execution Graphs</h3>
+<p>Polars provides two execution visualization methods:</p>
+<ol>
+<li><code>print(lf.explain(optimized=False))</code> vs <code>print(lf.explain(optimized=True))</code>: Prints the logical plan before and after optimization.</li>
+<li><code>lf.show_graph(optimized=True)</code>: Generates a GraphViz/DOT graph representation of the exact operator chain.</li>
+</ol>
+<pre><code class="language-python">import polars as pl
+
+# 1. Inspect unoptimized vs optimized plans in stdout
+lf = pl.scan_parquet(&quot;data/*.parquet&quot;).filter(pl.col(&quot;status&quot;) == &quot;ACTIVE&quot;).select([&quot;id&quot;, &quot;status&quot;, &quot;val&quot;])
+
+print(&quot;--- UNOPTIMIZED PLAN ---&quot;)
+print(lf.explain(optimized=False))
+
+print(&quot;--- OPTIMIZED PLAN ---&quot;)
+print(lf.explain(optimized=True))
+</code></pre>
+<h3>Three Critical Polars Anti-Patterns &amp; Refactoring Recipes</h3>
+<h4>Anti-Pattern 1: The Predicate Pushdown Blocker (Custom Python UDFs)</h4>
+<p><em>Problem</em>: Applying custom Python functions via <code>.map_elements()</code> or <code>.map_batches()</code> in the middle of a lazy pipeline drops the native optimizer fence, preventing filters from pushing down into the Parquet reader.</p>
+<pre><code class="language-python"># ---------------------------------------------------------
+# BAD: Forces full Parquet read and allocates all rows to Python
+# ---------------------------------------------------------
+bad_lf = (
+    pl.scan_parquet(&quot;s3://bucket/transactions/*.parquet&quot;)
+    .with_columns(
+        pl.col(&quot;payload&quot;).map_elements(lambda x: &quot;VALID&quot; in x, return_dtype=pl.Boolean).alias(&quot;is_valid&quot;)
+    )
+    .filter(pl.col(&quot;is_valid&quot;) == True)
+    .filter(pl.col(&quot;region&quot;) == &quot;EMEA&quot;)
+)
+# Resulting Plan:
+# Parquet SCAN -&gt; Filter (region == EMEA) -&gt; MapElements -&gt; Filter (is_valid == true)
+# NOTE: S3 scanner pulls the entire payload column over the wire!
+
+# ---------------------------------------------------------
+# GOOD: Predicate Pushdown Intact via Native Expressions
+# ---------------------------------------------------------
+good_lf = (
+    pl.scan_parquet(&quot;s3://bucket/transactions/*.parquet&quot;)
+    .filter(pl.col(&quot;region&quot;) == &quot;EMEA&quot;) # Pushed directly to Parquet metadata level
+    .filter(pl.col(&quot;payload&quot;).str.contains(&quot;VALID&quot;)) # Vectorized Rust execution
+)
+# Resulting Plan:
+# Parquet SCAN [projected: region, payload; predicates: (region == EMEA) &amp; (contains(payload, 'VALID'))]
+</code></pre>
+<h4>Anti-Pattern 2: The Premature Eager Collection Join Trap</h4>
+<p><em>Problem</em>: Joining an eager DataFrame with a LazyFrame forces full collection of all sub-trees up to that point, bypassing cross-plan optimizer pruning.</p>
+<pre><code class="language-python"># ---------------------------------------------------------
+# BAD: Truncates lazy optimization via eager step
+# ---------------------------------------------------------
+customers_df = pl.read_parquet(&quot;customers.parquet&quot;) # EAGER READ
+orders_lf = pl.scan_parquet(&quot;orders.parquet&quot;)
+
+joined = orders_lf.join(customers_df.lazy(), on=&quot;customer_id&quot;, how=&quot;inner&quot;).filter(
+    pl.col(&quot;country&quot;) == &quot;US&quot;
+)
+
+# ---------------------------------------------------------
+# GOOD: Unified Lazy Plan Enables Optimizer Join-Filter Pruning
+# ---------------------------------------------------------
+customers_lf = pl.scan_parquet(&quot;customers.parquet&quot;)
+orders_lf = pl.scan_parquet(&quot;orders.parquet&quot;)
+
+optimized_pipeline = (
+    orders_lf.join(customers_lf, on=&quot;customer_id&quot;, how=&quot;inner&quot;)
+    .filter(pl.col(&quot;country&quot;) == &quot;US&quot;) # Pushed to customers_lf before the join executes!
+)
+</code></pre>
+<h4>Anti-Pattern 3: Inefficient String Group-By Card Spikes</h4>
+<p><em>Problem</em>: Aggregating across high-cardinality string columns allocates large heap spaces for the string pointers and hash keys.</p>
+<pre><code class="language-python"># ---------------------------------------------------------
+# BAD: Raw high-cardinality String allocations
+# ---------------------------------------------------------
+bad_agg = (
+    pl.scan_parquet(&quot;clickstream/*.parquet&quot;)
+    .group_by([&quot;session_id&quot;, &quot;url_path&quot;])
+    .agg(pl.len().alias(&quot;hits&quot;))
+    .collect()
+)
+
+# ---------------------------------------------------------
+# GOOD: Enforce Enum (known schema) or Categorical types
+# ---------------------------------------------------------
+good_agg = (
+    pl.scan_parquet(&quot;clickstream/*.parquet&quot;)
+    .with_columns(
+        pl.col(&quot;url_path&quot;).cast(pl.Categorical)
+    )
+    .group_by([&quot;session_id&quot;, &quot;url_path&quot;])
+    .agg(pl.len().alias(&quot;hits&quot;))
+    .collect(engine=&quot;streaming&quot;)
+)
+</code></pre>
+<h3>Polars Plan Refactoring Reference</h3>
+<pre><code>[Parquet File on S3: 50 Columns, 100M Rows]
+   │
+   ├── Unoptimized Pipeline:
+   │    1. pl.read_parquet() -&gt; Scans all 50 columns into memory (~50GB RAM)
+   │    2. Python .apply()   -&gt; Converts Arrow records to Python objects (GIL bound)
+   │    3. .filter()         -&gt; Drops 95% of data AFTER loading it completely
+   │    Result: Peak RSS ~85GB. Risk: OOM-Killed.
+   │
+   └── Optimized Pipeline (Lazy + Pushdowns):
+        1. pl.scan_parquet() -&gt; Reads Parquet metadata (footer) only (~0.5MB)
+        2. .select([&quot;a&quot;, &quot;b&quot;])-&gt; Projection pushdown (reads 2 columns, skips 48)
+        3. .filter(a == 10)  -&gt; Predicate pushdown (skips non-matching Row Groups)
+        4. .collect(engine=&quot;streaming&quot;) -&gt; Vectorized processing in 64k chunks
+        Result: Peak RSS ~2.1GB. Total Time: 12x faster.
+</code></pre>
+<hr />
+<h2>4. Cloud Infrastructure &amp; Spark-to-Single-Node Cost Reduction Worksheet</h2>
+<p>Transitioning standard Spark architectures (EMR, Databricks, Dataproc) to bare Polars and DuckDB running on modern ARM64 or NVMe-optimized instances directly eliminates the JVM driver/executor coordination tax, shuffle overhead, and multi-node idle wait states.</p>
+<h3>Spark Cluster vs. Single Modern Node Cost Architecture</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Cost Vector</th>
+<th style="text-align: left;">AWS EMR / Databricks Deployment (Spark)</th>
+<th style="text-align: left;">Single Node AWS Graviton (Polars / DuckDB)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Typical Topology</strong></td>
+<td style="text-align: left;">1 Driver (<code>r7g.xlarge</code>) + 4 Executors (<code>r7g.2xlarge</code>)</td>
+<td style="text-align: left;">1 Single Compute Instance (<code>r7g.4xlarge</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>vCPU / RAM</strong></td>
+<td style="text-align: left;">36 vCPUs / 144 GB RAM distributed</td>
+<td style="text-align: left;">16 vCPUs / 64 GB RAM unified</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Software Surcharge</strong></td>
+<td style="text-align: left;">EMR fee ($0.048/hr per node) OR Databricks DBU ($0.15-$0.55/hr)</td>
+<td style="text-align: left;"><strong>$0.00</strong> (Free, Open-Source Engines)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Shuffle/Network</strong></td>
+<td style="text-align: left;">Inter-node cross-subnet data transfer costs</td>
+<td style="text-align: left;"><strong>$0.00</strong> (Local memory bus / IPC)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Startup Overhead</strong></td>
+<td style="text-align: left;">5 to 9 minutes cluster provisioning time</td>
+<td style="text-align: left;">Sub-second process initialization</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compute Cost/Mo</strong></td>
+<td style="text-align: left;">~$1,350 to $2,800/month (continuous batch)</td>
+<td style="text-align: left;"><strong>$386.61/month</strong></td>
+</tr>
+</tbody>
+</table>
+<h3>Automated Spark-to-Single-Node Cost Audit Calculator</h3>
+<p>Save this script as <code>cost_audit_calculator.py</code>. It calculates exact annual financial run-rate deltas, including compute, networking, and platform licensing fees.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Cost Audit Model: Evaluates TCO for Spark Infrastructure vs. Single Modern Node 
+Polars/DuckDB pipelines.
+&quot;&quot;&quot;
+
+from dataclasses import dataclass
+
+@dataclass
+class SparkClusterConfig:
+    name: str
+    driver_instance_hourly_rate: float
+    executor_instance_hourly_rate: float
+    executor_count: int
+    dbu_hourly_rate_per_node: float
+    cluster_runtime_hours_per_day: float
+    monthly_data_shuffled_gb: float
+    inter_node_transfer_cost_per_gb: float = 0.01
+
+@dataclass
+class SingleNodeConfig:
+    name: str
+    instance_hourly_rate: float
+    pipeline_runtime_hours_per_day: float  # Polars/DuckDB execution speedups reduce runtime
+
+def calculate_migration_savings(spark: SparkClusterConfig, single: SingleNodeConfig):
+    # Days per year calculation baseline
+    DAYS_PER_YEAR = 365
+    DAYS_PER_MONTH = 365 / 12
+
+    # Spark Monthly Sizing
+    spark_hardware_hourly = (
+        spark.driver_instance_hourly_rate + 
+        (spark.executor_instance_hourly_rate * spark.executor_count)
+    )
+    spark_software_hourly = spark.dbu_hourly_rate_per_node * (spark.executor_count + 1)
+    spark_total_hourly = spark_hardware_hourly + spark_software_hourly
+
+    spark_monthly_compute = (
+        spark_total_hourly * spark.cluster_runtime_hours_per_day * DAYS_PER_MONTH
+    )
+    spark_monthly_network = spark.monthly_data_shuffled_gb * spark.inter_node_transfer_cost_per_gb
+    spark_monthly_total = spark_monthly_compute + spark_monthly_network
+
+    # Single-Node Monthly Sizing
+    single_monthly_total = (
+        single.instance_hourly_rate * single.pipeline_runtime_hours_per_day * DAYS_PER_MONTH
+    )
+
+    # Aggregations
+    monthly_savings = spark_monthly_total - single_monthly_total
+    annual_savings = monthly_savings * 12
+    reduction_percentage = (monthly_savings / spark_monthly_total) * 100
+
+    print(f&quot;===============================================================&quot;)
+    print(f&quot;COST AUDIT BREAKDOWN: {spark.name} vs. {single.name}&quot;)
+    print(f&quot;===============================================================&quot;)
+    print(f&quot;Spark Compute &amp; Licensing Cost/Mo : ${spark_monthly_compute:,.2f}&quot;)
+    print(f&quot;Spark Inter-Node Network Cost/Mo  : ${spark_monthly_network:,.2f}&quot;)
+    print(f&quot;Total Legacy Spark Monthly Cost   : ${spark_monthly_total:,.2f}&quot;)
+    print(f&quot;---------------------------------------------------------------&quot;)
+    print(f&quot;Polars/DuckDB Single Node Cost/Mo : ${single_monthly_total:,.2f}&quot;)
+    print(f&quot;---------------------------------------------------------------&quot;)
+    print(f&quot;NET MONTHLY SAVINGS               : ${monthly_savings:,.2f}&quot;)
+    print(f&quot;NET ANNUAL SAVINGS                : ${annual_savings:,.2f}&quot;)
+    print(f&quot;PERCENTAGE REDUCTION              : {reduction_percentage:.1f}%&quot;)
+    print(f&quot;===============================================================\n&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    # Baseline: Databricks 5-node r6i.xlarge cluster running daily 4-hour batch
+    legacy_spark = SparkClusterConfig(
+        name=&quot;Databricks Batch Cluster (1 Driver + 4 Workers)&quot;,
+        driver_instance_hourly_rate=0.252,    # AWS r6i.xlarge
+        executor_instance_hourly_rate=0.252,  # AWS r6i.xlarge
+        executor_count=4,
+        dbu_hourly_rate_per_node=0.20,        # Standard Enterprise DBU pricing
+        cluster_runtime_hours_per_day=4.0,
+        monthly_data_shuffled_gb=15000.0,     # Shuffle over network
+    )
+
+    # Migrated: Single AWS Graviton3 c7g.4xlarge (16 vCPU, 32GB RAM)
+    # Factor in Polars/DuckDB execution speedups (typically 2x-4x faster than Spark)
+    modern_single_node = SingleNodeConfig(
+        name=&quot;Single AWS c7g.4xlarge (Polars/DuckDB Execution)&quot;,
+        instance_hourly_rate=0.5865,
+        pipeline_runtime_hours_per_day=1.5    # 2.6x speedup due to zero shuffle/overhead
+    )
+
+    calculate_migration_savings(legacy_spark, modern_single_node)
+</code></pre>
+<hr />
+<h2>5. Emergency Pipeline Triage Runbook &amp; Post-Mortem Checklist</h2>
+<p>When a mission-critical pipeline crashes in production, follow this protocol instead of blindly increasing the container's RAM.</p>
+<h3>Phase 1: Incident Identification &amp; Rapid Capture</h3>
+<p>Execute these commands immediately within the failed execution context (Kubernetes Pod, ECS Task, or VM):</p>
+<pre><code class="language-bash"># 1. Verify kernel OOM slaughter
+dmesg -T | grep -E -i &quot;killed process|oom_reaper|out of memory&quot; | tail -n 20
+
+# 2. Extract container exit codes and termination metadata
+# (For Kubernetes)
+kubectl get pods &lt;pod-name&gt; -o jsonpath='{range .status.containerStatuses[*]}{.name}{&quot;\tExitCode:&quot;}{.state.terminated.exitCode}{&quot;\tReason:&quot;}{.state.terminated.reason}{&quot;\n&quot;}{end}'
+
+# 3. Check spill filesystem availability (if DuckDB hit an I/O write failure)
+df -h /mnt/*
+</code></pre>
+<h3>Phase 2: Live Mitigation Decision Matrix</h3>
+<pre><code>Is Exit Code 137?
+ │
+ ├── YES -&gt; Inspect Engine:
+ │    ├── DuckDB Pipeline:
+ │    │    1. Was SET temp_directory configured to a real block volume?
+ │    │    │    NO  --&gt; Mount an NVMe volume; set `SET temp_directory = '/path'`.
+ │    │    │    YES --&gt; Check disk capacity: Did max_temp_directory_size overflow?
+ │    │    └── 2. Is memory_limit strictly less than 85% of Pod RAM limit?
+ │    │         NO  --&gt; Lower memory_limit PRAGMA by 20% to leave room for the runtime.
+ │    │
+ │    └── Polars Pipeline:
+ │         1. Is collect() invoked with streaming?
+ │         │    NO  --&gt; Change .collect() to .collect(engine=&quot;streaming&quot;).
+ │         2. Are joins or aggregations running on Object or String columns?
+ │         │    YES --&gt; Cast string join keys to pl.Categorical or pl.UInt64 (fast hashes).
+ │         └── 3. Is the pipeline reading wide Parquet inputs?
+ │              YES --&gt; Audit scan_parquet: add explicit select([...]) to drop unneeded columns.
+ │
+ └── NO  -&gt; Inspect Cloud Provider System Logs (Disk I/O timeouts, AWS Spot eviction, or network drops).
+</code></pre>
+<h3>Phase 3: Post-Mortem Incident Template</h3>
+<p>Use this template to document the incident after restoring pipeline operations.</p>
+<pre><code class="language-markdown"># INCIDENT POST-MORTEM: PIPELINE OUT-OF-MEMORY TERMINATION
+
+## 1. Executive Summary
+- **Pipeline Name:**
+- **Incident Date/Time:**
+- **Total Downtime (SLA Impact):**
+- **Resolution Lead:**
+- **Final Exit Status:** (e.g., Exit Code 137 / SIGKILL)
+
+## 2. Resource Allocation Baseline
+- **Hosting Environment:** (e.g., AWS ECS, EKS, Nomad, VM)
+- **Assigned CPU Limits:**
+- **Assigned RAM Limits:**
+- **Peak RSS at Crash:**
+
+## 3. Root Cause Analysis (5-Whys Framework)
+1. **Why did the job fail?** 
+   The process was terminated by the Linux Kernel OOM-killer.
+2. **Why was memory exhausted?** 
+   The pipeline executed an eager join that spilled past process limits.
+3. **Why did memory usage spike during this join?** 
+   A high-cardinality foreign-key column was unindexed, and the right table grew by 35% this week.
+4. **Why didn't the query engine spill to disk?** 
+   The engine was Polars in eager mode, which keeps intermediate join tables entirely in memory.
+5. **Why was eager evaluation used instead of lazy streaming?** 
+   The pipeline used `pl.read_parquet()` instead of `pl.scan_parquet()` with optimized lazy projections.
+
+## 4. Remediation Steps Taken
+- [ ] Converted `read_parquet()` call to `scan_parquet()`.
+- [ ] Configured explicit projection: selected only 5 needed columns out of 80.
+- [ ] Set `.collect(engine=&quot;streaming&quot;)` to stream join and group-by chunks.
+- [ ] Set DuckDB buffer manager pragmas (`memory_limit`, `temp_directory`).
+
+## 5. Verification Metrics
+| Metric | Pre-Incident (Failing) | Post-Incident (Fixed) | Delta |
+| :--- | :--- | :--- | :--- |
+| **Peak RSS** | 32.2 GB (Crash) | 4.8 GB | -85.1% |
+| **Execution Duration** | 24m 12s | 6m 18s | -74.0% |
+| **Spill Storage Used** | 0 GB (Not enabled) | 1.2 GB | Managed Spill |
+
+## 6. Sign-off &amp; Peer Review
+- **Data Engineer:** ___________________________
+- **Infrastructure Lead:** _____________________
+</code></pre>
+<hr />
+<h2>6. Complete S3-to-DuckDB Spill-Safe Production Script</h2>
+<p>This production script runs batch analytical aggregations over remote S3 data while strictly capping memory usage, spilling intermediate joins to disk, and outputting partition-pruned Delta/Parquet tables.</p>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>"""
+Production Batch Pipeline: S3 -&gt; DuckDB -&gt; Compressed Parquet
+Features: Low memory ceiling, disk-spill enabled, parallel network fetch.
+"""</p>
+<p>import os
+import sys
+import logging
+import duckdb</p>
+<p>logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger</p>
+</body>
+</html>

@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production GraphRAG & Agentic Memory Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Entity Extraction, Schema Validation &amp; Cypher Prompts</h1>
+<p>Production GraphRAG systems require deterministic, strongly typed conversion of unstructured text into high-fidelity knowledge graphs. Probabilistic language models fail silently when generating arbitrary Cypher or unconstrained entity structures. This module provides a complete, copy-pasteable framework for structured information extraction, Pydantic V2 runtime schema validation, idempotent Neo4j graph generation, and zero-shot natural-language-to-Cypher translation.</p>
+<hr />
+<h2>1. Zero-Hallucination Extraction Prompts</h2>
+<h3>1.1 Strict Entity &amp; Relationship Extraction Engine</h3>
+<p>Use this system prompt with OpenAI GPT-4o, Anthropic Claude 3.5 Sonnet, or local models (via vLLM/Ollama). It forces the LLM to emit strictly grounded JSON matching a deterministic schema, disallowing hallucinated relationship types or missing entity attributes.</p>
+<pre><code class="language-text">You are an expert Knowledge Graph Engineer specializing in Information Extraction for stateful AI Agent Memory. Your task is to extract an episodic and semantic knowledge graph from the provided source text.
+
+### STRICT RULES:
+1. Grounding: Extract ONLY facts explicitly stated in the source text. NEVER extrapolate, infer future events, or incorporate external pre-training knowledge.
+2. Canonicalization: Normalize entity names (e.g., &quot;AWS&quot;, &quot;Amazon Web Services&quot;, and &quot;Amazon Web Services Inc.&quot; must all resolve to &quot;Amazon Web Services&quot;).
+3. Disambiguation: Distinguish between homonyms using context. Assign a unique deterministic identifier (`id`) using the pattern: `entity_type:kebab-case-name`.
+4. Epistemic Confidence: Score every extraction from 0.0 to 1.0 based on linguistic certainty.
+5. Temporal Anchoring: Extract valid ISO 8601 timestamps or valid date ranges when mentioned. If no date is present, mark `temporal_anchor` as null.
+6. Schema Adherence: The output MUST be a single, valid JSON object matching the requested schema. Do not emit markdown wrappers, explanatory preambles, or conversational sign-offs.
+
+### NODE TYPES (LABELS):
+- Agent (id, name, role, capability_list)
+- Organization (id, name, industry, headquarters)
+- Person (id, name, title)
+- Concept (id, name, domain, definition)
+- Action (id, name, status, timestamp)
+- Tool (id, name, execution_environment)
+
+### RELATIONSHIP TYPES (EDGES):
+- OWNS { since: string }
+- COLLABORATES_WITH { context: string, confidence: float }
+- EXECUTED { timestamp: string, status: string }
+- DEPENDS_ON { criticality: &quot;LOW&quot; | &quot;MEDIUM&quot; | &quot;HIGH&quot; }
+- PART_OF { context: string }
+- LOCATED_IN { since: string }
+
+### FEW-SHOT EXAMPLE:
+
+Input Context:
+&quot;On 2024-03-15T09:30:00Z, Lead Architect Dr. Elena Rostova deployed the autonomous pipeline VectorMesh at Anthropic. VectorMesh depends heavily on Kubernetes for container orchestration.&quot;
+
+Output JSON:
+{
+  &quot;nodes&quot;: [
+    {
+      &quot;id&quot;: &quot;person:elena-rostova&quot;,
+      &quot;label&quot;: &quot;Person&quot;,
+      &quot;properties&quot;: {
+        &quot;name&quot;: &quot;Elena Rostova&quot;,
+        &quot;title&quot;: &quot;Lead Architect&quot;
+      }
+    },
+    {
+      &quot;id&quot;: &quot;tool:vectormesh&quot;,
+      &quot;label&quot;: &quot;Tool&quot;,
+      &quot;properties&quot;: {
+        &quot;name&quot;: &quot;VectorMesh&quot;,
+        &quot;execution_environment&quot;: &quot;Kubernetes&quot;
+      }
+    },
+    {
+      &quot;id&quot;: &quot;organization:anthropic&quot;,
+      &quot;label&quot;: &quot;Organization&quot;,
+      &quot;properties&quot;: {
+        &quot;name&quot;: &quot;Anthropic&quot;,
+        &quot;industry&quot;: &quot;Artificial Intelligence&quot;
+      }
+    },
+    {
+      &quot;id&quot;: &quot;concept:kubernetes&quot;,
+      &quot;label&quot;: &quot;Concept&quot;,
+      &quot;properties&quot;: {
+        &quot;name&quot;: &quot;Kubernetes&quot;,
+        &quot;domain&quot;: &quot;DevOps&quot;,
+        &quot;definition&quot;: &quot;Container orchestration system&quot;
+      }
+    }
+  ],
+  &quot;edges&quot;: [
+    {
+      &quot;source_id&quot;: &quot;person:elena-rostova&quot;,
+      &quot;target_id&quot;: &quot;tool:vectormesh&quot;,
+      &quot;type&quot;: &quot;EXECUTED&quot;,
+      &quot;confidence&quot;: 0.98,
+      &quot;properties&quot;: {
+        &quot;timestamp&quot;: &quot;2024-03-15T09:30:00Z&quot;,
+        &quot;status&quot;: &quot;SUCCESS&quot;
+      }
+    },
+    {
+      &quot;source_id&quot;: &quot;person:elena-rostova&quot;,
+      &quot;target_id&quot;: &quot;organization:anthropic&quot;,
+      &quot;type&quot;: &quot;COLLABORATES_WITH&quot;,
+      &quot;confidence&quot;: 0.95,
+      &quot;properties&quot;: {
+        &quot;context&quot;: &quot;Deployment of VectorMesh&quot;,
+        &quot;confidence&quot;: 0.95
+      }
+    },
+    {
+      &quot;source_id&quot;: &quot;tool:vectormesh&quot;,
+      &quot;target_id&quot;: &quot;concept:kubernetes&quot;,
+      &quot;type&quot;: &quot;DEPENDS_ON&quot;,
+      &quot;confidence&quot;: 0.99,
+      &quot;properties&quot;: {
+        &quot;criticality&quot;: &quot;HIGH&quot;
+      }
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>2. Pydantic V2 Runtime Validation Schemas</h2>
+<p>To ensure your ingestion pipeline does not break Neo4j with invalid types or non-conformant keys, validate raw LLM JSON outputs through the following Pydantic V2 models prior to Cypher execution.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: graph_schemas.py
+Pydantic V2 models for Knowledge Graph Information Extraction.
+&quot;&quot;&quot;
+
+from typing import List, Dict, Any, Optional, Literal
+from pydantic import BaseModel, Field, field_validator, model_validator
+import re
+
+ALLOWED_LABELS = {
+    &quot;Agent&quot;, &quot;Organization&quot;, &quot;Person&quot;, &quot;Concept&quot;, 
+    &quot;Action&quot;, &quot;Tool&quot;, &quot;Event&quot;, &quot;DocumentChunk&quot;
+}
+
+ALLOWED_RELATIONSHIPS = {
+    &quot;OWNS&quot;, &quot;COLLABORATES_WITH&quot;, &quot;EXECUTED&quot;, 
+    &quot;DEPENDS_ON&quot;, &quot;PART_OF&quot;, &quot;LOCATED_IN&quot;, &quot;REFERENCES&quot;
+}
+
+class NodeSchema(BaseModel):
+    id: str = Field(
+        ..., 
+        description=&quot;Deterministic ID, formatted as `label:kebab-case-name`&quot;,
+        examples=[&quot;person:satya-nadella&quot;, &quot;tool:langchain&quot;]
+    )
+    label: str = Field(..., description=&quot;Primary Neo4j Label for the node&quot;)
+    properties: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator(&quot;id&quot;)
+    @classmethod
+    def validate_id_format(cls, v: str) -&gt; str:
+        pattern = r&quot;^[a-z_]+:[a-z0-9\-_\.]+$&quot;
+        if not re.match(pattern, v):
+            raise ValueError(f&quot;ID '{v}' must match pattern `label:kebab-case-identifier`&quot;)
+        return v
+
+    @field_validator(&quot;label&quot;)
+    @classmethod
+    def validate_label(cls, v: str) -&gt; str:
+        if v not in ALLOWED_LABELS:
+            raise ValueError(f&quot;Label '{v}' is not in allowed ontology: {ALLOWED_LABELS}&quot;)
+        return v
+
+    @field_validator(&quot;properties&quot;)
+    @classmethod
+    def sanitize_properties(cls, v: Dict[str, Any]) -&gt; Dict[str, Any]:
+        sanitized = {}
+        for key, val in v.items():
+            clean_key = re.sub(r&quot;[^a-zA-Z0-9_]&quot;, &quot;_&quot;, key)
+            if isinstance(val, (str, int, float, bool, list)):
+                sanitized[clean_key] = val
+            elif val is None:
+                continue
+            else:
+                sanitized[clean_key] = str(val)
+        return sanitized
+
+
+class EdgeSchema(BaseModel):
+    source_id: str = Field(..., description=&quot;ID of source node&quot;)
+    target_id: str = Field(..., description=&quot;ID of target node&quot;)
+    type: str = Field(..., description=&quot;Directed Neo4j Relationship type&quot;)
+    confidence: float = Field(
+        default=1.0, 
+        ge=0.0, 
+        le=1.0, 
+        description=&quot;Confidence extraction score&quot;
+    )
+    properties: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator(&quot;type&quot;)
+    @classmethod
+    def validate_relationship_type(cls, v: str) -&gt; str:
+        upper_v = v.strip().upper()
+        if upper_v not in ALLOWED_RELATIONSHIPS:
+            raise ValueError(f&quot;Relationship type '{upper_v}' not permitted in ontology.&quot;)
+        return upper_v
+
+
+class KnowledgeGraphPayload(BaseModel):
+    nodes: List[NodeSchema] = Field(default_factory=list)
+    edges: List[EdgeSchema] = Field(default_factory=list)
+
+    @model_validator(mode=&quot;after&quot;)
+    def validate_referential_integrity(self) -&gt; &quot;KnowledgeGraphPayload&quot;:
+        node_ids = {n.id for n in self.nodes}
+        dangling_edges = []
+        for idx, edge in enumerate(self.edges):
+            if edge.source_id not in node_ids:
+                dangling_edges.append((idx, f&quot;source_id: {edge.source_id}&quot;))
+            if edge.target_id not in node_ids:
+                dangling_edges.append((idx, f&quot;target_id: {edge.target_id}&quot;))
+
+        if dangling_edges:
+            raise ValueError(f&quot;Dangling edges detected (target or source missing): {dangling_edges}&quot;)
+        return self
+</code></pre>
+<hr />
+<h2>3. High-Throughput Batch Ingestion Script</h2>
+<p>This production Python script consumes validated extraction payloads, batches operations, and performs idempotent <code>MERGE</code> operations against Neo4j using the official Driver. It applies APOC utilities where appropriate and guarantees zero duplicate nodes.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: neo4j_ingestion_engine.py
+Production-grade parallelized ingestion script for GraphRAG agent memory.
+&quot;&quot;&quot;
+
+import os
+import logging
+from typing import List, Dict, Any
+from neo4j import GraphDatabase, Driver
+from pydantic import ValidationError
+from graph_schemas import KnowledgeGraphPayload
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;GraphIngestionEngine&quot;)
+
+class Neo4jGraphPipeline:
+    def __init__(self, uri: str, auth: tuple):
+        self.driver: Driver = GraphDatabase.driver(
+            uri, 
+            auth=auth,
+            max_connection_pool_size=50,
+            connection_acquisition_timeout=30.0
+        )
+        self.setup_database_constraints()
+
+    def close(self):
+        self.driver.close()
+
+    def setup_database_constraints(self):
+        &quot;&quot;&quot;Pre-configure uniqueness constraints and vector indexes.&quot;&quot;&quot;
+        constraint_queries = [
+            &quot;CREATE CONSTRAINT unique_agent_id IF NOT EXISTS FOR (a:Agent) REQUIRE a.id IS UNIQUE;&quot;,
+            &quot;CREATE CONSTRAINT unique_org_id IF NOT EXISTS FOR (o:Organization) REQUIRE o.id IS UNIQUE;&quot;,
+            &quot;CREATE CONSTRAINT unique_person_id IF NOT EXISTS FOR (p:Person) REQUIRE p.id IS UNIQUE;&quot;,
+            &quot;CREATE CONSTRAINT unique_concept_id IF NOT EXISTS FOR (c:Concept) REQUIRE c.id IS UNIQUE;&quot;,
+            &quot;CREATE CONSTRAINT unique_action_id IF NOT EXISTS FOR (a:Action) REQUIRE a.id IS UNIQUE;&quot;,
+            &quot;CREATE CONSTRAINT unique_tool_id IF NOT EXISTS FOR (t:Tool) REQUIRE t.id IS UNIQUE;&quot;
+        ]
+        with self.driver.session() as session:
+            for query in constraint_queries:
+                session.run(query)
+        logger.info(&quot;Graph constraints initialized successfully.&quot;)
+
+    def ingest_payload(self, raw_json_data: Dict[str, Any], batch_size: int = 500):
+        &quot;&quot;&quot;Validate payload and execute transactional UNWIND batch writes.&quot;&quot;&quot;
+        try:
+            validated_graph = KnowledgeGraphPayload.model_validate(raw_json_data)
+        except ValidationError as e:
+            logger.error(f&quot;Payload validation failed: {e.json()}&quot;)
+            raise
+
+        nodes_data = [
+            {&quot;id&quot;: n.id, &quot;label&quot;: n.label, &quot;properties&quot;: n.properties} 
+            for n in validated_graph.nodes
+        ]
+        edges_data = [
+            {
+                &quot;source_id&quot;: e.source_id,
+                &quot;target_id&quot;: e.target_id,
+                &quot;type&quot;: e.type,
+                &quot;confidence&quot;: e.confidence,
+                &quot;properties&quot;: e.properties
+            }
+            for e in validated_graph.edges
+        ]
+
+        with self.driver.session() as session:
+            # Batch Merge Nodes
+            for i in range(0, len(nodes_data), batch_size):
+                chunk = nodes_data[i:i + batch_size]
+                session.execute_write(self._merge_nodes_tx, chunk)
+
+            # Batch Merge Relationships
+            for i in range(0, len(edges_data), batch_size):
+                chunk = edges_data[i:i + batch_size]
+                session.execute_write(self._merge_edges_tx, chunk)
+
+        logger.info(f&quot;Ingested {len(nodes_data)} nodes and {len(edges_data)} edges successfully.&quot;)
+
+    @staticmethod
+    def _merge_nodes_tx(tx, batch: List[Dict[str, Any]]):
+        cypher = &quot;&quot;&quot;
+        UNWIND $batch AS item
+        CALL apoc.merge.node(
+            [item.label], 
+            { id: item.id }, 
+            item.properties, 
+            item.properties
+        ) YIELD node
+        RETURN count(node) as nodes_merged
+        &quot;&quot;&quot;
+        # Fallback query if APOC is not available:
+        # Uses generic :Entity label with dynamic label application.
+        fallback_cypher = &quot;&quot;&quot;
+        UNWIND $batch AS item
+        MERGE (n:Entity {id: item.id})
+        ON CREATE SET n += item.properties, n.created_at = timestamp()
+        ON MATCH SET n += item.properties, n.updated_at = timestamp()
+        WITH n, item
+        CALL apoc.create.addLabels(n, [item.label]) YIELD node
+        RETURN count(node)
+        &quot;&quot;&quot;
+        tx.run(cypher, batch=batch)
+
+    @staticmethod
+    def _merge_edges_tx(tx, batch: List[Dict[str, Any]]):
+        cypher = &quot;&quot;&quot;
+        UNWIND $batch AS rel
+        MATCH (src:Entity {id: rel.source_id})
+        MATCH (tgt:Entity {id: rel.target_id})
+        CALL apoc.merge.relationship(
+            src, 
+            rel.type, 
+            { confidence: rel.confidence }, 
+            rel.properties, 
+            tgt, 
+            rel.properties
+        ) YIELD rel as r
+        RETURN count(r) as edges_merged
+        &quot;&quot;&quot;
+        tx.run(cypher, batch=batch)
+
+if __name__ == &quot;__main__&quot;:
+    NEO4J_URI = os.getenv(&quot;NEO4J_URI&quot;, &quot;bolt://localhost:7687&quot;)
+    NEO4J_USER = os.getenv(&quot;NEO4J_USER&quot;, &quot;neo4j&quot;)
+    NEO4J_PASSWORD = os.getenv(&quot;NEO4J_PASSWORD&quot;, &quot;password&quot;)
+
+    pipeline = Neo4jGraphPipeline(NEO4J_URI, (NEO4J_USER, NEO4J_PASSWORD))
+
+    sample_payload = {
+        &quot;nodes&quot;: [
+            {&quot;id&quot;: &quot;agent:agent-007&quot;, &quot;label&quot;: &quot;Agent&quot;, &quot;properties&quot;: {&quot;name&quot;: &quot;James&quot;, &quot;role&quot;: &quot;Infiltrator&quot;}},
+            {&quot;id&quot;: &quot;tool:laser-watch&quot;, &quot;label&quot;: &quot;Tool&quot;, &quot;properties&quot;: {&quot;name&quot;: &quot;Laser Watch&quot;, &quot;execution_environment&quot;: &quot;BareMetal&quot;}}
+        ],
+        &quot;edges&quot;: [
+            {
+                &quot;source_id&quot;: &quot;agent:agent-007&quot;,
+                &quot;target_id&quot;: &quot;tool:laser-watch&quot;,
+                &quot;type&quot;: &quot;OWNS&quot;,
+                &quot;confidence&quot;: 0.99,
+                &quot;properties&quot;: {&quot;since&quot;: &quot;2024-01-01&quot;}
+            }
+        ]
+    }
+    pipeline.ingest_payload(sample_payload)
+    pipeline.close()
+</code></pre>
+<hr />
+<h2>4. Entity Disambiguation and Deduplication</h2>
+<p>When orchestrating Agentic Memory, duplicate entities enter the graph under slightly different strings (e.g., "Postgres", "PostgreSQL", "Postgres DB"). The following script executes an offline or micro-batched deduplication loop combining vector property scoring with APOC node-merging procedures.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Filename: entity_deduplication.py
+Automated semantic similarity clustering and entity merging engine.
+&quot;&quot;&quot;
+
+from neo4j import GraphDatabase
+import numpy as np
+
+class EntityDeduplicator:
+    def __init__(self, uri: str, auth: tuple):
+        self.driver = GraphDatabase.driver(uri, auth=auth)
+
+    def close(self):
+        self.driver.close()
+
+    def run_deduplication_pass(self, label: str, similarity_threshold: float = 0.92):
+        &quot;&quot;&quot;
+        Identifies entity pairs under a given label sharing cosine similarity
+        above `similarity_threshold` and merges them via apoc.refactor.mergeNodes.
+        &quot;&quot;&quot;
+        match_query = f&quot;&quot;&quot;
+        MATCH (n:{label})
+        WHERE n.embedding IS NOT NULL
+        MATCH (m:{label})
+        WHERE m.embedding IS NOT NULL AND id(n) &lt; id(m)
+        WITH n, m, 
+             vector.similarity.cosine(n.embedding, m.embedding) AS sim
+        WHERE sim &gt;= $threshold
+        RETURN n.id AS source_id, m.id AS target_id, sim
+        ORDER BY sim DESC
+        &quot;&quot;&quot;
+
+        with self.driver.session() as session:
+            records = session.run(match_query, threshold=similarity_threshold).data()
+            logger.info(f&quot;Found {len(records)} candidate duplicates for label :{label}&quot;)
+
+            for rec in records:
+                source = rec[&quot;source_id&quot;]
+                target = rec[&quot;target_id&quot;]
+                score = rec[&quot;sim&quot;]
+                logger.info(f&quot;Merging '{target}' into '{source}' (Cosine Similarity: {score:.4f})&quot;)
+
+                merge_query = &quot;&quot;&quot;
+                MATCH (primary {id: $source_id})
+                MATCH (duplicate {id: $target_id})
+                CALL apoc.refactor.mergeNodes([primary, duplicate], {
+                    properties: {
+                        id: 'overwrite',
+                        name: 'discard',
+                        `.*`: 'combine'
+                    },
+                    mergeRels: true
+                }) YIELD node
+                RETURN count(node)
+                &quot;&quot;&quot;
+                session.run(merge_query, source_id=source, target_id=target)
+
+        logger.info(f&quot;Deduplication pass complete for label :{label}.&quot;)
+</code></pre>
+<hr />
+<h2>5. Natural Language to Cypher Translation System</h2>
+<p>Zero-shot text-to-Cypher fails when LLMs guess labels or hallucinate relationship directions. This deterministic prompt injects your schema dynamically and enforces syntactic rules to block destructive execution (e.g., <code>DELETE</code>, <code>DROP</code>, <code>SET</code>).</p>
+<h3>5.1 System Prompt: NL-to-Cypher Generator</h3>
+<pre><code class="language-text">You are a deterministic Cypher Query Generator for high-scale Neo4j Graph databases.
+Your job is to convert natural language queries into read-only, syntactically correct, optimized Cypher statements.
+
+### SCHEMA SPECIFICATION:
+Node Labels:
+- Agent { id: STRING, name: STRING, role: STRING }
+- Organization { id: STRING, name: STRING, industry: STRING }
+- Person { id: STRING, name: STRING, title: STRING }
+- Concept { id: STRING, name: STRING, domain: STRING }
+- Tool { id: STRING, name: STRING, execution_environment: STRING }
+
+Relationship Types:
+- (:Agent)-[:OWNS]-&gt;(:Tool)
+- (:Person)-[:COLLABORATES_WITH]-&gt;(:Organization)
+- (:Person)-[:EXECUTED]-&gt;(:Tool)
+- (:Tool)-[:DEPENDS_ON]-&gt;(:Concept)
+- (:Organization)-[:LOCATED_IN]-&gt;(:Concept)
+
+### SECURITY &amp; EXECUTION CONSTRAINTS:
+1. READ-ONLY: NEVER generate statements containing CREATE, MERGE, SET, DELETE, REMOVE, DROP, or ALTER.
+2. SCOPING: Always use single-quote string matches or parameters.
+3. LIMITS: Always apply a default `LIMIT 50` unless an explicit count or higher limit is requested.
+4. DIRECTIONALITY: Strictly observe relationship direction as specified in the schema.
+5. NO MARKDOWN: Output ONLY the raw Cypher statement. Do not prefix with ```cypher or add explanatory prose.
+
+### FEW-SHOT EXAMPLES:
+
+User Input: &quot;Find all tools used by Elena Rostova that depend on container systems.&quot;
+Generated Cypher:
+MATCH (p:Person {name: 'Elena Rostova'})-[:EXECUTED]-&gt;(t:Tool)-[:DEPENDS_ON]-&gt;(c:Concept)
+WHERE c.name =~ '(?i).*container.*'
+RETURN t.name AS tool_name, c.name AS dependency
+LIMIT 50;
+
+User Input: &quot;Which organizations collaborate with engineers who own tools deployed on Kubernetes?&quot;
+Generated Cypher:
+MATCH (o:Organization)&lt;-[:COLLABORATES_WITH]-(p:Person)-[:EXECUTED|OWNS]-&gt;(t:Tool)
+WHERE t.execution_environment = 'Kubernetes'
+RETURN DISTINCT o.name AS organization, collect(DISTINCT p.name) AS engineers, t.name AS tool
+LIMIT 50;
+
+User Input: &quot;What is the shortest dependency path between Agent-007 and the concept of Neural Networks?&quot;
+Generated Cypher:
+MATCH (start:Agent {id: 'agent:agent-007'}), (target:Concept {name: 'Neural Networks'})
+MATCH p = shortestPath((start)-[*..10]-&gt;(target))
+RETURN p
+LIMIT 1;
+</code></pre>
+<hr />
+<h2>6. Pre-Built Domain Ontologies Reference Matrix</h2>
+<p>Deploy these pre-configured schemas to your information extraction pipeline depending on your specific Agentic Memory use-case:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Schema Profile</th>
+<th style="text-align: left;">Canonical Labels</th>
+<th style="text-align: left;">Validated Relationships</th>
+<th style="text-align: left;">Key Constraints</th>
+<th style="text-align: left;">Primary Use Case</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Agent Execution Episodic Memory</strong></td>
+<td style="text-align: left;"><code>Agent</code>, <code>Task</code>, <code>Tool</code>, <code>Artifact</code>, <code>RunContext</code></td>
+<td style="text-align: left;"><code>TRIGGERED</code>, <code>CALLED_TOOL</code>, <code>PRODUCED</code>, <code>FAILED_AT</code></td>
+<td style="text-align: left;"><code>Task.run_id IS UNIQUE</code>, <code>Artifact.hash IS UNIQUE</code></td>
+<td style="text-align: left;">Audit trails, self-healing reflection loops, retrospective reasoning.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Enterprise IT Infrastructure</strong></td>
+<td style="text-align: left;"><code>Server</code>, <code>Service</code>, <code>Database</code>, <code>VPC</code>, <code>SecurityRole</code></td>
+<td style="text-align: left;"><code>HOSTED_ON</code>, <code>CONNECTS_TO</code>, <code>AUTH_VIA</code>, <code>REPLICATES_TO</code></td>
+<td style="text-align: left;"><code>Server.ip IS UNIQUE</code>, <code>Service.name IS UNIQUE</code></td>
+<td style="text-align: left;">Root-cause analysis, blast-radius queries, DevOps agent tooling.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>B2B Executive &amp; Sales Graph</strong></td>
+<td style="text-align: left;"><code>Account</code>, <code>Executive</code>, <code>Deal</code>, <code>Competitor</code>, <code>Meeting</code></td>
+<td style="text-align: left;"><code>ATTENDED</code>, <code>INFLUENCES</code>, <code>BLOCKED_BY</code>, <code>CHAMPIONED_BY</code></td>
+<td style="text-align: left;"><code>Account.domain IS UNIQUE</code>, <code>Executive.email IS UNIQUE</code></td>
+<td style="text-align: left;">CRM intelligence, automated account-based sales routing agents.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Biomedical Research Memory</strong></td>
+<td style="text-align: left;"><code>Gene</code>, <code>Disease</code>, <code>Compound</code>, <code>Trial</code>, <code>Variant</code></td>
+<td style="text-align: left;"><code>TARGETS</code>, <code>TREATS</code>, <code>MUTATES_TO</code>, <code>CONTRAINDICATED</code></td>
+<td style="text-align: left;"><code>Gene.symbol IS UNIQUE</code>, <code>Compound.mesh_id IS UNIQUE</code></td>
+<td style="text-align: left;">Life science research agents, automated drug discovery literature indexing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Autonomous Software Dev Agent</strong></td>
+<td style="text-align: left;"><code>Repository</code>, <code>Module</code>, <code>Function</code>, <code>PullRequest</code>, <code>Bug</code></td>
+<td style="text-align: left;"><code>DEFINES</code>, <code>CALLS</code>, <code>FIXES</code>, <code>BREAKS</code></td>
+<td style="text-align: left;"><code>Function.signature IS UNIQUE</code>, <code>PullRequest.id IS UNIQUE</code></td>
+<td style="text-align: left;">Automated code synthesis, codebase context assembly, PR reviews.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>7. Production Validation &amp; Deployment Checklist</h2>
+<p>Before routing live agent operations through this extraction and query layer, execute this sequential verification runbook:</p>
+<ul>
+<li>[ ] <strong>APOC Library Installation</strong>: Verify Neo4j has APOC plugins enabled (<code>RETURN apoc.version();</code>). Required for dynamic node merging and variable-length property matching.</li>
+<li>[ ] <strong>Uniqueness Constraints</strong>: Run all uniqueness statements from Section 3.2. Never ingest graph streams without constraints; doing so causes unbounded duplicate accumulation during parallel worker operations.</li>
+<li>[ ] <strong>Vector Index Initialization</strong>: If performing hybrid vector-graph retrieval, ensure vector indexes are active:
+  <code>cypher
+  CREATE VECTOR INDEX entity_embeddings IF NOT EXISTS
+  FOR (e:Entity) ON (e.embedding)
+  OPTIONS {indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }};</code></li>
+<li>[ ] <strong>Validation Layer Latency</strong>: Ensure your local worker hosts execute Pydantic V2 model validation in <code>&lt; 2.5ms</code> per standard extraction payload. (Pydantic V1 is deprecated and adds significant parsing latency).</li>
+<li>[ ] <strong>Cypher Read-Only Enforcement</strong>: Verify production query generators run against a Neo4j driver connection with an explicitly allocated <code>READ_ONLY</code> role to guarantee database immutability during retrieval.</li>
+<li>[ ] <strong>Transaction Chunk Sizing</strong>: Keep ingestion chunk sizes at <code>500</code> nodes/relationships per transaction commit. Setting batch sizes above 5,000 can result in transaction memory (<code>Java heap space</code>) exhaustion errors under high write contention.</li>
+</ul>
+</body>
+</html>

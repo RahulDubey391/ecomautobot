@@ -531,6 +531,16 @@ def run_autonomous_cycle(
             mod_content = gemini.generate_deliverable_module(bp, mod)
             (prod_dir / "deliverables" / safe_fname).write_text(mod_content, encoding="utf-8")
 
+        # 6b. Author runnable Starter Kit codebase & setup files inside deliverables/starter_kit/
+        starter_root = (prod_dir / "deliverables" / "starter_kit").resolve()
+        starter_root.mkdir(parents=True, exist_ok=True)
+        for sf in gemini.generate_starter_kit(bp):
+            rel_path = Path(sf["path"].lstrip("/\\"))
+            target_file = (starter_root / rel_path).resolve()
+            if starter_root in target_file.parents:
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                target_file.write_text(sf["content"], encoding="utf-8")
+
         # 7. Generate 16:9 Cover Image and 1:1 Square Thumbnail
         media.generate_cover_and_thumbnail(prod_dir, bp)
 

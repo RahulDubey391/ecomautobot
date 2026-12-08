@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production GraphRAG & Agentic Memory Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Graph-Augmented Agentic Memory Architecture</h1>
+<p>This playbook provides the architectural foundations, data models, entity-resolution algorithms, and hybrid retrieval patterns required to deploy autonomous AI agents backed by a stateful Knowledge Graph (KG) and vector memory layer.</p>
+<hr />
+<h2>1. Architectural Blueprint &amp; Memory Taxonomies</h2>
+<p>Stateless Large Language Models (LLMs) fail at long-horizon multi-turn execution because vector-only Retrieval-Augmented Generation (RAG) suffers from semantic drift, lack of relational context, and an inability to perform deterministic graph traversals. To achieve zero-hallucination execution, autonomous agents require a dual-tier memory system: <strong>Episodic Memory</strong> (append-only, time-indexed execution logs) and <strong>Semantic Memory</strong> (deduplicated, consolidated knowledge graphs).</p>
+<pre><code>                      +---------------------------------------+
+                      |             User / Tool Call          |
+                      +-------------------+-------------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |         Agent Core Context Engine     |
+                      +---------+-------------------+---------+
+                                |                   |
+     Episodic Ingestion Trace   |                   | Hybrid Query (Vector + Graph)
+                                v                   v
+  +-------------------------------------+   +------------------------------------+
+  |      Tier 1: Episodic Memory        |   |      Tier 2: Semantic Memory       |
+  |  - Temporal Logs (:Episode)         |   |  - Entity-Relationship Graph       |
+  |  - Step Observations (:Observation) |   |  - Disambiguated Concepts (:Entity)|
+  |  - Execution Traces (:Action)       |   |  - Typed Directed Relations        |
+  +------------------+------------------+   +------------------+-----------------+
+                     |                                         |
+                     +--------------------+--------------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |        Neo4j Enterprise Engine        |
+                      |  - HNSW Dense Vector Indices (1536d)  |
+                      |  - Native Label &amp; Pointer Traversals  |
+                      |  - Point-in-Time Temporal Indices     |
+                      +---------------------------------------+
+</code></pre>
+<h3>Memory Taxonomy Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Episodic Memory</th>
+<th style="text-align: left;">Semantic Memory</th>
+<th style="text-align: left;">Procedural Memory</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Storage Primitive</strong></td>
+<td style="text-align: left;">Graph Nodes (<code>:Episode</code>, <code>:Observation</code>) with UTC timestamps.</td>
+<td style="text-align: left;">Labeled Property Graph (<code>:Entity</code>-[<code>:RELATION</code>]-&gt;<code>:Entity</code>).</td>
+<td style="text-align: left;">Hardcoded workflows, tool signatures, Cypher templates.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Index Strategy</strong></td>
+<td style="text-align: left;">B-tree on <code>timestamp</code>, cosine vector on <code>content</code>.</td>
+<td style="text-align: left;">HNSW vector on <code>canonical_name</code> + text index on properties.</td>
+<td style="text-align: left;">In-code enums, JSONSchema catalogs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Update Frequency</strong></td>
+<td style="text-align: left;">Write-heavy; continuous append per agent cycle.</td>
+<td style="text-align: left;">Read-heavy; background consolidation &amp; entity resolution.</td>
+<td style="text-align: left;">Static or deploy-time updates.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Retention Policy</strong></td>
+<td style="text-align: left;">Sliding window (e.g., 30 days) -&gt; compressed to semantic.</td>
+<td style="text-align: left;">Permanent (with validity flags like <code>is_active</code> or bi-temporal).</td>
+<td style="text-align: left;">Immutable during runtime.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Primary Query API</strong></td>
+<td style="text-align: left;">Temporal windowing: <code>MATCH (e:Episode) WHERE e.time &gt; $t</code></td>
+<td style="text-align: left;">Graph traversal: Cypher 2-hop traversals with semantic filters.</td>
+<td style="text-align: left;">Function calling registration.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Graph Data Modeling &amp; Schema Design</h2>
+<p>Production agentic memory requires an explicit schema in Neo4j. The schema decouples what happened (<em>Episodic</em>) from what is true (<em>Semantic</em>).</p>
+<pre><code>  (:AgentSession)
+        |
+        v [HAS_EPISODE]
+    (:Episode) ----[PRECEDES]----&gt; (:Episode)
+        |
+        v [CONTAINS_OBSERVATION]
+   (:Observation)
+        |
+        v [EXTRACTED_ENTITY]
+     (:Entity) ---------[TYPED_RELATION {valid_from, valid_to}]---------&gt; (:Entity)
+</code></pre>
+<h3>Production Cypher DDL (Neo4j 5.x+)</h3>
+<p>Execute this script directly to initialize constraints, uniqueness rules, and dense vector indexes.</p>
+<pre><code class="language-cypher">// Ensure unique entity identities
+CREATE CONSTRAINT unique_entity_id IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.id IS UNIQUE;
+
+CREATE CONSTRAINT unique_canonical_name IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.canonical_name IS UNIQUE;
+
+// Ensure unique episodic tracing
+CREATE CONSTRAINT unique_episode_id IF NOT EXISTS
+FOR (ep:Episode) REQUIRE ep.id IS UNIQUE;
+
+CREATE CONSTRAINT unique_session_id IF NOT EXISTS
+FOR (s:AgentSession) REQUIRE s.session_id IS UNIQUE;
+
+// Search indices for temporal tracking
+CREATE INDEX episode_timestamp IF NOT EXISTS
+FOR (ep:Episode) ON (ep.timestamp);
+
+CREATE INDEX entity_type_lookup IF NOT EXISTS
+FOR (e:Entity) ON (e.type);
+
+// Dense Vector Index for Semantic Entities (OpenAI text-embedding-3-small / ada-002)
+CREATE VECTOR INDEX entity_vector_index IF NOT EXISTS
+FOR (e:Entity) ON (e.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+
+// Dense Vector Index for Episodic Observations
+CREATE VECTOR INDEX episode_vector_index IF NOT EXISTS
+FOR (o:Observation) ON (o.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+</code></pre>
+<hr />
+<h2>3. Deterministic Entity Resolution &amp; Disambiguation Pipeline</h2>
+<p>Agents encounter variations of the same real-world entity (e.g., "AWS Lambda", "Lambda", "Amazon Lambda Serverless"). Vector search alone links them inconsistently. </p>
+<p>The Entity Resolution Pipeline uses a deterministic two-stage architecture:
+1. <strong>Candidate Retrieval</strong>: Fast Cosine Vector search + Levenshtein fuzzy string matching.
+2. <strong>Disambiguation &amp; Merging</strong>: Structured LLM evaluation returning strict JSON to decide whether to merge, alias, or create a new node.</p>
+<pre><code>Incoming Mention
+       │
+       ▼
+1. Candidate Search (HNSW Index: top_k=5, score &gt; 0.82)
+       │
+       ├─► [Match Found] ──► Return Canonical Node ID
+       │
+       └─► [Ambiguous / Low Confidence (0.65 - 0.82)]
+                 │
+                 ▼
+       2. LLM Disambiguation (Pydantic Schema)
+                 │
+                 ├─► MERGE_EXISTING ──► Update aliases &amp; properties
+                 │
+                 └─► CREATE_NEW     ──► Generate UUID, embed, insert
+</code></pre>
+<h3>Disambiguation System Prompt</h3>
+<pre><code class="language-jinja2">You are an expert Data Engine responsible for Knowledge Graph Entity Canonicalization.
+Your task is to determine if a newly extracted entity mention refers to an existing entity in our Knowledge Graph or represents a distinct, new entity.
+
+Target Extracted Entity:
+- Name: {{ extracted_name }}
+- Type: {{ extracted_type }}
+- Context: {{ extracted_context }}
+
+Existing Candidate Entities from Knowledge Graph:
+{{ candidates_json }}
+
+Decision Rules:
+1. Return MERGE if the extracted entity refers unequivocally to an existing candidate despite naming variations or abbreviations.
+2. Return CREATE if the entity is semantically distinct, even if names overlap (e.g., Apple the tech company vs. apple the fruit).
+3. Do not assume relationships; only resolve identity.
+
+Output MUST be a single, valid JSON object matching this schema:
+{
+  &quot;action&quot;: &quot;MERGE&quot; | &quot;CREATE&quot;,
+  &quot;matched_entity_id&quot;: &quot;&lt;ID of matched candidate if MERGE, else null&gt;&quot;,
+  &quot;confidence_score&quot;: &lt;float between 0.0 and 1.0&gt;,
+  &quot;reasoning&quot;: &quot;&lt;concise justification&gt;&quot;
+}
+</code></pre>
+<h3>Complete Implementation: Python Entity Resolver</h3>
+<pre><code class="language-python">import json
+from typing import List, Optional, Dict, Any
+from pydantic import BaseModel, Field
+from neo4j import GraphDatabase
+import openai
+
+class ResolutionDecision(BaseModel):
+    action: str = Field(description=&quot;Action to take: 'MERGE' or 'CREATE'&quot;)
+    matched_entity_id: Optional[str] = Field(default=None, description=&quot;The ID of the candidate node if merging&quot;)
+    confidence_score: float = Field(description=&quot;Confidence score between 0.0 and 1.0&quot;)
+    reasoning: str = Field(description=&quot;Rationale for canonicalization decision&quot;)
+
+class EntityResolver:
+    def __init__(self, neo4j_uri: str, auth: tuple, openai_api_key: str):
+        self.driver = GraphDatabase.driver(neo4j_uri, auth=auth)
+        self.client = openai.OpenAI(api_key=openai_api_key)
+
+    def close(self):
+        self.driver.close()
+
+    def get_embedding(self, text: str) -&gt; List[float]:
+        response = self.client.embeddings.create(
+            input=text,
+            model=&quot;text-embedding-3-small&quot;
+        )
+        return response.data[0].embedding
+
+    def find_candidates(self, embedding: List[float], top_k: int = 3) -&gt; List[Dict[str, Any]]:
+        query = &quot;&quot;&quot;
+        CALL db.index.vector.queryNodes('entity_vector_index', $top_k, $embedding)
+        YIELD node, score
+        RETURN node.id AS id, node.canonical_name AS canonical_name, node.type AS type, 
+               node.description AS description, score
+        &quot;&quot;&quot;
+        with self.driver.session() as session:
+            result = session.run(query, top_k=top_k, embedding=embedding)
+            return [record.data() for record in result]
+
+    def resolve_entity(self, name: str, entity_type: str, context: str) -&gt; str:
+        embedding = self.get_embedding(name)
+        candidates = self.find_candidates(embedding, top_k=3)
+
+        # High-confidence exact vector threshold bypass
+        if candidates and candidates[0][&quot;score&quot;] &gt; 0.94:
+            return candidates[0][&quot;id&quot;]
+
+        # If candidates exist within ambiguity window, use LLM disambiguation
+        if candidates and candidates[0][&quot;score&quot;] &gt; 0.70:
+            prompt = f&quot;&quot;&quot;
+            Target Extracted Entity:
+            - Name: {name}
+            - Type: {entity_type}
+            - Context: {context}
+
+            Candidates:
+            {json.dumps(candidates, indent=2)}
+            &quot;&quot;&quot;
+
+            response = self.client.chat.completions.create(
+                model=&quot;gpt-4o&quot;,
+                response_format={&quot;type&quot;: &quot;json_object&quot;},
+                messages=[
+                    {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: &quot;You resolve entity identity for a Knowledge Graph. Output JSON only.&quot;},
+                    {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: prompt}
+                ],
+                temperature=0.0
+            )
+
+            decision = ResolutionDecision.model_validate_json(response.choices[0].message.content)
+
+            if decision.action == &quot;MERGE&quot; and decision.matched_entity_id:
+                # Append alias if not identical
+                with self.driver.session() as session:
+                    session.run(
+                        &quot;&quot;&quot;
+                        MATCH (e:Entity {id: $id})
+                        SET e.aliases = apoc.coll.toSet(coalesce(e.aliases, []) + $new_alias)
+                        &quot;&quot;&quot;,
+                        id=decision.matched_entity_id,
+                        new_alias=name
+                    )
+                return decision.matched_entity_id
+
+        # Create new node
+        new_id = f&quot;ent_{name.lower().replace(' ', '_')}&quot;
+        with self.driver.session() as session:
+            session.run(
+                &quot;&quot;&quot;
+                MERGE (e:Entity {id: $id})
+                ON CREATE SET 
+                    e.canonical_name = $name,
+                    e.type = $type,
+                    e.description = $context,
+                    e.embedding = $embedding,
+                    e.aliases = [$name],
+                    e.created_at = datetime()
+                &quot;&quot;&quot;,
+                id=new_id,
+                name=name,
+                type=entity_type,
+                context=context,
+                embedding=embedding
+            )
+        return new_id
+</code></pre>
+<hr />
+<h2>4. Hybrid Dense-Retrieval + Cypher Traversal Engine</h2>
+<p>Vector-only lookups drop structural context. Pure graph traversals miss fuzzy matches. Production GraphRAG pairs both:</p>
+<ol>
+<li><strong>Phase 1: Dense Retrieval</strong> finds entry-point entity nodes (seeds).</li>
+<li><strong>Phase 2: Cypher Graph Traversal</strong> walks typed paths $k$-hops out from seeds to pull deterministic relational context.</li>
+<li><strong>Phase 3: Hybrid Scoring &amp; Reranking</strong> scores the union of vector distance and graph centrality.</li>
+</ol>
+<pre><code> Query: &quot;What infrastructure components interact with the Payment Service?&quot;
+                               │
+               Vector Search on :Entity(embedding)
+                               │
+            Seed Node: (:Entity {id: &quot;svc_payment&quot;})
+                               │
+                 Cypher Deterministic Traversal
+            MATCH (seed)-[r:DEPENDS_ON|CONNECTS_TO*1..2]-(target)
+                               │
+      Graph Structural Context (Subgraphs, Edge Types, Edge Metadata)
+                               │
+                 LLM Synthesis with Rich Context
+</code></pre>
+<h3>Hybrid Engine Implementation</h3>
+<pre><code class="language-python">from typing import List, Dict, Any
+from neo4j import GraphDatabase
+import openai
+
+class HybridGraphRetriever:
+    def __init__(self, neo4j_uri: str, auth: tuple, openai_api_key: str):
+        self.driver = GraphDatabase.driver(neo4j_uri, auth=auth)
+        self.client = openai.OpenAI(api_key=openai_api_key)
+
+    def close(self):
+        self.driver.close()
+
+    def get_embedding(self, text: str) -&gt; List[float]:
+        response = self.client.embeddings.create(
+            input=text,
+            model=&quot;text-embedding-3-small&quot;
+        )
+        return response.data[0].embedding
+
+    def hybrid_retrieve(self, query_text: str, top_k_seeds: int = 3, max_hops: int = 2) -&gt; Dict[str, Any]:
+        query_vector = self.get_embedding(query_text)
+
+        cypher_query = f&quot;&quot;&quot;
+        // Step 1: Find vector seed nodes
+        CALL db.index.vector.queryNodes('entity_vector_index', $top_k, $embedding) 
+        YIELD node AS seed, score AS similarity_score
+
+        // Step 2: Traverse variable hops along typed relationships
+        OPTIONAL MATCH path = (seed)-[rel:DEPENDS_ON|INTEGRATES_WITH|OWNS|PRECEDES*1..{max_hops}]-(target:Entity)
+
+        // Step 3: Collect entities, relationships, and distinct context paths
+        WITH seed, similarity_score, rel, target, path
+        RETURN 
+            seed.canonical_name AS seed_name,
+            similarity_score,
+            collect(DISTINCT {{
+                source: startNode(last(relationships(path))).canonical_name,
+                relation: type(last(relationships(path))),
+                target: endNode(last(relationships(path))).canonical_name,
+                properties: properties(last(relationships(path)))
+            }}) AS structural_edges,
+            collect(DISTINCT target.canonical_name) AS neighbor_entities
+        ORDER BY similarity_score DESC
+        &quot;&quot;&quot;
+
+        with self.driver.session() as session:
+            result = session.run(cypher_query, top_k=top_k_seeds, embedding=query_vector)
+            records = [record.data() for record in result]
+
+        return {
+            &quot;query&quot;: query_text,
+            &quot;subgraphs&quot;: records
+        }
+</code></pre>
+<hr />
+<h2>5. Multi-Hop Reasoning Topologies &amp; Context Assembly</h2>
+<p>Dumping raw Cypher dumps or JSON blobs directly into the context window wastes tokens and degrades reasoning. You must transform graph traversals into a linear, dependency-ordered narrative:</p>
+<pre><code>Nodes (Knowledge State) -&gt; Explicit Relations (Fact Triples) -&gt; Temporal Assertions (State Changes)
+</code></pre>
+<h3>Production Context Assembly Prompt</h3>
+<p>This system prompt consumes the hybrid graph results, enforces zero hallucinations, and instructs the agent to traverse multi-hop relations systematically.</p>
+<pre><code class="language-jinja2">You are an advanced reasoning agent backed by an enterprise knowledge graph memory.
+Answer the user's operational inquiry using ONLY the provided verified graph facts below.
+If the graph facts do not contain the answer, state that explicitly. Do not assume or extrapolate.
+
+=================== KNOWLEDGE GRAPH CONTEXT ===================
+{% for subgraph in subgraphs %}
+[Seed Entity: {{ subgraph.seed_name }} (Similarity: {{ &quot;%.3f&quot;|format(subgraph.similarity_score) }})]
+Relationships:
+{% for edge in subgraph.structural_edges %}
+  - ({{ edge.source }}) -[:{{ edge.relation }}]-&gt; ({{ edge.target }})
+    Metadata: {{ edge.properties | tojson }}
+{% endfor %}
+Direct Connections: {{ subgraph.neighbor_entities | join(&quot;, &quot;) }}
+{% endfor %}
+==============================================================
+
+Execution Protocol:
+1. Multi-Hop Step: Trace path connections sequentially (e.g., A connects to B, which relies on C).
+2. Cite all relationship types when asserting a link between entities.
+3. If an edge contains a `valid_to` or temporal timestamp, verify that the relation is not expired.
+4. Synthesize a concise, fact-dense resolution.
+
+User Query:
+{{ user_query }}
+</code></pre>
+<hr />
+<h2>6. End-to-End Execution Trace</h2>
+<p>Here is a full integration showing how the memory manager updates episodic memory, resolves new entities, runs hybrid retrieval, and answers a query:</p>
+<pre><code class="language-python">import os
+from neo4j import GraphDatabase
+import openai
+
+# Configuration constants
+NEO4J_URI = &quot;neo4j://localhost:7687&quot;
+NEO4J_AUTH = (&quot;neo4j&quot;, &quot;ProductionPassword123!&quot;)
+OPENAI_KEY = os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;sk-proj-demo&quot;)
+
+def run_pipeline():
+    resolver = EntityResolver(NEO4J_URI, NEO4J_AUTH, OPENAI_KEY)
+    retriever = HybridGraphRetriever(NEO4J_URI, NEO4J_AUTH, OPENAI_KEY)
+
+    print(&quot;[1] Ingesting &amp; Resolving Entities into Semantic Graph...&quot;)
+    ent_id_1 = resolver.resolve_entity(
+        name=&quot;Auth Service&quot;, 
+        entity_type=&quot;Microservice&quot;, 
+        context=&quot;Handles user identity and OAuth2 authentication tokens.&quot;
+    )
+    ent_id_2 = resolver.resolve_entity(
+        name=&quot;Redis Session Store&quot;, 
+        entity_type=&quot;Database&quot;, 
+        context=&quot;In-memory cache for fast session key validations.&quot;
+    )
+
+    # Establish explicit edge in Neo4j
+    with resolver.driver.session() as session:
+        session.run(
+            &quot;&quot;&quot;
+            MATCH (a:Entity {id: $src}), (b:Entity {id: $dst})
+            MERGE (a)-[r:DEPENDS_ON {protocol: 'RESP', latency_budget: '5ms'}]-&gt;(b)
+            &quot;&quot;&quot;,
+            src=ent_id_1, dst=ent_id_2
+        )
+    print(f&quot;Entities linked: {ent_id_1} -[:DEPENDS_ON]-&gt; {ent_id_2}&quot;)
+
+    print(&quot;\n[2] Executing Hybrid Query Traversal...&quot;)
+    user_query = &quot;What data store does the identity system rely on?&quot;
+    retrieval_output = retriever.hybrid_retrieve(user_query, top_k_seeds=2, max_hops=1)
+
+    print(f&quot;Discovered Subgraphs: {len(retrieval_output['subgraphs'])}&quot;)
+    for sg in retrieval_output['subgraphs']:
+        print(f&quot; Seed: {sg['seed_name']} | Score: {sg['similarity_score']:.4f}&quot;)
+        for edge in sg['structural_edges']:
+            print(f&quot;   -&gt; [{edge['source']}] --{edge['relation']}--&gt; [{edge['target']}]&quot;)
+
+    resolver.close()
+    retriever.close()
+
+if __name__ == &quot;__main__&quot;:
+    run_pipeline()
+</code></pre>
+<hr />
+<h2>7. Production Verification &amp; Operational Checklist</h2>
+<p>Before promoting this Graph-Augmented Agentic Memory architecture to production, run through this checklist to verify reliability, prevent unbounded graph growth, and enforce security policies:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Step</th>
+<th style="text-align: left;">Component</th>
+<th style="text-align: left;">Verification Rule / Metric</th>
+<th style="text-align: left;">Critical Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>01</strong></td>
+<td style="text-align: left;"><strong>Index Health</strong></td>
+<td style="text-align: left;"><code>SHOW VECTOR INDEXES YIELD state</code></td>
+<td style="text-align: left;">Ensure state is <code>ONLINE</code> and population percentage is 100%.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>02</strong></td>
+<td style="text-align: left;"><strong>Latency SLA</strong></td>
+<td style="text-align: left;">Dense Vector Seed lookup $\le 15\text{ms}$; 2-hop traversal $\le 45\text{ms}$.</td>
+<td style="text-align: left;">Constrain traversal depths with hard execution limits (e.g., <code>max_hops: 2</code>). Never run open traversals like <code>-[*]-&gt;</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>03</strong></td>
+<td style="text-align: left;"><strong>Memory Pruning</strong></td>
+<td style="text-align: left;">Episodic Memory Compaction Job.</td>
+<td style="text-align: left;">Schedule an hourly APOC task to compress <code>:Observation</code> nodes older than 30 days into summary <code>:Entity</code> states.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>04</strong></td>
+<td style="text-align: left;"><strong>Entity Resolution</strong></td>
+<td style="text-align: left;">Precision $\ge 98\%$ on ambiguous mentions.</td>
+<td style="text-align: left;">Maintain an active blocklist of generic entities ("Data", "System", "API") to prevent supernode creation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>05</strong></td>
+<td style="text-align: left;"><strong>Supernode Risk</strong></td>
+<td style="text-align: left;">Maximum degree per node $&lt; 5,000$ edges.</td>
+<td style="text-align: left;">Track entity degrees using <code>apoc.node.degree(node)</code>. If high-degree nodes exist, partition by type or sub-domain.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>06</strong></td>
+<td style="text-align: left;"><strong>Isolation</strong></td>
+<td style="text-align: left;">Tenant Separation in Multi-Tenant Deployments.</td>
+<td style="text-align: left;">Enforce composite labels (e.g., <code>:Entity:TenantA</code>) or row-level security using property checks on all queries: <code>WHERE seed.tenant_id = $tenant_id</code>.</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

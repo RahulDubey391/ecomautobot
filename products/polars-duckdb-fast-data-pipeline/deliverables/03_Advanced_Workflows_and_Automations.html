@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Modern Polars & DuckDB Data Pipeline Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Serverless Lakehouse Pipelines &amp; Automated CDC Ingestion</h1>
+<p>Welcome to Module 3. This module delivers the operational blueprint for orchestrating high-throughput, low-cost serverless lakehouse pipelines. By unifying <strong>Polars</strong> (for vectorized in-memory filtering, streaming schema casting, and deduplication) with <strong>DuckDB</strong> (for atomic Parquet file compaction, out-of-core SQL execution, and MotherDuck hybrid synchronization), you eliminate the operational tax and idle compute billing of running always-on Apache Spark clusters.</p>
+<hr />
+<h2>1. Production Architecture Blueprint</h2>
+<p>The architecture below runs entirely inside short-lived GitHub Actions compute runners (Ubuntu 22.04 LTS, 2 vCPUs, 7 GB RAM) or standard container environments (AWS ECS Fargate, GCP Cloud Run), reading from and writing to object storage (Amazon S3, Cloudflare R2, or Google Cloud Storage) with zero distributed cluster overhead.</p>
+<pre><code>┌─────────────────────────────────────────────────────────────────────────────────┐
+│                           RAW INGESTION LAYER (S3 / R2)                         │
+│  - Micro-batch JSON/Parquet dumps from external webhooks &amp; Debezium CDC         │
+│  - Storage format: s3://lakehouse/raw/{table}/year=YYYY/month=MM/day=DD/*.parquet│
+└────────────────────────────────────────┬────────────────────────────────────────┘
+                                         │
+                                         ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                    STAGE 1: POLARS VECTORIZED CDC ENGINE                        │
+│  - Lazy schema enforcement &amp; zero-copy type downcasting                         │
+│  - Multi-threaded window deduplication: rank() over (partition_by, order_by)   │
+│  - Write deduplicated CDC snapshot to staging layer                             │
+└────────────────────────────────────────┬────────────────────────────────────────┘
+                                         │
+                                         ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│             STAGE 2: DUCKDB ATOMIC COMPACTION &amp; MERGE ENGINE                    │
+│  - Read Polars output + historical partition files using DuckDB hive_partitioning│
+│  - Execute atomic merge/upsert SQL without spilling to JVM memory               │
+│  - Write compacted 128MB–256MB Parquet blocks (ZSTD level 7, optimized row-groups)│
+└────────────────────────────────────────┬────────────────────────────────────────┘
+                                         │
+                      ┌──────────────────┴──────────────────┐
+                      ▼                                     ▼
+┌────────────────────────────────────────┐ ┌────────────────────────────────────┐
+│      LOCAL / COLD OBJECT STORAGE       │ │        MOTHERDUCK ANALYTICS        │
+│ s3://lakehouse/curated/{table}/*.parquet│ │ motherduck:curated_lakehouse       │
+│ Zero-copy querying for batch analytics │ │ Instant, serverless cloud sharing  │
+└────────────────────────────────────────┘ └────────────────────────────────────┘
+</code></pre>
+<h3>Architectural Tenets</h3>
+<ol>
+<li><strong>Separation of Concerns:</strong> Polars handles raw-memory filtering, regex parsing, and record-level CDC deduplication where streaming LazyFrames outperform SQL joins. DuckDB handles out-of-core file management, directory sweeps, object-storage writes via its <code>httpfs</code> extension, and upsert joins against historical partitions.</li>
+<li><strong>Small-File Eradication:</strong> Parquet performance on object storage degrades significantly with files smaller than 64 MB due to HTTP GET range-request overhead. DuckDB sweeps and consolidates micro-batches into deterministic 128 MB row-groups.</li>
+<li><strong>Deterministic Memory Footprint:</strong> We restrict Polars and DuckDB memory allocations explicitly to prevent Operating System Out-Of-Memory (<code>SIGKILL</code> / Exit Code 137) events in 7 GB GitHub Actions runner environments.</li>
+</ol>
+<hr />
+<h2>2. Production CDC Engine: <code>cdc_engine.py</code></h2>
+<p>This script reads append-only Change Data Capture (CDC) events containing insert, update, and delete mutations. It performs deterministic deduplication using Polars, validates types against an explicit schema contract, and outputs a sanitized staging delta.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+cdc_engine.py
+Reads raw CDC events from object storage, validates data types,
+performs high-speed deduplication across the primary key space, and writes
+a clean, deduplicated staging snapshot.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import os
+import sys
+import logging
+from datetime import datetime, timezone
+import polars as pl
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(&quot;CDCEngine&quot;)
+
+# Set memory limits to prevent Linux OOM killer on standard runners
+os.environ[&quot;POLARS_MAX_THREADS&quot;] = str(os.cpu_count() or 2)
+
+CDC_SCHEMA = {
+    &quot;event_id&quot;: pl.Utf8,
+    &quot;user_id&quot;: pl.Int64,
+    &quot;event_type&quot;: pl.Categorical,
+    &quot;payload&quot;: pl.Utf8,
+    &quot;op_code&quot;: pl.Categorical,  # 'c' = Create, 'u' = Update, 'd' = Delete
+    &quot;source_timestamp&quot;: pl.Datetime(time_unit=&quot;us&quot;, time_zone=&quot;UTC&quot;),
+    &quot;ingest_timestamp&quot;: pl.Datetime(time_unit=&quot;us&quot;, time_zone=&quot;UTC&quot;),
+}
+
+
+def build_pipeline(input_glob: str) -&gt; pl.LazyFrame:
+    &quot;&quot;&quot;
+    Constructs a Polars LazyFrame computation graph to ingest and deduplicate CDC rows.
+    &quot;&quot;&quot;
+    logger.info(&quot;Initializing LazyFrame scan on: %s&quot;, input_glob)
+
+    # 1. Scan Parquet files with explicit schema to eliminate type inference overhead
+    raw_lazy = pl.scan_parquet(
+        source=input_glob,
+        parallel=&quot;auto&quot;,
+        cache=False,
+    )
+
+    # 2. Select, cast, and validate schema integrity
+    validated_lazy = raw_lazy.select([
+        pl.col(&quot;event_id&quot;).cast(pl.Utf8),
+        pl.col(&quot;user_id&quot;).cast(pl.Int64),
+        pl.col(&quot;event_type&quot;).cast(pl.Categorical),
+        pl.col(&quot;payload&quot;).cast(pl.Utf8),
+        pl.col(&quot;op_code&quot;).cast(pl.Categorical),
+        pl.col(&quot;source_timestamp&quot;).cast(pl.Datetime(time_unit=&quot;us&quot;, time_zone=&quot;UTC&quot;)),
+        pl.col(&quot;ingest_timestamp&quot;).cast(pl.Datetime(time_unit=&quot;us&quot;, time_zone=&quot;UTC&quot;)),
+    ])
+
+    # 3. Vectorized CDC Deduplication:
+    # Retain the most recent record per primary key ('user_id') based on 'source_timestamp'.
+    # If timestamps collide, fallback to 'ingest_timestamp'.
+    deduplicated_lazy = (
+        validated_lazy
+        .sort(
+            by=[&quot;user_id&quot;, &quot;source_timestamp&quot;, &quot;ingest_timestamp&quot;],
+            descending=[False, True, True],
+            nulls_last=True
+        )
+        .unique(
+            subset=[&quot;user_id&quot;],
+            keep=&quot;first&quot;,
+            maintain_order=False
+        )
+    )
+
+    # 4. Handle Deletions: Filter out tombstone events ('d')
+    curated_lazy = deduplicated_lazy.filter(pl.col(&quot;op_code&quot;) != &quot;d&quot;)
+
+    return curated_lazy
+
+
+def execute_cdc_pipeline(input_glob: str, output_path: str) -&gt; None:
+    &quot;&quot;&quot;
+    Triggers physical computation and writes output using the streaming sink.
+    &quot;&quot;&quot;
+    start_time = datetime.now(timezone.utc)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    pipeline = build_pipeline(input_glob)
+
+    logger.info(&quot;Executing streaming CDC pipeline...&quot;)
+    try:
+        # Collect using the Polars streaming engine to prevent RAM spiking
+        pipeline.sink_parquet(
+            path=output_path,
+            compression=&quot;zstd&quot;,
+            compression_level=7,
+            statistics=True,
+            row_group_size=100_000,
+        )
+        duration = (datetime.now(timezone.utc) - start_time).total_seconds()
+        logger.info(&quot;CDC ingestion completed successfully in %.2f seconds.&quot;, duration)
+        logger.info(&quot;Staged Parquet payload available at: %s&quot;, output_path)
+    except Exception as exc:
+        logger.exception(&quot;CDC Pipeline execution failed: %s&quot;, str(exc))
+        raise SystemExit(1) from exc
+
+
+if __name__ == &quot;__main__&quot;:
+    SOURCE_PATH = os.getenv(&quot;CDC_SOURCE_PATH&quot;, &quot;data/raw_cdc/*.parquet&quot;)
+    TARGET_PATH = os.getenv(&quot;CDC_TARGET_PATH&quot;, &quot;data/staging/cdc_curated_stage.parquet&quot;)
+    execute_cdc_pipeline(input_glob=SOURCE_PATH, output_path=TARGET_PATH)
+</code></pre>
+<hr />
+<h2>3. High-Performance Parquet Compactor: <code>compactor.py</code></h2>
+<p>Writing dozens of micro-batches to an S3/R2 lakehouse creates a small-file query penalty. DuckDB provides out-of-core streaming SQL, letting you sweep, re-partition, and rewrite multi-gigabyte datasets without JVM memory overhead or running a persistent Spark driver.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+compactor.py
+Uses DuckDB to read staged CDC micro-batches and historical partitions,
+executes an atomic merge, and rewrites clean, 128MB-sized Parquet files
+ordered by query filter keys (clustering equivalent).
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import os
+import sys
+import logging
+from datetime import datetime, timezone
+import duckdb
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(&quot;LakehouseCompactor&quot;)
+
+
+def configure_duckdb_session(con: duckdb.DuckDBPyConnection) -&gt; None:
+    &quot;&quot;&quot;Configures DuckDB runtime memory, thread limits, and S3 credentials.&quot;&quot;&quot;
+    # Prevent out-of-core thrashing by capping memory below runner threshold
+    con.execute(&quot;SET memory_limit = '5GB';&quot;)
+    con.execute(&quot;SET threads = 2;&quot;)
+    con.execute(&quot;SET preserve_insertion_order = false;&quot;)
+
+    # S3 / R2 Configuration (injected via environment variables)
+    s3_endpoint = os.getenv(&quot;AWS_ENDPOINT_URL&quot;, &quot;&quot;)
+    s3_region = os.getenv(&quot;AWS_DEFAULT_REGION&quot;, &quot;us-east-1&quot;)
+    s3_access_key = os.getenv(&quot;AWS_ACCESS_KEY_ID&quot;, &quot;&quot;)
+    s3_secret_key = os.getenv(&quot;AWS_SECRET_ACCESS_KEY&quot;, &quot;&quot;)
+
+    con.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+    if s3_access_key and s3_secret_key:
+        con.execute(f&quot;SET s3_region = '{s3_region}';&quot;)
+        con.execute(f&quot;SET s3_access_key_id = '{s3_access_key}';&quot;)
+        con.execute(f&quot;SET s3_secret_access_key = '{s3_secret_key}';&quot;)
+        if s3_endpoint:
+            con.execute(f&quot;SET s3_endpoint = '{s3_endpoint}';&quot;)
+            con.execute(&quot;SET s3_url_style = 'path';&quot;)
+            con.execute(&quot;SET s3_use_ssl = true;&quot;)
+
+
+def execute_compaction(
+    staged_parquet: str,
+    historical_path: str,
+    target_lakehouse_path: str
+) -&gt; None:
+    &quot;&quot;&quot;
+    Merges staged deduplicated CDC data with historical partitions,
+    re-clusters the data by user_id and event_type, and compacts output into
+    standardized 128MB Parquet chunks.
+    &quot;&quot;&quot;
+    logger.info(&quot;Initializing DuckDB Compactor...&quot;)
+    con = duckdb.connect(database=&quot;:memory:&quot;)
+    configure_duckdb_session(con)
+
+    start_time = datetime.now(timezone.utc)
+
+    # 1. Register staging and historical data views safely
+    has_history = os.path.exists(historical_path) or historical_path.startswith(&quot;s3://&quot;)
+
+    logger.info(&quot;Registering input views (Historical Exists: %s)&quot;, has_history)
+    con.execute(f&quot;&quot;&quot;
+        CREATE OR REPLACE VIEW stage_view AS 
+        SELECT * FROM read_parquet('{staged_parquet}');
+    &quot;&quot;&quot;)
+
+    if has_history:
+        con.execute(f&quot;&quot;&quot;
+            CREATE OR REPLACE VIEW history_view AS 
+            SELECT * FROM read_parquet('{historical_path}', union_by_name = true);
+        &quot;&quot;&quot;)
+        # Full-Outer Join / Anti-Join Logic to merge historical state with new CDC state
+        merge_query = &quot;&quot;&quot;
+            CREATE OR REPLACE TABLE consolidated_dataset AS
+            SELECT 
+                COALESCE(s.user_id, h.user_id) AS user_id,
+                COALESCE(s.event_id, h.event_id) AS event_id,
+                COALESCE(s.event_type, h.event_type) AS event_type,
+                COALESCE(s.payload, h.payload) AS payload,
+                COALESCE(s.op_code, h.op_code) AS op_code,
+                COALESCE(s.source_timestamp, h.source_timestamp) AS source_timestamp,
+                COALESCE(s.ingest_timestamp, h.ingest_timestamp) AS ingest_timestamp
+            FROM stage_view s
+            FULL OUTER JOIN history_view h ON s.user_id = h.user_id
+            WHERE s.op_code IS DISTINCT FROM 'd'
+        &quot;&quot;&quot;
+    else:
+        merge_query = &quot;&quot;&quot;
+            CREATE OR REPLACE TABLE consolidated_dataset AS
+            SELECT * FROM stage_view WHERE op_code IS DISTINCT FROM 'd'
+        &quot;&quot;&quot;
+
+    logger.info(&quot;Executing relational consolidation...&quot;)
+    con.execute(merge_query)
+
+    # 2. Write out atomically compacted Parquet with optimal row group sizing
+    # 128MB per row group is optimal for object storage engines (Athena, DuckDB, Trino)
+    logger.info(&quot;Writing compacted Parquet datasets to: %s&quot;, target_lakehouse_path)
+    con.execute(f&quot;&quot;&quot;
+        COPY (
+            SELECT * 
+            FROM consolidated_dataset
+            ORDER BY user_id, source_timestamp DESC
+        ) TO '{target_lakehouse_path}' (
+            FORMAT PARQUET,
+            CODEC 'ZSTD',
+            COMPRESSION_LEVEL 7,
+            ROW_GROUP_SIZE 131072,
+            OVERWRITE_OR_IGNORE 1
+        );
+    &quot;&quot;&quot;)
+
+    stats = con.execute(&quot;SELECT count(*) as row_count FROM consolidated_dataset;&quot;).fetchone()
+    total_rows = stats[0] if stats else 0
+    duration = (datetime.now(timezone.utc) - start_time).total_seconds()
+    logger.info(&quot;Compacted %d rows in %.2f seconds.&quot;, total_rows, duration)
+    con.close()
+
+
+if __name__ == &quot;__main__&quot;:
+    STAGE_FILE = os.getenv(&quot;STAGE_FILE&quot;, &quot;data/staging/cdc_curated_stage.parquet&quot;)
+    HISTORICAL_DIR = os.getenv(&quot;HISTORICAL_DIR&quot;, &quot;data/lakehouse/curated/users/&quot;)
+    OUTPUT_TARGET = os.getenv(&quot;OUTPUT_TARGET&quot;, &quot;data/lakehouse/curated/users/compacted.parquet&quot;)
+
+    execute_compaction(
+        staged_parquet=STAGE_FILE,
+        historical_path=HISTORICAL_DIR,
+        target_lakehouse_path=OUTPUT_TARGET
+    )
+</code></pre>
+<hr />
+<h2>4. Hybrid Local &amp; MotherDuck Persistence: <code>lakehouse_sync.py</code></h2>
+<p>MotherDuck extends DuckDB to provide serverless cloud persistence, metadata sharing, and off-runner compute. The code below provides an enterprise-ready pattern: local processing with dual-target synchronization (local S3 writes plus instant MotherDuck catalog synchronization), including retry logic.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+lakehouse_sync.py
+Synchronizes compacted Parquet lakehouse tables to MotherDuck.
+Implements exponential backoff, transaction management, and automatic fallbacks.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import logging
+from typing import Optional
+import duckdb
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(&quot;MotherDuckSync&quot;)
+
+
+class LakehouseSynchronizer:
+    def __init__(self, database_name: str, token: Optional[str] = None):
+        self.database_name = database_name
+        self.token = token or os.getenv(&quot;MOTHERDUCK_TOKEN&quot;)
+        if not self.token:
+            logger.warning(&quot;MOTHERDUCK_TOKEN unset. Operating in local DuckDB mode only.&quot;)
+            self.connection_string = f&quot;{self.database_name}.duckdb&quot;
+        else:
+            self.connection_string = f&quot;md:{self.database_name}&quot;
+
+    def get_connection(self) -&gt; duckdb.DuckDBPyConnection:
+        &quot;&quot;&quot;Establishes an isolated connection with MotherDuck token injection.&quot;&quot;&quot;
+        con = duckdb.connect(self.connection_string)
+        if self.token and not self.connection_string.endswith(&quot;.duckdb&quot;):
+            con.execute(f&quot;SET motherduck_token = '{self.token}';&quot;)
+        return con
+
+    def sync_table_from_parquet(
+        self,
+        table_name: str,
+        source_parquet_path: str,
+        retries: int = 3
+    ) -&gt; None:
+        &quot;&quot;&quot;
+        Synchronizes a compacted Parquet file directly into MotherDuck/DuckDB
+        with full atomic snapshot isolation (CREATE OR REPLACE TABLE AS SELECT).
+        &quot;&quot;&quot;
+        attempt = 0
+        backoff_seconds = 2
+
+        while attempt &lt; retries:
+            attempt += 1
+            logger.info(
+                &quot;Syncing table '%s' to %s (Attempt %d/%d)...&quot;,
+                table_name, self.connection_string, attempt, retries
+            )
+            con: Optional[duckdb.DuckDBPyConnection] = None
+            try:
+                con = self.get_connection()
+
+                # Transactional DDL execution
+                con.execute(&quot;BEGIN TRANSACTION;&quot;)
+                con.execute(f&quot;CREATE SCHEMA IF NOT EXISTS {self.database_name}.analytics;&quot;)
+                con.execute(f&quot;&quot;&quot;
+                    CREATE OR REPLACE TABLE {self.database_name}.analytics.{table_name} AS 
+                    SELECT * FROM read_parquet('{source_parquet_path}');
+                &quot;&quot;&quot;)
+                con.execute(&quot;COMMIT;&quot;)
+
+                row_count = con.execute(
+                    f&quot;SELECT COUNT(*) FROM {self.database_name}.analytics.{table_name}&quot;
+                ).fetchone()[0]
+
+                logger.info(&quot;Successfully updated '%s'. Verified row count: %d&quot;, table_name, row_count)
+                return
+
+            except duckdb.Error as ddb_err:
+                logger.error(&quot;DuckDB API Error encountered: %s&quot;, str(ddb_err))
+                if con:
+                    con.execute(&quot;ROLLBACK;&quot;)
+                if attempt == retries:
+                    raise RuntimeError(f&quot;Sync failed permanently after {retries} attempts.&quot;) from ddb_err
+                time.sleep(backoff_seconds)
+                backoff_seconds *= 2
+            finally:
+                if con:
+                    con.close()
+
+
+if __name__ == &quot;__main__&quot;:
+    DB_NAME = os.getenv(&quot;MD_DATABASE&quot;, &quot;production_lakehouse&quot;)
+    SOURCE_PATH = os.getenv(&quot;SYNC_SOURCE_PATH&quot;, &quot;data/lakehouse/curated/users/compacted.parquet&quot;)
+    TARGET_TABLE = os.getenv(&quot;SYNC_TARGET_TABLE&quot;, &quot;dim_users&quot;)
+
+    syncer = LakehouseSynchronizer(database_name=DB_NAME)
+    syncer.sync_table_from_parquet(table_name=TARGET_TABLE, source_parquet_path=SOURCE_PATH)
+</code></pre>
+<hr />
+<h2>5. Automated GitHub Actions Batch Runner: <code>.github/workflows/lakehouse_batch.yml</code></h2>
+<p>This fully configured GitHub Actions workflow serves as your serverless scheduler and compute orchestrator. It uses fast caching, binds the necessary secrets, runs the Polars and DuckDB engines sequentially, verifies data outputs, and publishes pipeline metrics.</p>
+<pre><code class="language-yaml">name: Lakehouse Serverless Batch Pipeline
+
+on:
+  schedule:
+    # Trigger hourly at minute 05
+    - cron: '5 * * * *'
+  workflow_dispatch:
+    inputs:
+      manual_cdc_source:
+        description: 'Override CDC Source Path'
+        required: false
+        default: 'data/raw_cdc/*.parquet'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: lakehouse-batch-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    name: Polars &amp; DuckDB Batch Engine
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT_URL: ${{ secrets.AWS_ENDPOINT_URL }}
+      MOTHERDUCK_TOKEN: ${{ secrets.MOTHERDUCK_TOKEN }}
+      POLARS_MAX_THREADS: 2
+      DUCKDB_MEMORY_LIMIT: 5GB
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Cache Pip Wheels
+        uses: actions/cache@v4
+        id: pip-cache
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install High-Performance Toolchain
+        run: |
+          python -m pip install --upgrade pip
+          pip install polars==0.20.18 duckdb==0.10.0 pyarrow==15.0.0
+
+      - name: Create Pipeline Scratch Directory
+        run: |
+          mkdir -p data/raw_cdc data/staging data/lakehouse/curated/users
+
+      - name: Stage Test Harness Data (If executing locally or in CI tests)
+        run: |
+          python -c &quot;
+          import polars as pl
+          from datetime import datetime, timezone
+
+          data = {
+              'event_id': ['e1', 'e2', 'e3', 'e4'],
+              'user_id': [101, 102, 101, 103],
+              'event_type': ['signup', 'login', 'login', 'signup'],
+              'payload': ['{}', '{\&quot;ip\&quot;:\&quot;1.1.1.1\&quot;}', '{\&quot;ip\&quot;:\&quot;1.1.1.2\&quot;}', '{}'],
+              'op_code': ['c', 'c', 'u', 'c'],
+              'source_timestamp': [
+                  datetime(2023, 1, 1, 10, 0, 0, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 10, 5, 0, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 11, 0, 0, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 10, 0, 0, tzinfo=timezone.utc),
+              ],
+              'ingest_timestamp': [
+                  datetime(2023, 1, 1, 10, 0, 1, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 10, 5, 1, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 11, 0, 1, tzinfo=timezone.utc),
+                  datetime(2023, 1, 1, 10, 0, 1, tzinfo=timezone.utc),
+              ]
+          }
+          df = pl.DataFrame(data)
+          df.write_parquet('data/raw_cdc/batch_001.parquet')
+          &quot;
+
+      - name: Run Stage 1 - Polars CDC Deduplication
+        run: |
+          python cdc_engine.py
+
+      - name: Run Stage 2 - DuckDB Parquet Compaction
+        run: |
+          python compactor.py
+
+      - name: Run Stage 3 - MotherDuck / Local Catalog Sync
+        run: |
+          python lakehouse_sync.py
+
+      - name: Run Data Integrity &amp; Schema Validation Assertions
+        run: |
+          python -c &quot;
+          import duckdb
+          con = duckdb.connect()
+
+          # Assert row count matching expectations after deduplication
+          count = con.execute('SELECT COUNT(*) FROM read_parquet(\&quot;data/lakehouse/curated/users/compacted.parquet\&quot;)').fetchone()[0]
+          print(f'Final compacted row count: {count}')
+          assert count == 3, f'Integrity Failure: Expected 3 unique users, found {count}'
+
+          # Assert schema datatypes
+          schema = con.execute('DESCRIBE SELECT * FROM read_parquet(\&quot;data/lakehouse/curated/users/compacted.parquet\&quot;)').fetchall()
+          column_types = {col[0]: col[1] for col in schema}
+          assert column_types['user_id'] == 'BIGINT', 'user_id is not BIGINT'
+          print('All Data Contract assertions passed successfully.')
+          &quot;
+
+      - name: Upload Parquet Artifacts (Audit Trail)
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: debug-lakehouse-dumps
+          path: data/
+          retention-days: 3
+</code></pre>
+<hr />
+<h2>6. Production Operational Runbook &amp; Triage Matrix</h2>
+<p>The following operational runbook covers errors, failure modes, and edge cases encountered when running Polars and DuckDB across continuous lakehouse deployments.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Failure Symptom</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Immediate Diagnostic Command</th>
+<th style="text-align: left;">Permanent Production Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Exit Code 137 (OOM Killed)</strong></td>
+<td style="text-align: left;">Memory limit violation inside runner container; typically during parallel scanning or full-outer joins.</td>
+<td style="text-align: left;">Check memory peak:<br><code>/usr/bin/time -v python compactor.py</code></td>
+<td style="text-align: left;">1. In Polars: Use <code>sink_parquet()</code> streaming mode instead of <code>collect()</code>.<br>2. In DuckDB: Run <code>SET memory_limit = '5GB';</code> explicitly before issuing queries.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Schema Mismatch Error</strong><br><code>ComputeError: cannot cast type X to Y</code></td>
+<td style="text-align: left;">CDC upstream source changed a column type (schema drift), e.g., <code>INT32</code> converted to <code>FLOAT64</code> or string format changes.</td>
+<td style="text-align: left;">Inspect parquet schema without scanning data:<br><code>duckdb -c "DESCRIBE SELECT * FROM read_parquet('s3://lakehouse/raw/*.parquet', union_by_name=true);"</code></td>
+<td style="text-align: left;">1. Use explicit schema casting within <code>pl.scan_parquet().select(...)</code>.<br>2. Set DuckDB's <code>union_by_name = true</code> parameter inside <code>read_parquet()</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Silent Data Duplication</strong></td>
+<td style="text-align: left;">Colliding timestamps inside the CDC deduplication window, causing non-deterministic tie-breaking.</td>
+<td style="text-align: left;">Scan for duplicate instances:<br><code>SELECT user_id, COUNT(*) FROM dataset GROUP BY 1 HAVING COUNT(*) &gt; 1</code></td>
+<td style="text-align: left;">Expand ordering arrays in Polars sort:<br><code>pl.col("source_timestamp")</code><br>followed by deterministic fallback:<br><code>pl.col("event_id")</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MotherDuck Lock Contention</strong></td>
+<td style="text-align: left;">Concurrent GitHub Action workflows running simultaneously and locking the target table.</td>
+<td style="text-align: left;">Detect active lock status:<br><code>SELECT * FROM md_locks();</code></td>
+<td style="text-align: left;">Set execution concurrency in <code>.github/workflows/lakehouse_batch.yml</code>:<br><code>concurrency: { group: lakehouse-batch, cancel-in-progress: false }</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>HTTP 403 / SignatureDoesNotMatch</strong></td>
+<td style="text-align: left;">Expired AWS STS credentials or misconfigured S3 endpoints inside the DuckDB session.</td>
+<td style="text-align: left;">Execute minimal check query:<br><code>con.execute("SELECT * FROM read_parquet('s3://...') LIMIT 1;")</code></td>
+<td style="text-align: left;">1. Ensure <code>SET s3_url_style = 'path';</code> is active for non-AWS S3-compatible providers (R2/MinIO).<br>2. Confirm AWS environment variables are set before opening DuckDB connections.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compacted Micro-Partition Fragmentation</strong></td>
+<td style="text-align: left;">Output files fragmented into thousands of sub-megabyte objects due to overly fine partitioning.</td>
+<td style="text-align: left;">Measure file sizes via CLI:<br><code>aws s3 ls s3://lakehouse/curated/ --human-readable</code></td>
+<td style="text-align: left;">1. Remove fine-grained partition keys (e.g., partitioning by both <code>day</code> and <code>hour</code>).<br>2. Set DuckDB's <code>ROW_GROUP_SIZE</code> to <code>131072</code> (128 MB target).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>7. Migration Checklist: Moving from Spark to Polars + DuckDB</h2>
+<p>Run this checklist before decommissioning a Spark cluster in favor of this serverless pipeline:</p>
+<ul>
+<li>[ ] <strong>Audit Transformations:</strong> Verify raw files are accessed via S3/R2 object storage URLs rather than HDFS APIs.</li>
+<li>[ ] <strong>Replace UDFs:</strong> Convert any custom Python/Scala Spark UDFs into Polars native expressions (e.g., replace iterative string mapping with <code>pl.col().str.replace_all()</code>).</li>
+<li>[ ] <strong>Calibrate Runner Limits:</strong> Ensure the target execution runner has at least 1.5× the memory footprint of the largest single Parquet partition being processed.</li>
+<li>[ ] <strong>Tune Row-Group Sizing:</strong> Configure DuckDB write operations to emit row groups between <strong>100,000 and 250,000 records</strong> (equating to roughly 128 MB compressed) to keep Parquet files optimized for downstream engines like Amazon Athena or Snowflake external tables.</li>
+<li>[ ] <strong>Run Data Parity Checks:</strong> Validate row counts, primary key unique counts, and checksum aggregates between the legacy Spark job output and the new pipeline output over a 7-day parallel run.</li>
+<li>[ ] <strong>Lock In Concurrency Controls:</strong> Ensure your CI/CD runner or container orchestrator restricts concurrency to a single running instance per target table partition to prevent write-write race conditions.</li>
+</ul>
+</body>
+</html>

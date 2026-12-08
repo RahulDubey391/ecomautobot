@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production GraphRAG & Agentic Memory Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: End-to-End Autonomous Agent Pipelines &amp; Neo4j Integration</h1>
+<p>This module delivers a production-grade, end-to-end Python pipeline integrating LangChain/LlamaIndex principles directly with Neo4j. It eliminates intermediate abstractions to give you raw, deterministic control over vector indexes, graph traversals, Cypher generation with self-healing reflection loops, Reciprocal Rank Fusion (RRF), and autonomous agent memory consolidation.</p>
+<hr />
+<h2>1. System Architecture Overview</h2>
+<p>The system operates across three decoupled planes: Execution, Retrieval, and Consolidation.</p>
+<pre><code>                      +---------------------------------------+
+                      |       Incoming Agent Objective        |
+                      +-------------------+-------------------+
+                                          |
+                        +-----------------+-----------------+
+                        |                                   |
+                        v                                   v
+             +---------------------+             +---------------------+
+             |  Neo4j Vector Index |             | Text-to-Cypher Eng. |
+             | (Dense Embeddings)  |             | (Schema Enforced)   |
+             +----------+----------+             +----------+----------+
+                        |                                   |
+                        | Vector Hits                       | Graph Subgraphs
+                        | (k-NN Nodes)                      | (Path Traversal)
+                        +-----------------+-----------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |      Reciprocal Rank Fusion (RRF)     |
+                      |        Merged Context Assembly        |
+                      +-------------------+-------------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |         LLM Agent Generation          |
+                      +-------------------+-------------------+
+                                          |
+                                          v
+                      +---------------------------------------+
+                      |    Asynchronous Memory Consolidator   |
+                      |   (Episodic -&gt; Semantic Graph Merge)  |
+                      +---------------------------------------+
+</code></pre>
+<h3>Retrieval &amp; Consolidation Specifications</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Component</th>
+<th style="text-align: left;">Target Latency (p95)</th>
+<th style="text-align: left;">Primary Failure Mode</th>
+<th style="text-align: left;">Mitigation Strategy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Vector Retrieval</strong></td>
+<td style="text-align: left;">$&lt; 25\text{ ms}$</td>
+<td style="text-align: left;">Semantic drift / broad matches</td>
+<td style="text-align: left;">Top-$k$ gating, score thresholding ($\ge 0.78$)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cypher Retrieval</strong></td>
+<td style="text-align: left;">$&lt; 65\text{ ms}$</td>
+<td style="text-align: left;">Syntax errors, bad labels</td>
+<td style="text-align: left;">Dynamic Schema Injection + LLM Self-Healing Loop</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RRF Fusion</strong></td>
+<td style="text-align: left;">$&lt; 5\text{ ms}$</td>
+<td style="text-align: left;">Document disjointness</td>
+<td style="text-align: left;">Constant $k=60$, deterministic normalization</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Consolidator</strong></td>
+<td style="text-align: left;">Asynchronous ($&lt; 3\text{ s}$)</td>
+<td style="text-align: left;">Graph explosion, entity collisions</td>
+<td style="text-align: left;">Strict composite unique constraints, upsert merges</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Neo4j Schema Setup &amp; Index Initialization</h2>
+<p>Run this setup script once to establish graph schema constraints, fulltext search, and Neo4j 5.x native vector indexes.</p>
+<pre><code class="language-cypher">// 1. Unique Constraints for Entity Resolution
+CREATE CONSTRAINT unique_entity_id IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.id IS UNIQUE;
+
+CREATE CONSTRAINT unique_chunk_id IF NOT EXISTS
+FOR (c:Chunk) REQUIRE c.id IS UNIQUE;
+
+CREATE CONSTRAINT unique_episode_id IF NOT EXISTS
+FOR (ep:Episode) REQUIRE ep.id IS UNIQUE;
+
+// 2. Fulltext Indexes for Lexical Recovery
+CREATE FULLTEXT INDEX entity_name_fulltext IF NOT EXISTS
+FOR (e:Entity) ON EACH [e.name, e.description];
+
+// 3. Native Vector Indexes (1536 dimensions for text-embedding-3-small)
+CREATE VECTOR INDEX chunk_vector_index IF NOT EXISTS
+FOR (c:Chunk) ON (c.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+
+CREATE VECTOR INDEX entity_vector_index IF NOT EXISTS
+FOR (e:Entity) ON (e.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+</code></pre>
+<hr />
+<h2>3. Production Dependencies &amp; Environment Configuration</h2>
+<p>Save this file as <code>requirements.txt</code>:</p>
+<pre><code class="language-text">neo4j==5.18.0
+openai==1.14.1
+pydantic==2.6.4
+tenacity==8.2.3
+numpy==1.26.4
+</code></pre>
+<p>Set your environment variables in <code>.env</code>:</p>
+<pre><code class="language-bash">NEO4J_URI=bolt://localhost:7687
+NEO4J_USERNAME=neo4j
+NEO4J_PASSWORD=StrongProductionPassword123!
+OPENAI_API_KEY=sk-proj-YourOpenAIKeyGoesHereDirectly
+</code></pre>
+<hr />
+<h2>4. Self-Correcting Text-to-Cypher Engine</h2>
+<p>This engine introspects the Neo4j schema, synthesizes a context-bound Cypher statement, evaluates it against the database engine, and reflects on execution errors or empty result sets up to three times.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: text_to_cypher.py
+Self-healing Cypher query generator using dynamic schema introspection and error feedback loops.
+&quot;&quot;&quot;
+
+import json
+from typing import Dict, Any, List, Optional
+from neo4j import GraphDatabase, Driver
+from neo4j.exceptions import CypherSyntaxError, ClientError
+from openai import OpenAI
+from pydantic import BaseModel, Field
+
+
+class CypherQueryPlan(BaseModel):
+    cypher: str = Field(description=&quot;The executable Neo4j Cypher query.&quot;)
+    reasoning: str = Field(description=&quot;Internal logic for schema paths chosen.&quot;)
+    read_only: bool = Field(description=&quot;Affirm that the query contains no MUTATING clauses (MERGE, CREATE, DELETE, SET).&quot;)
+
+
+class SelfCorrectingCypherEngine:
+    def __init__(self, driver: Driver, openai_client: OpenAI, model: str = &quot;gpt-4o&quot;):
+        self.driver = driver
+        self.client = openai_client
+        self.model = model
+        self.schema_cache: Optional[str] = None
+
+    def introspect_schema(self) -&gt; str:
+        &quot;&quot;&quot;Pulls node labels, relationships, and property types directly from the database catalog.&quot;&quot;&quot;
+        if self.schema_cache:
+            return self.schema_cache
+
+        schema_query = &quot;&quot;&quot;
+        CALL apoc.meta.data()
+        YIELD label, property, type, other, elementType
+        WHERE elementType IN ['node', 'relationship']
+        RETURN label, property, type, other, elementType
+        &quot;&quot;&quot;
+        # Fallback if APOC is not installed
+        fallback_query = &quot;&quot;&quot;
+        CALL db.labels() YIELD label
+        RETURN collect(label) AS labels
+        &quot;&quot;&quot;
+        with self.driver.session() as session:
+            try:
+                records = session.run(schema_query).data()
+                self.schema_cache = json.dumps(records, indent=2)
+            except Exception:
+                labels = session.run(fallback_query).single().get(&quot;labels&quot;)
+                rel_query = &quot;CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType) AS types&quot;
+                rels = session.run(rel_query).single().get(&quot;types&quot;)
+                self.schema_cache = f&quot;Node Labels: {labels}\nRelationship Types: {rels}&quot;
+        return self.schema_cache
+
+    def _generate_candidate(self, natural_language_query: str, error_context: Optional[str] = None) -&gt; CypherQueryPlan:
+        schema = self.introspect_schema()
+        system_prompt = f&quot;&quot;&quot;You are a Neo4j Cypher expert. Generate ONLY valid Cypher read-queries based on the provided schema.
+
+DATABASE SCHEMA:
+{schema}
+
+RULES:
+1. Only return Cypher queries that start with MATCH, OPTIONAL MATCH, or WITH.
+2. Under NO circumstance should you use CREATE, MERGE, SET, REMOVE, or DELETE.
+3. Use modern Cypher (Neo4j 5.x).
+4. Always parameterize literals where appropriate, but here return raw executable strings with literals inlined for RAG reads.
+5. If an error context is provided, correct the query to bypass that exact Neo4j error message.
+
+You must respond exclusively with a valid JSON document matching this schema:
+{{
+  &quot;cypher&quot;: &quot;string&quot;,
+  &quot;reasoning&quot;: &quot;string&quot;,
+  &quot;read_only&quot;: true
+}}
+&quot;&quot;&quot;
+        messages = [{&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: system_prompt}]
+        if error_context:
+            messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;The query failed with this diagnostic:\n{error_context}\nPlease fix the Cypher query.&quot;})
+        else:
+            messages.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Objective: Generate Cypher for: '{natural_language_query}'&quot;})
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=0.0,
+            response_format={&quot;type&quot;: &quot;json_object&quot;}
+        )
+        payload = json.loads(response.choices[0].message.content)
+        return CypherQueryPlan(**payload)
+
+    def execute_with_self_healing(self, natural_language_query: str, max_retries: int = 3) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;Executes Cypher, introspecting failures and feeding errors back to the model.&quot;&quot;&quot;
+        error_history = None
+        for attempt in range(1, max_retries + 1):
+            plan = self._generate_candidate(natural_language_query, error_context=error_history)
+
+            # Security verification
+            lowered = plan.cypher.lower()
+            if any(forbidden in lowered for forbidden in [&quot;delete&quot;, &quot;create&quot;, &quot;merge&quot;, &quot;set&quot;, &quot;drop&quot;, &quot;alter&quot;]):
+                error_history = f&quot;Attempt {attempt}: Query contains forbidden mutating keywords. Only read operations are allowed.&quot;
+                continue
+
+            with self.driver.session() as session:
+                try:
+                    result = session.run(plan.cypher)
+                    records = [record.data() for record in result]
+                    if not records:
+                        # Empty results are often schema mismatches (e.g., lower vs upper case)
+                        error_history = (
+                            f&quot;Attempt {attempt}: Query executed successfully but returned 0 records. &quot;
+                            f&quot;Evaluated Cypher: {plan.cypher}. Check casing or join directions.&quot;
+                        )
+                        continue
+                    return records
+                except (CypherSyntaxError, ClientError) as e:
+                    error_history = f&quot;Attempt {attempt} Cypher Engine Failure: {str(e)}\nOffending Query: {plan.cypher}&quot;
+                except Exception as ex:
+                    error_history = f&quot;Attempt {attempt} Unexpected Error: {str(ex)}\nOffending Query: {plan.cypher}&quot;
+
+        raise RuntimeError(f&quot;Failed to execute self-correcting Cypher after {max_retries} attempts. Last error: {error_history}&quot;)
+</code></pre>
+<hr />
+<h2>5. Reciprocal Rank Fusion (RRF) Hybrid Retrieval</h2>
+<p>This pipeline queries vector embeddings and structural Cypher patterns in parallel, applies Reciprocal Rank Fusion, and normalizes disparate score distributions into a single ranked context window.</p>
+<p>$$RRF_Score(d \in D) = \sum_{m \in M} \frac{1}{k + r_m(d)}$$</p>
+<p>Where $k = 60$, $M$ represents the set of retrieval models (Vector, Graph-Path), and $r_m(d)$ represents the rank position within retrieval system $m$.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: hybrid_rrf.py
+Reciprocal Rank Fusion pipeline combining vector similarity with Cypher traversals.
+&quot;&quot;&quot;
+
+import numpy as np
+from typing import List, Dict, Any
+from neo4j import Driver
+from openai import OpenAI
+
+
+class ReciprocalRankFusionEngine:
+    def __init__(self, driver: Driver, client: OpenAI, k_constant: int = 60):
+        self.driver = driver
+        self.client = client
+        self.k = k_constant
+
+    def _get_embedding(self, text: str) -&gt; List[float]:
+        response = self.client.embeddings.create(
+            input=[text],
+            model=&quot;text-embedding-3-small&quot;
+        )
+        return response.data[0].embedding
+
+    def vector_search(self, query: str, limit: int = 10) -&gt; List[Dict[str, Any]]:
+        query_vector = self._get_embedding(query)
+        cypher = &quot;&quot;&quot;
+        CALL db.index.vector.queryNodes('chunk_vector_index', $limit, $embedding)
+        YIELD node, score
+        RETURN node.id AS id, node.text AS text, 'vector' AS source, score
+        ORDER BY score DESC
+        &quot;&quot;&quot;
+        with self.driver.session() as session:
+            result = session.run(cypher, limit=limit, embedding=query_vector)
+            return [record.data() for record in result]
+
+    def structural_graph_search(self, query_entities: List[str], limit: int = 10) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;Finds context by finding 1-to-2 hop relationships from extracted seed entities.&quot;&quot;&quot;
+        cypher = &quot;&quot;&quot;
+        UNWIND $entities AS entity_name
+        MATCH (e:Entity) WHERE e.name =~ ('(?i)' + entity_name)
+        MATCH path = (e)-[r]-&gt;(target:Entity)
+        RETURN target.id AS id, 
+               e.name + ' ' + type(r) + ' ' + target.name + ': ' + coalesce(target.description, '') AS text,
+               'graph' AS source
+        LIMIT $limit
+        &quot;&quot;&quot;
+        with self.driver.session() as session:
+            result = session.run(cypher, entities=query_entities, limit=limit)
+            return [record.data() for record in result]
+
+    def fuse_results(self, vector_hits: List[Dict[str, Any]], graph_hits: List[Dict[str, Any]], top_n: int = 5) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;Merges results using Reciprocal Rank Fusion.&quot;&quot;&quot;
+        rrf_scores: Dict[str, float] = {}
+        document_store: Dict[str, Dict[str, Any]] = {}
+
+        # Process Vector Hits
+        for rank, hit in enumerate(vector_hits, start=1):
+            doc_id = hit[&quot;id&quot;]
+            document_store[doc_id] = hit
+            rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (self.k + rank))
+
+        # Process Graph Hits
+        for rank, hit in enumerate(graph_hits, start=1):
+            doc_id = hit[&quot;id&quot;]
+            if doc_id not in document_store:
+                document_store[doc_id] = hit
+            rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (self.k + rank))
+
+        # Sort aggregated scores descending
+        sorted_docs = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)
+
+        final_ranked_results = []
+        for doc_id, score in sorted_docs[:top_n]:
+            item = document_store[doc_id]
+            final_ranked_results.append({
+                &quot;id&quot;: doc_id,
+                &quot;text&quot;: item[&quot;text&quot;],
+                &quot;sources&quot;: item[&quot;source&quot;],
+                &quot;rrf_score&quot;: score
+            })
+
+        return final_ranked_results
+</code></pre>
+<hr />
+<h2>6. Autonomous Agent Memory Consolidation Loop</h2>
+<p>This engine parses multi-turn dialogs or episodic experiences, extracts entities and relationships using strict typed outputs, and executes idempotent <code>MERGE</code> mutations that compact episodic interactions into verified, long-term semantic knowledge graphs.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: memory_consolidation.py
+Extracts entities and relations from active execution contexts and consolidates them into Neo4j.
+&quot;&quot;&quot;
+
+from typing import List, Optional
+from datetime import datetime
+from pydantic import BaseModel, Field
+from neo4j import Driver
+from openai import OpenAI
+
+
+class ExtractedEntity(BaseModel):
+    id: str = Field(description=&quot;Unique deterministic slug, e.g., 'org-neo4j' or 'person-alice'&quot;)
+    name: str = Field(description=&quot;Normalized name of the entity.&quot;)
+    label: str = Field(description=&quot;Label category: 'Person', 'Organization', 'Technology', 'Concept'&quot;)
+    description: str = Field(description=&quot;Consolidated factual profile of the entity.&quot;)
+
+
+class ExtractedRelationship(BaseModel):
+    source_id: str = Field(description=&quot;id of source entity&quot;)
+    target_id: str = Field(description=&quot;id of target entity&quot;)
+    type: str = Field(description=&quot;Relationship verb: 'MAINTAINS', 'DEPENDS_ON', 'AUTHENTICATES_WITH'&quot;)
+    weight: float = Field(default=1.0, description=&quot;Confidence or strength weight&quot;)
+
+
+class MemoryExtractionPayload(BaseModel):
+    summary: str = Field(description=&quot;Episodic summary of the interaction.&quot;)
+    entities: List[ExtractedEntity]
+    relationships: List[ExtractedRelationship]
+
+
+class AgentMemoryConsolidator:
+    def __init__(self, driver: Driver, openai_client: OpenAI, model: str = &quot;gpt-4o&quot;):
+        self.driver = driver
+        self.client = openai_client
+        self.model = model
+
+    def _get_embedding(self, text: str) -&gt; List[float]:
+        response = self.client.embeddings.create(
+            input=[text],
+            model=&quot;text-embedding-3-small&quot;
+        )
+        return response.data[0].embedding
+
+    def extract_episodic_memory(self, session_id: str, transcript: str) -&gt; MemoryExtractionPayload:
+        system_prompt = &quot;&quot;&quot;You are an agentic memory consolidation worker.
+Extract immutable, long-term factual knowledge from the agent dialog transcript.
+Ensure all entity IDs are normalized (lowercase, punctuation removed, prefixed with type).
+Output pure JSON complying strictly with the requested structure.&quot;&quot;&quot;
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: system_prompt},
+                {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Transcript:\n{transcript}&quot;}
+            ],
+            response_format={&quot;type&quot;: &quot;json_object&quot;},
+            temperature=0.0
+        )
+        data = json.loads(response.choices[0].message.content)
+        return MemoryExtractionPayload(**data)
+
+    def consolidate(self, session_id: str, transcript: str) -&gt; None:
+        &quot;&quot;&quot;Parses the transcript, constructs vectors, and runs transactional graph upserts.&quot;&quot;&quot;
+        payload = self.extract_episodic_memory(session_id, transcript)
+        timestamp = datetime.utcnow().isoformat()
+
+        # Step 1: Consolidate the Episode node
+        episode_cypher = &quot;&quot;&quot;
+        MERGE (ep:Episode {id: $session_id})
+        ON CREATE SET ep.created_at = $timestamp, ep.summary = $summary
+        ON MATCH SET ep.last_updated = $timestamp, ep.summary = $summary
+        &quot;&quot;&quot;
+
+        # Step 2: Ingest Entities with vector embeddings
+        entity_cypher = &quot;&quot;&quot;
+        UNWIND $entities AS e
+        MERGE (target:Entity {id: e.id})
+        ON CREATE SET 
+            target.name = e.name, 
+            target.label = e.label, 
+            target.description = e.description,
+            target.embedding = e.embedding,
+            target.created_at = $timestamp,
+            target.access_count = 1
+        ON MATCH SET 
+            target.description = target.description + ' ' + e.description,
+            target.embedding = e.embedding,
+            target.access_count = target.access_count + 1,
+            target.last_updated = $timestamp
+        &quot;&quot;&quot;
+
+        # Step 3: Dynamic Relationship Assertion
+        relation_cypher = &quot;&quot;&quot;
+        UNWIND $relationships AS rel
+        MATCH (src:Entity {id: rel.source_id})
+        MATCH (dst:Entity {id: rel.target_id})
+        CALL apoc.create.relationship(src, rel.type, {weight: rel.weight, updated_at: $timestamp}, dst)
+        YIELD rel AS created_rel
+        RETURN count(created_rel)
+        &quot;&quot;&quot;
+
+        # Prepare entity payloads with their embeddings
+        entity_records = []
+        for entity in payload.entities:
+            vector = self._get_embedding(f&quot;{entity.name}: {entity.description}&quot;)
+            entity_records.append({
+                &quot;id&quot;: entity.id,
+                &quot;name&quot;: entity.name,
+                &quot;label&quot;: entity.label,
+                &quot;description&quot;: entity.description,
+                &quot;embedding&quot;: vector
+            })
+
+        relationship_records = [r.model_dump() for r in payload.relationships]
+
+        # Execute Transactionally
+        with self.driver.session() as session:
+            with session.begin_transaction() as tx:
+                # Upsert Episode
+                tx.run(episode_cypher, session_id=session_id, timestamp=timestamp, summary=payload.summary)
+
+                # Upsert Entities
+                tx.run(entity_cypher, entities=entity_records, timestamp=timestamp)
+
+                # Upsert Episodic Links
+                episode_link_cypher = &quot;&quot;&quot;
+                MATCH (ep:Episode {id: $session_id})
+                UNWIND $entity_ids AS eid
+                MATCH (e:Entity {id: eid})
+                MERGE (ep)-[:REFERENCED]-&gt;(e)
+                &quot;&quot;&quot;
+                tx.run(episode_link_cypher, session_id=session_id, entity_ids=[e[&quot;id&quot;] for e in entity_records])
+
+                # Upsert Entities Relationships
+                if relationship_records:
+                    try:
+                        tx.run(relation_cypher, relationships=relationship_records, timestamp=timestamp)
+                    except Exception:
+                        # Fallback for systems without APOC installed
+                        for rel in payload.relationships:
+                            pure_cypher = f&quot;&quot;&quot;
+                            MATCH (a:Entity {{id: $source_id}})
+                            MATCH (b:Entity {{id: $target_id}})
+                            MERGE (a)-[r:{rel.type}]-&gt;(b)
+                            SET r.weight = $weight, r.updated_at = $timestamp
+                            &quot;&quot;&quot;
+                            tx.run(pure_cypher, source_id=rel.source_id, target_id=rel.target_id, 
+                                   weight=rel.weight, timestamp=timestamp)
+
+                tx.commit()
+</code></pre>
+<hr />
+<h2>7. Complete Runnable Orchestrator Pipeline</h2>
+<p>Save this executable script as <code>agent_pipeline.py</code>. It integrates the self-correcting Cypher parser, the RRF hybrid retriever, and the memory consolidator into a single autonomous loop.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: agent_pipeline.py
+Production entry point: executes retrieval, generates answers, and triggers memory consolidation.
+&quot;&quot;&quot;
+
+import os
+from neo4j import GraphDatabase
+from openai import OpenAI
+
+from text_to_cypher import SelfCorrectingCypherEngine
+from hybrid_rrf import ReciprocalRankFusionEngine
+from memory_consolidation import AgentMemoryConsolidator
+
+
+class ProductionGraphAgent:
+    def __init__(self, neo4j_uri: str, neo4j_user: str, neo4j_pass: str, openai_key: str):
+        self.driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_pass))
+        self.client = OpenAI(api_key=openai_key)
+
+        # Sub-engines
+        self.cypher_engine = SelfCorrectingCypherEngine(self.driver, self.client)
+        self.rrf_engine = ReciprocalRankFusionEngine(self.driver, self.client)
+        self.memory_engine = AgentMemoryConsolidator(self.driver, self.client)
+
+    def close(self):
+        self.driver.close()
+
+    def run(self, session_id: str, user_prompt: str) -&gt; str:
+        print(f&quot;\n[1] Processing Objective: '{user_prompt}'&quot;)
+
+        # Step 1: Structural Cypher Route
+        print(&quot;[2] Generating and Verifying Graph Extraction Paths...&quot;)
+        try:
+            cypher_data = self.cypher_engine.execute_with_self_healing(user_prompt)
+            print(f&quot;    Graph Records Retrieved: {len(cypher_data)}&quot;)
+        except Exception as e:
+            print(f&quot;    Graph Extraction Bypassed: {str(e)}&quot;)
+            cypher_data = []
+
+        # Step 2: Hybrid RRF Search
+        print(&quot;[3] Performing Hybrid Vector &amp; Graph Reciprocal Rank Fusion...&quot;)
+        # Simple entity seed extraction via splitting for demonstrative purposes
+        entity_seeds = [w.strip() for w in user_prompt.split() if len(w) &gt; 4]
+
+        vector_hits = self.rrf_engine.vector_search(user_prompt, limit=5)
+        graph_hits = self.rrf_engine.structural_graph_search(entity_seeds, limit=5)
+        fused_contexts = self.rrf_engine.fuse_results(vector_hits, graph_hits, top_n=3)
+
+        # Step 3: Context Assembly
+        print(&quot;[4] Assembling Grounded Context Context Window...&quot;)
+        context_str = &quot;STRUCTURAL CYPHER DIRECT RESULTS:\n&quot;
+        context_str += str(cypher_data) + &quot;\n\n&quot;
+        context_str += &quot;FUSED HYBRID RETRIEVAL (TOP RRF RESULTS):\n&quot;
+        for hit in fused_contexts:
+            context_str += f&quot;- [{hit['sources'].upper()}] (Score: {hit['rrf_score']:.4f}) {hit['text']}\n&quot;
+
+        # Step 4: Generation
+        print(&quot;[5] Executing LLM Agent Generation...&quot;)
+        agent_system_prompt = &quot;&quot;&quot;You are a grounded production AI agent.
+Answer the user's objective using ONLY the provided database context.
+If the information is insufficient, state clearly that the graph lacks the verification data.
+Never hallucinate relationships or system architectures.&quot;&quot;&quot;
+
+        response = self.client.chat.completions.create(
+            model=&quot;gpt-4o&quot;,
+            messages=[
+                {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: agent_system_prompt},
+                {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: f&quot;Database Context:\n{context_str}\n\nObjective: {user_prompt}&quot;}
+            ],
+            temperature=0.0
+        )
+        agent_output = response.choices[0].message.content
+
+        # Step 5: Asynchronous Memory Consolidation
+        print(&quot;[6] Consolidating Context into Long-Term Memory...&quot;)
+        transcript = f&quot;User: {user_prompt}\nAgent: {agent_output}&quot;
+        self.memory_engine.consolidate(session_id=session_id, transcript=transcript)
+        print(&quot;    Knowledge Graph Consolidation Complete.&quot;)
+
+        return agent_output
+
+
+if __name__ == &quot;__main__&quot;:
+    URI = os.getenv(&quot;NEO4J_URI&quot;, &quot;bolt://localhost:7687&quot;)
+    USERNAME = os.getenv(&quot;NEO4J_USERNAME&quot;, &quot;neo4j&quot;)
+    PASSWORD = os.getenv(&quot;NEO4J_PASSWORD&quot;, &quot;StrongProductionPassword123!&quot;)
+    OPENAI_API_KEY = os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;your-api-key&quot;)
+
+    agent = ProductionGraphAgent(URI, USERNAME, PASSWORD, OPENAI_API_KEY)
+
+    # Execution Test Run
+    session = &quot;production-debug-session-001&quot;
+    query = &quot;Find all microservices connected to the auth-service and describe their database dependencies.&quot;
+
+    try:
+        final_answer = agent.run(session_id=session, user_prompt=query)
+        print(&quot;\n=== FINAL AGENT RESPONSE ===&quot;)
+        print(final_answer)
+    finally:
+        agent.close()
+</code></pre>
+<hr />
+<h2>8. Failure Modes &amp; Self-Healing Matrix</h2>
+<p>During production, graph retrieval pipelines encounter distinct operational failures. Use this diagnostic matrix to configure your self-healing thresholds:</p>
+<pre><code>+-------------------------------------------------------------------------------------------------+
+|                                 FAILURE MODES &amp; RECOVERY MATRIX                                 |
++---------------------+-------------------------------+-------------------------------------------+
+| Stage               | Trigger Condition             | Recovery Mechanism                        |
++---------------------+-------------------------------+-------------------------------------------+
+| Cypher Synthesis    | Neo4j CypherSyntaxError        | Regex extract line/char index, re-prompt  |
+|                     |                               | with raw database driver error message.   |
++---------------------+-------------------------------+-------------------------------------------+
+| Cypher Execution    | Empty Results Set             | Relax relationship directional constraints|
+|                     | (0 records matched)           | (convert -[:REL]-&gt; to -[:REL]-).          |
++---------------------+-------------------------------+-------------------------------------------+
+| Vector Search       | Cosine distance floor         | Fallback to entity text search via        |
+|                     | threshold drop (&lt; 0.65)       | Fulltext Lucene index.                    |
++---------------------+-------------------------------+-------------------------------------------+
+| Reciprocal Ranking  | No overlap between vector     | Dynamic boost to vector documents;        |
+|                     | and graph paths               | fallback to standard dense top-k.         |
++---------------------+-------------------------------+-------------------------------------------+
+| Memory Ingestion    | Deadlocks on Entity           | Deterministic node locking by sorting ID  |
+|                     | Concurrent MERGE statements   | strings lexicographically before write.   |
++---------------------+-------------------------------+-------------------------------------------+
+</code></pre>
+<hr />
+<h2>9. Production Operational Runbook</h2>
+<h3>Connection Pooling &amp; Socket Configuration</h3>
+<p>When initializing the <code>GraphDatabase.driver</code>, tune the internal connection pool to prevent socket starvation under concurrent agent workflows:</p>
+<pre><code class="language-python">driver = GraphDatabase.driver(
+    neo4j_uri,
+    auth=(neo4j_user, neo4j_pass),
+    max_connection_lifetime=30 * 60,    # 30 minutes
+    max_connection_pool_size=50,        # Match worker threads
+    connection_acquisition_timeout=15.0 # Seconds before pool timeout
+)
+</code></pre>
+<h3>Deterministic Entity Locking for Concurrent Workers</h3>
+<p>When parallel workers consolidate memory into Neo4j simultaneously</p>
+</body>
+</html>

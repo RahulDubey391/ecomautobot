@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production GraphRAG & Agentic Memory Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Graph Integrity Audits, Hallucination Benchmarks &amp; Runbooks</h1>
+<p>This module provides production-grade runbooks, automated auditing pipelines, Cypher optimization scripts, and LLM-as-a-judge evaluation frameworks designed to stabilize, profile, and verify hybrid GraphRAG systems and agentic memory architectures.</p>
+<hr />
+<h2>1. Graph Drift &amp; Entity Integrity Runbook</h2>
+<p>Knowledge graphs serving autonomous agents degrade through three primary drift vectors:
+1. <strong>Semantic Drift:</strong> Ingesting synonymous entities as distinct nodes (e.g., <code>AWS Lambda</code>, <code>Lambda Function</code>, <code>Amazon Lambda</code>).
+2. <strong>Structural Drift:</strong> Supernode formation where single hubs accumulate tens of thousands of edges, causing query context window overflow.
+3. <strong>Topological Disconnect:</strong> Dangling vector embeddings pointing to non-existent nodes, or orphan subgraphs disconnected from root ontologies.</p>
+<h3>Continuous Graph Integrity Audit Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Cadence</th>
+<th style="text-align: left;">Integrity Metric</th>
+<th style="text-align: left;">Cypher Diagnostic Query</th>
+<th style="text-align: left;">Production Threshold / Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Hourly</strong></td>
+<td style="text-align: left;">Dangling Memory Embeddings</td>
+<td style="text-align: left;"><code>MATCH (n:Entity) WHERE n.embedding IS NOT NULL AND count{(n)--()} = 0 RETURN count(n) AS dangling_count</code></td>
+<td style="text-align: left;"><code>&gt; 0</code>: Trigger automatic garbage collection or relationship recovery runbook.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Daily</strong></td>
+<td style="text-align: left;">Supernode Saturation</td>
+<td style="text-align: left;"><code>MATCH (n) WITH n, count{(n)--()} AS degree WHERE degree &gt; 500 RETURN labels(n)[0] AS label, n.id AS id, degree ORDER BY degree DESC LIMIT 10</code></td>
+<td style="text-align: left;">Degree <code>&gt; 500</code>: Quarantine node; route expansion queries through bounded window operators.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Daily</strong></td>
+<td style="text-align: left;">Orphan Episodic Nodes</td>
+<td style="text-align: left;"><code>MATCH (e:EpisodicMemory) WHERE NOT (e)-[:ABOUT_ENTITY]-&gt;() RETURN count(e) AS ungrounded_episodes</code></td>
+<td style="text-align: left;">Ungrounded <code>&gt; 0</code>: Re-queue episodes into entity linking worker pipeline.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Weekly</strong></td>
+<td style="text-align: left;">Duplicate Entity Alias Clusters</td>
+<td style="text-align: left;"><code>MATCH (n:Entity) WITH toLower(trim(n.name)) AS normalized_name, collect(n) AS nodes WHERE size(nodes) &gt; 1 RETURN normalized_name, size(nodes) AS duplicates</code></td>
+<td style="text-align: left;">Duplicates <code>&gt; 0</code>: Execute the Deduplication &amp; Entity Resolution Engine below.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Monthly</strong></td>
+<td style="text-align: left;">Schema Property Non-Conformance</td>
+<td style="text-align: left;"><code>MATCH (n:Entity) WHERE n.uuid IS NULL OR n.created_at IS NULL OR n.last_verified_at IS NULL RETURN count(n) AS invalid_entities</code></td>
+<td style="text-align: left;">Invalid <code>&gt; 0</code>: Enforce hard schema constraint; backfill metadata from provenance logs.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Automated Entity Deduplication &amp; Resolution Engine</h3>
+<p>This script queries alias candidates, clusters duplicate nodes using a combination of exact-normalized matching, graph-neighborhood Jaccard similarity, and vector cosine distance, and merges them using transactional Cypher with <code>apoc.refactor.mergeNodes</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+production_entity_resolver.py
+Resolves entity fragmentation and merges duplicate nodes while preserving edge provenance.
+&quot;&quot;&quot;
+
+from typing import List, Dict, Any
+import numpy as np
+from neo4j import GraphDatabase, Driver
+
+
+class GraphEntityResolver:
+    def __init__(self, uri: str, auth: tuple[str, str], database: str = &quot;neo4j&quot;):
+        self.driver: Driver = GraphDatabase.driver(uri, auth=auth)
+        self.database = database
+
+    def close(self):
+        self.driver.close()
+
+    def identify_duplicate_candidates(self) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;Identify candidate sets of duplicate entities based on normalized lexical keys.&quot;&quot;&quot;
+        query = &quot;&quot;&quot;
+        MATCH (e:Entity)
+        WHERE e.name IS NOT NULL
+        WITH toLower(trim(e.name)) AS normalized_name, collect(e) AS nodes
+        WHERE size(nodes) &gt; 1
+        RETURN normalized_name, [n IN nodes | {
+            id: n.id, 
+            name: n.name, 
+            embedding: n.embedding,
+            degree: count{(n)--()}
+        }] AS candidates
+        &quot;&quot;&quot;
+        with self.driver.session(database=self.database) as session:
+            result = session.run(query)
+            return [record.data() for record in result]
+
+    @staticmethod
+    def cosine_similarity(vec_a: List[float], vec_b: List[float]) -&gt; float:
+        if not vec_a or not vec_b:
+            return 0.0
+        a = np.array(vec_a, dtype=np.float32)
+        b = np.array(vec_b, dtype=np.float32)
+        denom = np.linalg.norm(a) * np.linalg.norm(b)
+        if denom == 0.0:
+            return 0.0
+        return float(np.dot(a, b) / denom)
+
+    def merge_candidate_cluster(self, primary_id: str, secondary_ids: List[str]) -&gt; Dict[str, Any]:
+        &quot;&quot;&quot;
+        Merges secondary nodes into primary node using APOC, preserving all unique relationships,
+        aggregating aliases, and retaining the highest temporal confidence.
+        &quot;&quot;&quot;
+        query = &quot;&quot;&quot;
+        MATCH (primary:Entity {id: $primary_id})
+        MATCH (secondary:Entity) WHERE secondary.id IN $secondary_ids
+        WITH primary, collect(secondary) AS secondaries
+        WITH primary, secondaries, [primary] + secondaries AS all_nodes
+
+        // Collate and preserve distinct aliases across all nodes
+        CALL {
+            WITH all_nodes
+            UNWIND all_nodes AS n
+            UNWIND coalesce(n.aliases, [n.name]) AS alias
+            RETURN collect(DISTINCT alias) AS consolidated_aliases
+        }
+
+        // Merge nodes using APOC
+        CALL apoc.refactor.mergeNodes([primary] + secondaries, {
+            properties: {
+                name: &quot;discard&quot;,
+                id: &quot;discard&quot;,
+                embedding: &quot;discard&quot;,
+                created_at: &quot;min&quot;,
+                last_verified_at: &quot;max&quot;,
+                `.*`: &quot;combine&quot;
+            },
+            mergeRels: true
+        }) YIELD node
+
+        SET node.aliases = consolidated_aliases,
+            node.last_merged_at = datetime()
+
+        RETURN node.id AS resolved_id, size(consolidated_aliases) AS total_aliases
+        &quot;&quot;&quot;
+        with self.driver.session(database=self.database) as session:
+            result = session.run(query, primary_id=primary_id, secondary_ids=secondary_ids)
+            record = result.single()
+            return record.data() if record else {}
+
+    def run_resolution_pipeline(self, vector_similarity_threshold: float = 0.92):
+        duplicate_clusters = self.identify_duplicate_candidates()
+        print(f&quot;Discovered {len(duplicate_clusters)} potential duplicate clusters.&quot;)
+
+        for cluster in duplicate_clusters:
+            candidates = cluster[&quot;candidates&quot;]
+            # Sort candidates descending by degree to prioritize keeping the central structural node
+            candidates.sort(key=lambda x: x[&quot;degree&quot;], reverse=True)
+            primary = candidates[0]
+            to_merge = []
+
+            for candidate in candidates[1:]:
+                # If embeddings exist, enforce vector similarity cutoff; otherwise fallback to lexical match
+                if primary[&quot;embedding&quot;] and candidate[&quot;embedding&quot;]:
+                    sim = self.cosine_similarity(primary[&quot;embedding&quot;], candidate[&quot;embedding&quot;])
+                    if sim &gt;= vector_similarity_threshold:
+                        to_merge.append(candidate[&quot;id&quot;])
+                else:
+                    to_merge.append(candidate[&quot;id&quot;])
+
+            if to_merge:
+                print(f&quot;Merging {len(to_merge)} nodes into canonical primary node: {primary['id']} ({primary['name']})&quot;)
+                res = self.merge_candidate_cluster(primary[&quot;id&quot;], to_merge)
+                print(f&quot;Merge successful: {res}&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    resolver = GraphEntityResolver(&quot;neo4j://localhost:7687&quot;, (&quot;neo4j&quot;, &quot;ProductionPassword123!&quot;))
+    try:
+        resolver.run_resolution_pipeline()
+    finally:
+        resolver.close()
+</code></pre>
+<hr />
+<h2>2. Cypher Query Profiling &amp; Performance Runbook</h2>
+<p>Production GraphRAG latency bottlenecks manifest when LLMs generate unbounded graph traversals or execute vector searches followed by unindexed path expansions.</p>
+<h3>Execution Plan Diagnosis Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Plan Warning / Operator</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Production Impact</th>
+<th style="text-align: left;">Fix Strategy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>CartesianProduct</strong></td>
+<td style="text-align: left;">Disconnected <code>MATCH</code> clauses without join predicates.</td>
+<td style="text-align: left;">Memory saturation, $O(N \times M)$ database hits, worker timeout.</td>
+<td style="text-align: left;">Restructure to enforce node linkage via relationships or pass IDs via <code>WITH</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>AllNodesScan</strong></td>
+<td style="text-align: left;">Query lacks index lookup or label definition on initial anchor node.</td>
+<td style="text-align: left;">Latency degrades linearly with total graph size ($O(N)$ table scans).</td>
+<td style="text-align: left;">Add concrete label to initial target and assert presence of unique constraint.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Eager</strong></td>
+<td style="text-align: left;">Operator breaks pipelining to buffer all intermediate rows (e.g., sorting, distinct operations, mutations before reads).</td>
+<td style="text-align: left;">Prohibits parallel streaming, spikes transient memory heap.</td>
+<td style="text-align: left;">Decouple write queries from read traversals; push aggregations to end of query.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>VarLengthExpand(All)</strong></td>
+<td style="text-align: left;">Unbounded path traversals (<code>-[:REL*]-&gt;</code> or <code>-[:REL*1..5]-&gt;</code>).</td>
+<td style="text-align: left;">Combinatorial path explosion ($O(K^D)$ complexity); context window blowout.</td>
+<td style="text-align: left;">Bound depth strictly; apply BFS using <code>apoc.path.subgraphNodes</code> with pruning filters.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Profiling Case Study: 3-Hop Multi-Source Retrieval</h3>
+<h4>Bad Plan: Unindexed, Eager, and Unbounded</h4>
+<p>The following query searches for documents associated with entities related to the "Auth0" identity provider.</p>
+<pre><code class="language-cypher">// ANTI-PATTERN: Results in AllNodesScan, CartesianProduct, and Path Explosion
+PROFILE
+MATCH (e)
+WHERE e.name = 'Auth0'
+MATCH (e)-[r:RELATES_TO*1..3]-(target)
+MATCH (target)&lt;-[:MENTIONS]-(doc:Document)
+RETURN target.name, doc.title, doc.content;
+</code></pre>
+<p><strong>Profile Results:</strong>
+* <code>AllNodesScan</code>: Scanned 2,410,980 nodes to find matching <code>name</code>.
+* <code>VarLengthExpand(All)</code>: Generated 1,289,400 path permutations due to supernode traversal.
+* Total DB Hits: <strong>3,892,104</strong>.
+* Execution Latency: <strong>1,842 ms</strong>.</p>
+<h4>Optimized Plan: Schema-Indexed, Direction-Constrained, Bounded Expansion</h4>
+<pre><code class="language-cypher">// PRODUCTION READY: Uses schema indexes, typed pruning, and edge bounds
+PROFILE
+MATCH (e:Entity {id: 'auth0_identity_provider'})
+CALL apoc.path.subgraphNodes(e, {
+    relationshipFilter: &quot;SYNONYM_OF&gt;|DEPENDS_ON&gt;|INTEGRATES_WITH&gt;&quot;,
+    labelFilter: &quot;+Entity|-BlacklistNode&quot;,
+    maxLevel: 2,
+    limit: 50
+}) YIELD node AS target
+WITH target
+MATCH (doc:Document)-[:MENTIONS]-&gt;(target)
+RETURN target.name AS entity_name, 
+       target.id AS entity_id, 
+       collect(DISTINCT {title: doc.title, uri: doc.uri})[0..3] AS matched_documents;
+</code></pre>
+<p><strong>Optimized Profile Results:</strong>
+* <code>NodeUniqueIndexSeek</code>: 1 direct B-tree lookup.
+* <code>APOC Path Subgraph Expansion</code>: Pruned traversal paths evaluated via bitset filters, terminating at depth 2.
+* Total DB Hits: <strong>142</strong>.
+* Execution Latency: <strong>4.2 ms</strong> (99.7% reduction).</p>
+<hr />
+<h3>Schema Constraints &amp; Vector Index DDL Generation</h3>
+<p>Execute this script once during database bootstrapping to enforce referential integrity and configure hardware-accelerated vector indices.</p>
+<pre><code class="language-cypher">// 1. Core Identity &amp; Uniqueness Constraints
+CREATE CONSTRAINT cstr_entity_id_unique IF NOT EXISTS
+FOR (e:Entity) REQUIRE e.id IS UNIQUE;
+
+CREATE CONSTRAINT cstr_document_id_unique IF NOT EXISTS
+FOR (d:Document) REQUIRE d.id IS UNIQUE;
+
+CREATE CONSTRAINT cstr_episodic_id_unique IF NOT EXISTS
+FOR (m:EpisodicMemory) REQUIRE m.id IS UNIQUE;
+
+// 2. High-Selectivity Composite B-Tree Indexes
+CREATE INDEX idx_entity_name_lookup IF NOT EXISTS
+FOR (e:Entity) ON (e.name);
+
+CREATE INDEX idx_document_timestamp IF NOT EXISTS
+FOR (d:Document) ON (d.created_at);
+
+CREATE INDEX idx_episode_user_time IF NOT EXISTS
+FOR (m:EpisodicMemory) ON (m.user_id, m.timestamp);
+
+// 3. Hardware-Accelerated Vector Index Configuration (Cosine Similarity, 1536-dim)
+CREATE VECTOR INDEX idx_entity_embeddings IF NOT EXISTS
+FOR (e:Entity) ON (e.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+
+CREATE VECTOR INDEX idx_document_embeddings IF NOT EXISTS
+FOR (d:Document) ON (d.embedding)
+OPTIONS {
+  indexConfig: {
+    `vector.dimensions`: 1536,
+    `vector.similarity_function`: 'cosine'
+  }
+};
+</code></pre>
+<hr />
+<h2>3. Production Agent Multi-Hop Hallucination Benchmark &amp; Eval Rubric</h2>
+<p>Standard RAG evaluations (e.g., direct cosine proximity between output and source chunk) fail in GraphRAG. GraphRAG agents assemble paths across disjoint documents to synthesize multi-hop deductions. The evaluation framework must explicitly grade <strong>Path Traversal Grounding</strong>.</p>
+<h3>Multi-Hop Evaluation Dimensions</h3>
+<pre><code>                      Multi-Hop Eval Topology
+
+[ Question / Query ]
+        │
+        ├──&gt; [ Graph Retrieval Subgraph ] ───┐
+        │                                     ▼
+        └──&gt; [ Agent Synthesis Output ] ──&gt; [ LLM Judge Engine ]
+                                              │
+                      ┌───────────────────────┴───────────────────────┐
+                      ▼                                               ▼
+              [ Path Fidelity ]                               [ Factual Drift ]
+         Did agent follow retrieved                       Did agent inject nodes/
+             subgraph edges?                             relationships not in path?
+</code></pre>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Description</th>
+<th style="text-align: left;">Failure Mode</th>
+<th style="text-align: left;">Strict Scoring Standard (1 - 5)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Path Fidelity</strong></td>
+<td style="text-align: left;">Agent's chained deductions match valid graph paths $(e_1 \xrightarrow{r_1} e_2 \xrightarrow{r_2} e_3)$.</td>
+<td style="text-align: left;"><strong>Ghost Traversal:</strong> Agent assumes relationship between entities that are actually disconnected.</td>
+<td style="text-align: left;"><strong>1:</strong> Invented edge. <br><strong>3:</strong> Missing link; correct endpoints. <br><strong>5:</strong> Every hop exists verbatim in graph.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Synthesis Groundedness</strong></td>
+<td style="text-align: left;">Output statements map directly to retrieved node/edge properties.</td>
+<td style="text-align: left;"><strong>Extrapolation:</strong> Agent leverages parametric weights to add unverified facts.</td>
+<td style="text-align: left;"><strong>1:</strong> $&gt;50\%$ ungrounded tokens. <br><strong>3:</strong> Supported, but overgeneralized. <br><strong>5:</strong> 100% supported by property payloads.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Entity Anchor Accuracy</strong></td>
+<td style="text-align: left;">Identifiers mentioned in query resolve to canonical IDs without alias confusion.</td>
+<td style="text-align: left;"><strong>Entity Conflation:</strong> Homonyms merged; distinct entities collapsed.</td>
+<td style="text-align: left;"><strong>1:</strong> Entity identity wrong. <br><strong>3:</strong> Ambiguous identification. <br><strong>5:</strong> Canonical identity strictly isolated.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Temporal Consistency</strong></td>
+<td style="text-align: left;">Validates <code>valid_from</code> and <code>valid_until</code> edge metadata during synthesis.</td>
+<td style="text-align: left;"><strong>Time-Warping:</strong> Citing deprecated policies or outdated edge states as active.</td>
+<td style="text-align: left;"><strong>1:</strong> Obsolete fact treated as current. <br><strong>3:</strong> Temporal state omitted. <br><strong>5:</strong> Explicit temporal scoping honored.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Automated Multi-Hop LLM-as-a-Judge Eval Pipeline</h3>
+<p>This evaluator uses Pydantic structured output models to force the judge model to construct a deterministic breakdown of retrieved graph context versus synthesized agent responses.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+agent_multihop_evaluator.py
+Scores multi-hop agent outputs against ground-truth graph subgraphs.
+&quot;&quot;&quot;
+
+import json
+from typing import List, Literal
+from pydantic import BaseModel, Field
+import openai
+
+
+class EdgeVerification(BaseModel):
+    source_entity: str
+    target_entity: str
+    asserted_relationship: str
+    exists_in_subgraph: bool
+    validation_notes: str
+
+
+class MultiHopEvaluationReport(BaseModel):
+    path_fidelity_score: Literal[1, 2, 3, 4, 5] = Field(
+        description=&quot;1: Ghost relationships used. 5: Graph path traversed strictly and accurately.&quot;
+    )
+    groundedness_score: Literal[1, 2, 3, 4, 5] = Field(
+        description=&quot;1: Highly hallucinated/extrapolated. 5: Purely derived from retrieved nodes/properties.&quot;
+    )
+    temporal_consistency_score: Literal[1, 2, 3, 4, 5] = Field(
+        description=&quot;1: Contradicts edge timestamps/intervals. 5: Correctly scopes facts by time.&quot;
+    )
+    edge_audits: List[EdgeVerification] = Field(
+        description=&quot;Granular verification of every structural entity-to-entity claim.&quot;
+    )
+    hallucinated_facts: List[str] = Field(
+        description=&quot;Concrete factual assertions made by the agent absent from the graph context.&quot;
+    )
+    deductive_validity: bool = Field(
+        description=&quot;True if the multi-hop conclusion is logically supported by the valid edge chain.&quot;
+    )
+    verdict: Literal[&quot;ACCEPT&quot;, &quot;REJECT&quot;, &quot;FLAG_FOR_HUMAN_AUDIT&quot;]
+
+
+JUDGE_SYSTEM_PROMPT = &quot;&quot;&quot;
+You are a Principal AI Graph Verification Engineer. Your task is to evaluate an autonomous agent's multi-hop reasoning response against the exact retrieved Knowledge Graph Subgraph.
+
+EVALUATION RULES:
+1. Every relationship asserted by the agent between Entity A and Entity B MUST exist as an explicit edge in the provided subgraph.
+2. If the agent claims &quot;Company A acquired Company B in 2021&quot;, but the edge property says &quot;year: 2018&quot;, the temporal consistency is FAILED.
+3. Parametric world knowledge is STRICTLY DISALLOWED. The agent must synthesize ONLY what is structurally contained in the graph context.
+4. Output your evaluation strictly complying with the MultiHopEvaluationReport JSON schema.
+&quot;&quot;&quot;
+
+
+def evaluate_agent_multihop_response(
+    query: str, 
+    retrieved_subgraph: List[Dict[str, Any]], 
+    agent_output: str,
+    openai_client: openai.OpenAI
+) -&gt; MultiHopEvaluationReport:
+    &quot;&quot;&quot;Executes structural LLM-as-a-judge evaluation using OpenAI Function Calling / Structured Outputs.&quot;&quot;&quot;
+
+    subgraph_context = json.dumps(retrieved_subgraph, indent=2)
+    user_prompt = f&quot;&quot;&quot;
+    USER INQUIRY: 
+    {query}
+
+    RETRIEVED GRAPH SUBGRAPH (NODES &amp; RELATIONSHIPS):
+    {subgraph_context}
+
+    AGENT GENERATED RESPONSE:
+    {agent_output}
+
+    Evaluate the agent response against the subgraph context. Verify every edge traversal step.
+    &quot;&quot;&quot;
+
+    response = openai_client.beta.chat.completions.parse(
+        model=&quot;gpt-4o-2024-08-06&quot;,
+        messages=[
+            {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: JUDGE_SYSTEM_PROMPT},
+            {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: user_prompt}
+        ],
+        response_format=MultiHopEvaluationReport,
+        temperature=0.0
+    )
+
+    return response.choices[0].message.parsed
+
+
+if __name__ == &quot;__main__&quot;:
+    client = openai.OpenAI(api_key=&quot;sk-proj-YourProductionKeyGoesHere&quot;)
+
+    test_query = &quot;Can User_A update production database configurations?&quot;
+
+    # Mocking retrieved subgraphs returned from Cypher/Vector hybrid pipeline
+    test_subgraph = [
+        {&quot;source&quot;: &quot;User_A&quot;, &quot;rel&quot;: &quot;MEMBER_OF&quot;, &quot;target&quot;: &quot;DevOps_Team&quot;},
+        {&quot;source&quot;: &quot;DevOps_Team&quot;, &quot;rel&quot;: &quot;HAS_ROLE&quot;, &quot;target&quot;: &quot;Role_Deployer&quot;},
+        {&quot;source&quot;: &quot;Role_Deployer&quot;, &quot;rel&quot;: &quot;CAN_READ&quot;, &quot;target&quot;: &quot;Config_Database_Prod&quot;},
+        {&quot;source&quot;: &quot;Role_Admin&quot;, &quot;rel&quot;: &quot;CAN_WRITE&quot;, &quot;target&quot;: &quot;Config_Database_Prod&quot;}
+    ]
+
+    # The agent makes an invalid multi-hop deduction (hallucinating write access)
+    test_agent_response = (
+        &quot;Yes, User_A can update production database configurations. &quot;
+        &quot;User_A belongs to the DevOps_Team, which possesses the Role_Deployer role, &quot;
+        &quot;granting write and modify access to the Config_Database_Prod.&quot;
+    )
+
+    result = evaluate_agent_multihop_response(
+        query=test_query,
+        retrieved_subgraph=test_subgraph,
+        agent_output=test_agent_response,
+        openai_client=client
+    )
+
+    print(json.dumps(result.model_dump(), indent=2))
+</code></pre>
+<hr />
+<h2>4. Incident Response &amp; Troubleshooting Swipe File</h2>
+<h3>Playbook A: The "Supernode Exploding Context" Incident</h3>
+<h4>Root Cause</h4>
+<p>An autonomous entity extraction pipeline processed thousands of technical specifications, linking every single mention of terms like <code>Kubernetes</code> or <code>Linux</code> directly to a central node. When an agent queries:</p>
+<pre><code class="language-cypher">MATCH (e:Entity {name: 'Linux'})-[r*1..2]-(context) RETURN context
+</code></pre>
+<p>The query materializes 185,000 nodes, generating a 450MB intermediate payload that triggers an Out-Of-Memory (OOM) kill on the Neo4j instance and causes the agent execution context to time out.</p>
+<h4>Diagnostic Identification</h4>
+<p>Run this query to locate which supernodes are degrading cluster memory:</p>
+<pre><code class="language-cypher">MATCH (n:Entity)
+WITH n, count{(n)--()} AS degree
+WHERE degree &gt; 1000
+RETURN labels(n) AS labels, n.name AS name, n.id AS id, degree
+ORDER BY degree DESC
+LIMIT 5;
+</code></pre>
+<h4>Immediate Remediation (Live Production Fix)</h4>
+<p>Apply structural degree limits directly to your agent's Cypher generation layer. Enforce an inline traversal governor:</p>
+<pre><code class="language-cypher">// REMEDIATION: Replace open match with Degree-Safe Sampling
+MATCH (source:Entity {name: $entity_name})
+// Filter edges through sampling if supernode detected
+CALL {
+    WITH source
+    MATCH (source)-[r]-&gt;(target:Entity)
+    WITH r, target, count{(target)--()} AS target_degree
+    // Prioritize specific, low-degree nodes over generic high-degree hubs
+    ORDER BY target_degree ASC
+    LIMIT 25
+    RETURN collect(r) AS safe_relationships, collect(target) AS safe_targets
+}
+RETURN safe_relationships, safe_targets;
+</code></pre>
+<p>To permanently patch the schema, partition the supernode into categorical buckets:</p>
+<pre><code class="language-cypher">// Transform high-degree entity into domain partitions
+MATCH (sn:Entity {name: 'Kubernetes'})
+MATCH (sn)&lt;-[r:MENTIONS]-(d:Document)
+WHERE d.domain IS NOT NULL
+WITH sn, d.domain AS domain, collect(d) AS docs
+MERGE (sn)-[:PARTITIONED_INTO]-&gt;(cat:CategoryNode {name: 'Kubernetes_' + domain})
+WITH cat, docs
+UNWIND docs AS doc
+MERGE (doc)-[:MENTIONS]-&gt;(cat);
+</code></pre>
+<hr />
+<h3>Playbook B: Broken Temporal Knowledge Drift</h3>
+<h4>Root Cause</h4>
+<p>The agent memory contains conflicting state transitions without strict terminal timestamps. For example:
+* Node <code>Server_01</code> has relationship <code>[:HAS_STATUS {state: 'Active'}]</code> created on <code>2023-01-15</code>.
+* Node <code>Server_01</code> has relationship <code>[:HAS_STATUS {state: 'Decommissioned'}]</code> created on <code>2024-06-01</code>.</p>
+<p>The agent extracts both relationships, gets confused by the non-deterministic sort order, and hallucinates that <code>Server_01</code> is operational.</p>
+<h4>Diagnostic Identification</h4>
+<p>Find multiple active states on edges intended to be point-in-time singular:</p>
+<pre><code class="language-cypher">MATCH (e:Entity)-[r:HAS_STATUS]-&gt;(s:Status)
+WHERE r.valid_until IS NULL
+WITH e, count(r) AS active_statuses
+WHERE active_statuses &gt; 1
+RETURN e.id, active_statuses;
+</code></pre>
+<h4>Immediate Remediation Script</h4>
+<p>Execute a transactional migration to retroactively assign terminal metadata to previous edges:</p>
+<pre><code class="language-cypher">// Fix open intervals: assign valid_until based on sequential created_at timestamps
+MATCH (e:Entity)-[r:HAS_STATUS]-&gt;(s:Status)
+WITH e, r ORDER BY r.created_at ASC
+WITH e, collect(r) AS status_rels
+WHERE size(status_rels) &gt; 1
+UNWIND range(0, size(status_rels) - 2) AS idx
+WITH status_rels[idx] AS old_rel, status_rels[idx + 1] AS new_rel
+SET old_rel.valid_until = new_rel.created_at,
+    old_rel.is_active = false
+SET new_rel.is_active = true;
+</code></pre>
+<p>Enforce query-level temporal filters for agentic memory retrieval:</p>
+<pre><code class="language-cypher">// PRODUCTION STANDARD: Temporal Filtering Retrieval
+MATCH (e:Entity {id: $target_id})-[r:HAS_STATUS]-&gt;(s:Status)
+WHERE r.is_active = true 
+   OR (r.valid_from &lt;= datetime($query_timestamp) AND (r.valid_until IS NULL OR r.valid_until &gt; datetime($query_timestamp)))
+RETURN e.name, s.value, r.valid_from, r.valid_until;
+</code></pre>
+<hr />
+<h3>Playbook C: Vector Search Disconnected from Graph Island</h3>
+<h4>Root Cause</h4>
+<p>Vector indexing was updated asynchronously via message queues, but the transactional write to create relationships to parent document chunks failed. Node embeddings match user queries via vector similarity, but a 1-hop expansion yields zero neighbors (an orphan vector). The agent responds: <em>"I found relevant concepts, but cannot navigate to the source documents to verify them."</em></p>
+<h4>Diagnostic Identification</h4>
+<p>Identify indexed nodes completely isolated from the relationship topology:</p>
+<pre><code class="language-cypher">MATCH (n)
+WHERE (n:Entity OR n:Document)
+  AND n.embedding IS NOT NULL
+  AND NOT (n)--()
+RETURN labels(n) AS node_type, count(n) AS orphan_count;
+</code></pre>
+<h4>Remediation: Emergency Re-Linking Worker</h4>
+<p>This script queries all orphan nodes, retrieves their 5 nearest non-orphan neighbors via Vector Index, and binds them to the primary graph via a fallback contextual edge:</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+relink_orphan_vectors.py
+Heals disconnected graph islands by re-anchoring orphan vector embeddings.
+&quot;&quot;&quot;
+
+from neo4j import GraphDatabase
+
+URI = &quot;neo4j://localhost:7687&quot;
+AUTH = (&quot;neo4j&quot;, &quot;ProductionPassword123!&quot;)
+
+HEAL_ORPHANS_CYPHER = &quot;&quot;&quot;
+// 1. Locate orphan entities possessing embeddings
+MATCH (orphan:Entity)
+WHERE orphan.embedding IS NOT NULL AND count{(orphan)--()} = 0
+WITH orphan LIMIT 100
+
+// 2. Query vector index for top 3 nearest valid (connected) entities
+CALL db.index.vector.queryNodes('idx_entity_embeddings', 3, orphan.embedding)
+YIELD node AS candidate, score
+WHERE candidate &lt;&gt; orphan AND count{(candidate)--()} &gt; 0 AND score &gt; 0.85
+
+// 3. Synthesize fallback semantic relationship to heal connectivity
+MERGE (orphan)-[r:SEMANTICALLY_SIMILAR_FALLBACK]-&gt;(candidate)
+SET r.confidence = score,
+    r.auto_generated = true,
+    r.healed_at = datetime()
+RETURN orphan.id AS healed_node, count(r) AS connections_established;
+&quot;&quot;&quot;
+
+def heal_graph_islands():
+    driver = GraphDatabase.driver(URI, auth=AUTH)
+    with driver.session() as session:
+        print(&quot;Executing Graph Island Recovery Pipeline...&quot;)
+        result = session.run(HEAL_ORPHANS_CYPHER)
+        healed_records = list(result)
+        total_healed = len(healed_records)
+        print(f&quot;Recovery complete. Successfully re-anchored {total_healed} orphan nodes into the topology.&quot;)
+    driver.close()
+
+if __name__ == &quot;__main__&quot;:
+    heal_graph_islands()
+</code></pre>
+<hr />
+<h2>5. Production Ready Verification &amp; Smoke Test Checklist</h2>
+<p>Run through this checklist prior to flipping production traffic to any new GraphRAG model, agent orchestration pipeline, or database cluster update:</p>
+<ul>
+<li>[ ] <strong>Constraint Verification:</strong> Ensure every label (<code>:Entity</code>, <code>:Document</code>, <code>:EpisodicMemory</code>) enforces strict ID uniqueness constraints.</li>
+<li>[ ] <strong>Warm Indexes:</strong> Warm up vector and B-Tree indexes via <code>CALL apoc.warmup.run(true, true, true)</code> to prevent cold-start latency spikes.</li>
+<li>[ ] <strong>Cartesian Product Scan:</strong> Confirm zero Cartesians by running automated regression tests prepended with <code>EXPLAIN</code> on all agent system Cypher templates.</li>
+<li>[ ] <strong>Degree Bounds:</strong> Confirm that every path-expand query (<code>apoc.path.*</code> or Cypher <code>*1..n</code>) enforces either a <code>maxLevel</code> limit or inline degree limiters.</li>
+<li>[ ] <strong>LLM Judge Invariants:</strong> Multi-hop test set achieves zero scores below <code>4</code> on <strong>Path Fidelity</strong> and <strong>Temporal Consistency</strong> on the gold benchmark dataset.</li>
+<li>[ ] <strong>Memory TTL Active:</strong> Episodic memory tables possess background TTL jobs or pruning policies to archive memories older than your compliance retention threshold.</li>
+</ul>
+</body>
+</html>

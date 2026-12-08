@@ -134,15 +134,18 @@ class GeminiContentGenerator:
     ) -> List[Dict[str, Any]]:
         """Analyze live Gumroad Discover trend signals and return `count` high-converting product blueprints."""
         system_instruction = (
-            "You are an elite digital product strategist and top 0.1% Gumroad creator. "
-            "Your job is to analyze live Gumroad Discover market signals and design irresistible, "
-            "high-converting digital products (prompt vaults, AI coding rule packs, Notion/SOP playbooks, "
-            "automation blueprints, UI/copywriting swipe files, developer cheat sheets) that attract maximum "
-            "organic Gumroad Discover traffic, social clicks, and instant impulse sales."
+            "You are an elite technical product strategist and top 0.1% Gumroad creator specializing strictly in "
+            "AI Automation, Agentic AI, Data Engineering, and Data Lake / Lakehouse architectures. "
+            "Every product MUST stick strictly to these AI & Data Engineering domains and include a real, "
+            "hands-on runnable starter kit (codebase + project setup files) alongside the playbooks."
         )
 
-        prompt = f"""Analyze the following live Gumroad Discover trend reports and our existing catalog.
-Design {count} brand-new, high-demand digital product(s) that do NOT overlap with or duplicate our existing products.
+        prompt = f"""Analyze the following market signals and our existing catalog.
+Design {count} brand-new, high-demand **AI or Data Engineering** digital product(s) that do NOT overlap with our existing products.
+
+STRICT DOMAIN CONSTRAINT:
+Every product MUST belong to one of: AI Automation, Agentic AI, Data Engineering, or Data Lake / Lakehouse.
+Do NOT generate generic productivity, coloring, or non-technical products.
 
 EXISTING PRODUCTS (DO NOT DUPLICATE THESE TOPICS OR SLUGS):
 {json.dumps(existing_slugs_and_names, indent=2)}
@@ -232,7 +235,7 @@ Structure the Markdown sales copy with:
 6. `---` divider
 7. `### Who This Is Built For` — 3 to 4 specific buyer personas and how it saves them 20+ hours.
 8. `---` divider
-9. `### Instant Access & Formats Included` — highlight the Styled HTML Handbook, Raw Markdown Templates, and Complete Release `.zip` Archive.
+9. `### Instant Access & Formats Included` — highlight the **Runnable `starter_kit/` Codebase & Setup Files**, Styled HTML Handbook, Raw Markdown Templates, and Complete Release `.zip` Archive.
 10. `---` divider
 11. `### Quick FAQ & 30-Day Money-Back Guarantee` — include a 30-day no-questions-asked refund guarantee, commercial usage rights, and instant download FAQ.
 """
@@ -245,6 +248,46 @@ Structure the Markdown sales copy with:
         raw = re.sub(r"^```(?:markdown|md)?\s*", "", raw.strip())
         raw = re.sub(r"\s*```$", "", raw.strip())
         return raw + "\n"
+
+    def generate_starter_kit(self, blueprint: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Generate runnable starter kit codebase & project setup files for `deliverables/starter_kit/`."""
+        system_instruction = (
+            "You are a principal AI & Data Systems Engineer building a runnable starter kit codebase "
+            "included inside a technical digital product. Write clean, realistic, well-structured project "
+            "setup and source files (no TODOs or empty stubs) so engineers can immediately run and exercise "
+            "the architecture locally."
+        )
+        prompt = f"""Create a hands-on runnable starter kit (`starter_kit/`) for this product:
+
+Product: {blueprint.get('name', '')}
+Summary: {blueprint.get('custom_summary', '')}
+Category: {blueprint.get('category', 'software')}
+
+Return a JSON array of 5 to 6 file objects, each with:
+[
+  {{
+    "path": "relative/path/inside/starter_kit.ext",
+    "content": "Complete, working file contents"
+  }}
+]
+
+Include:
+1. `README.md` (clear local quickstart, prerequisites, and how to run the exercises)
+2. Project setup file (`requirements.txt` or `pyproject.toml` or `package.json`)
+3. `.env.example` and/or `docker-compose.yml` / config YAML
+4. 2 to 3 working source/script/SQL/pipeline files (e.g. `src/main.py`, `src/pipeline.py`, `sql/schema.sql`, or `workflows/agent.json`) that implement the core patterns from the product.
+"""
+        raw = self._call_gemini(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            temperature=0.5,
+            max_output_tokens=8192,
+        )
+        parsed = self._parse_json_response(raw)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("files") or [parsed]
+        return [f for f in parsed if isinstance(f, dict) and f.get("path") and f.get("content")][:8]
 
     def generate_deliverable_module(
         self,
@@ -280,6 +323,46 @@ Requirements:
         raw = re.sub(r"^```(?:markdown|md)?\s*", "", raw.strip())
         raw = re.sub(r"\s*```$", "", raw.strip())
         return raw + "\n"
+
+    def generate_starter_kit(self, blueprint: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Generate runnable starter kit codebase & project setup files for `deliverables/starter_kit/`."""
+        system_instruction = (
+            "You are a principal AI & Data Systems Engineer building a runnable starter kit codebase "
+            "included inside a technical digital product. Write clean, realistic, well-structured project "
+            "setup and source files (no TODOs or empty stubs) so engineers can immediately run and exercise "
+            "the architecture locally."
+        )
+        prompt = f"""Create a hands-on runnable starter kit (`starter_kit/`) for this product:
+
+Product: {blueprint.get('name', '')}
+Summary: {blueprint.get('custom_summary', '')}
+Category: {blueprint.get('category', 'software')}
+
+Return a JSON array of 5 to 6 file objects, each with:
+[
+  {{
+    "path": "relative/path/inside/starter_kit.ext",
+    "content": "Complete, working file contents"
+  }}
+]
+
+Include:
+1. `README.md` (clear local quickstart, prerequisites, and how to run the exercises)
+2. Project setup file (`requirements.txt` or `pyproject.toml` or `package.json`)
+3. `.env.example` and/or `docker-compose.yml` / config YAML
+4. 2 to 3 working source/script/SQL/pipeline files (e.g. `src/main.py`, `src/pipeline.py`, `sql/schema.sql`, or `workflows/agent.json`) that implement the core patterns from the product.
+"""
+        raw = self._call_gemini(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            temperature=0.5,
+            max_output_tokens=8192,
+        )
+        parsed = self._parse_json_response(raw)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("files") or [parsed]
+        return [f for f in parsed if isinstance(f, dict) and f.get("path") and f.get("content")][:8]
 
     def generate_devto_post(
         self,

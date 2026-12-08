@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Modern Polars & DuckDB Data Pipeline Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: In-Process OLAP &amp; Streaming Polars Architecture</h1>
+<h2>1. The Architectural Paradigm Shift: In-Process vs. Distributed</h2>
+<p>For over a decade, data engineering defaulted to distributed computing runtimes—primarily Apache Spark—whenever data volumes exceeded single-node memory capacities. This operational default introduced massive architectural overhead: JVM garbage collection pauses, network serialization costs (SerDe via Kryo/Java), shuffle partition skew, cluster orchestration complexity (Kubernetes operators, YARN, standalone master/worker heartbeats), and multi-minute cluster cold-start times.</p>
+<p>Modern hardware economics have made this paradigm obsolete for 95% of enterprise data workloads. A single off-the-shelf cloud instance (such as an AWS <code>r7i.16xlarge</code> with 64 vCPUs and 512 GiB of RAM, or an <code>r7iz</code> metal instance) provides compute and memory bandwidth that dwarfs distributed shuffles over a 10Gbps or 25Gbps network fabric. </p>
+<p>By shifting from distributed Spark runtimes to embedded, in-process columnar engines—specifically <strong>Polars</strong> and <strong>DuckDB</strong>—you eliminate the network boundary entirely. Computation occurs inside the application process space using direct memory-mapped access and vectorized execution.</p>
+<pre><code>Distributed Architecture (Spark)
+[Driver] &lt;--- Network/RPC ---&gt; [Worker 1 JVM] &lt;--- Shuffle Network ---&gt; [Worker 2 JVM]
+                                      |                                        |
+                              (JNI / Py4J Bridge)                      (JNI / Py4J Bridge)
+                                      |                                        |
+                              [Python Executor]                        [Python Executor]
+
+In-Process Architecture (Polars / DuckDB)
++---------------------------------------------------------------------------------------+
+| Single Host OS Process (Python Runtime)                                               |
+|                                                                                       |
+|  PyCapsule / Arrow C Data Interface (Zero-Copy Pointer Exchange)                     |
+|         ^                                                                             |
+|         v                                                                             |
+|  [Polars Engine: Rust Rayon Work-Stealing] &lt;---&gt; [DuckDB: Morsel-Driven Parallelism]  |
+|         |                                                      |                      |
+|  AVX2 / AVX-512 / NEON Native SIMD Execution     Direct Vectorized Execution Engine   |
+|         +---------------------------+--------------------------+                      |
+|                                     |                                                 |
+|                        Unified Physical Memory Buffer                                 |
++---------------------------------------------------------------------------------------+
+                                      |
+                            mmap / S3 Object Store
+</code></pre>
+<h3>Distributed Spark vs. In-Process Engines: Architectural Decision Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Apache Spark (Cluster)</th>
+<th style="text-align: left;">Polars (In-Process)</th>
+<th style="text-align: left;">DuckDB (In-Process)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Primary Execution Model</strong></td>
+<td style="text-align: left;">Distributed Tasks (JVM stages/tasks)</td>
+<td style="text-align: left;">Multithreaded Work-Stealing (Rayon/Rust)</td>
+<td style="text-align: left;">Morsel-Driven Parallelism (C++)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Data Interchange</strong></td>
+<td style="text-align: left;">Internal Row/UnsafeRow, Spark Vector</td>
+<td style="text-align: left;">Apache Arrow Columnar</td>
+<td style="text-align: left;">DuckDB Vectors / Apache Arrow</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Overhead</strong></td>
+<td style="text-align: left;">2.5x–4.0x data size (JVM heap + off-heap)</td>
+<td style="text-align: left;">1.05x–1.2x data size</td>
+<td style="text-align: left;">1.02x–1.15x data size</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Scale Envelope</strong></td>
+<td style="text-align: left;">100 GB to Petabytes</td>
+<td style="text-align: left;">1 MB to ~5 TB (Out-of-Core/Streaming)</td>
+<td style="text-align: left;">1 MB to ~10 TB (Out-of-Core/Spill)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Network Overhead</strong></td>
+<td style="text-align: left;">Severe (Shuffle network partitioning)</td>
+<td style="text-align: left;">Zero (Shared host memory / local IPC)</td>
+<td style="text-align: left;">Zero (Shared host memory / local IPC)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cold Start Latency</strong></td>
+<td style="text-align: left;">2 to 7 minutes (Cluster provisioning)</td>
+<td style="text-align: left;">&lt; 5 milliseconds</td>
+<td style="text-align: left;">&lt; 10 milliseconds</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cost Profile (1TB ETL)</strong></td>
+<td style="text-align: left;">~$28.00–$55.00 (E-MapReduce / Databricks)</td>
+<td style="text-align: left;">~$1.20–$3.50 (Single Spot EC2)</td>
+<td style="text-align: left;">~$1.10–$3.20 (Single Spot EC2)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Low-Level Memory Topologies: Apache Arrow &amp; Zero-Copy Primitives</h2>
+<p>Both Polars and DuckDB base their memory layouts on the <strong>Apache Arrow Columnar Format</strong> (and the Apache Arrow C Data Interface). Understanding this memory model is non-negotiable for writing memory-safe, deterministic, high-throughput pipelines.</p>
+<h3>The Arrow Memory Layout</h3>
+<p>Arrow organizes columnar arrays into contiguous, 64-byte-aligned memory buffers:
+1. <strong>Validity Bitmap</strong>: 1 bit per value, denoting null or non-null.
+2. <strong>Offsets Buffer</strong>: 32-bit or 64-bit integers defining the start and end byte positions for variable-length items (strings, binary, lists).
+3. <strong>Data Values Buffer</strong>: Contiguous bytes representing the actual data payload.</p>
+<p>Because columns are represented as collections of physical pointers, slicing, filtering without re-allocation, and transferring data between Polars and DuckDB requires <strong>zero deserialization</strong>. The pointer array is passed through memory via the C Data Interface (<code>ArrowArray</code> and <code>ArrowSchema</code> structs).</p>
+<pre><code>Apache Arrow UTF-8 Column Memory Layout (&quot;alpha&quot;, NULL, &quot;omega&quot;)
+
+1. Validity Bitmap (1 = Valid, 0 = Null)
++---+---+---+
+| 1 | 0 | 1 |  --&gt; Byte: 0b00000101 (0x05)
++---+---+---+
+
+2. Offsets Buffer (Int32)
++---+---+---+----+
+| 0 | 5 | 5 | 10 |  --&gt; Values: 0, 5, 5 (for null), 10
++---+---+---+----+
+
+3. Values Buffer (Contiguous bytes: 'a','l','p','h','a','o','m','e','g','a')
++---+---+---+---+---+---+---+---+---+---+
+| a | l | p | h | a | o | m | e | g | a |
++---+---+---+---+---+---+---+---+---+---+
+</code></pre>
+<h3>The Arrow C Data Interface Exchange Protocol</h3>
+<p>When Polars exports an Arrow table to DuckDB, the execution flow operates via pointer transfers:
+- Polars instantiates an unmanaged <code>ArrowArray</code> struct.
+- Polars populates the memory addresses pointing to its internal buffers.
+- Polars transfers ownership or creates a shared reference via a release callback function.
+- DuckDB consumes the pointers directly into its physical operators without copying a single byte.</p>
+<hr />
+<h2>3. Engine Selection Framework: Polars vs. DuckDB</h2>
+<p>Do not treat Polars and DuckDB as direct competitors; treat them as specialized co-processors.</p>
+<pre><code>                           Workload Ingestion
+                                   |
+            Is the pipeline expressed as relational SQL or
+                 complex Dataframe / Series operations?
+                                   |
+         +-------------------------+-------------------------+
+         |                                                   |
+   [ Relational SQL ]                              [ Dataframe / Series ]
+         |                                                   |
+   Does it require complex,                        Does it require complex windowing,
+   multi-table joins, ASOF joins,                  expression-level parallel parsing,
+   or arbitrary SQL dialect interop?               or array/nested struct mutation?
+         |                                                   |
+         v                                                   v
+    Use DuckDB                                          Use Polars
+         |                                                   |
+         +-------------------------+-------------------------+
+                                   |
+                   Need Unified Analytical Processing?
+                                   |
+                                   v
+             Hybrid In-Process: Polars Data Prep &amp; Structuring
+                                   +
+                    DuckDB Window &amp; Multi-Way Join Engine
+                                   |
+                    (Linked via Zero-Copy PyCapsule)
+</code></pre>
+<h3>Comparative Capabilities Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architectural Feature</th>
+<th style="text-align: left;">Polars Engine</th>
+<th style="text-align: left;">DuckDB Engine</th>
+<th style="text-align: left;">Optimal Strategy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Primary Interface</strong></td>
+<td style="text-align: left;">LazyFrame Expressions / Rust API</td>
+<td style="text-align: left;">Declarative SQL / Relational API</td>
+<td style="text-align: left;">Match the language of the source domain</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Streaming Engine</strong></td>
+<td style="text-align: left;">Work-stealing pipeline (Chunk-based)</td>
+<td style="text-align: left;">Morsel-driven parallel scheduler</td>
+<td style="text-align: left;">Polars for row/expression heavy; DuckDB for aggregations</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Out-of-Core Spill</strong></td>
+<td style="text-align: left;">Disk streaming on specific operators</td>
+<td style="text-align: left;">Managed buffer pool with block swapping</td>
+<td style="text-align: left;">DuckDB for joins/group-by &gt; RAM</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Complex Joins</strong></td>
+<td style="text-align: left;">Equi-joins, Cross, ASOF</td>
+<td style="text-align: left;">Equi, Non-Equi, ASOF, Spatial, Range</td>
+<td style="text-align: left;">DuckDB for arbitrary/inequality joins</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Nested Struct/List</strong></td>
+<td style="text-align: left;">Native list comprehension, dynamic explode</td>
+<td style="text-align: left;">Standard SQL unnest / struct access</td>
+<td style="text-align: left;">Polars for deep hierarchical manipulations</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Direct Object Storage</strong></td>
+<td style="text-align: left;">Native ObjectStore (Rust crate)</td>
+<td style="text-align: left;">Built-in <code>httpfs</code> extension</td>
+<td style="text-align: left;">DuckDB for wildcards across millions of keys</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Parquet Predicate Pushdown</strong></td>
+<td style="text-align: left;">Parquet metadata statistics pruning</td>
+<td style="text-align: left;">Zone map and row-group skipping</td>
+<td style="text-align: left;">DuckDB pushes down across external catalogs</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Hardware Sizing &amp; Vertical Scaling Economics</h2>
+<p>To size a single-node in-process worker, calculate target memory using this formula:</p>
+<p>$$\text{Minimum System RAM} = (\text{Max Concurrent Scan Size} \times 1.5) + (\text{Largest Intermediate Hash Table} \times 2.0)$$</p>
+<p>Use this reference sizing table for production single-node instances on AWS:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Total Dataset Size</th>
+<th style="text-align: left;">Uncompressed Raw Data</th>
+<th style="text-align: left;">Recommended Instance Type</th>
+<th style="text-align: left;">vCPU</th>
+<th style="text-align: left;">System RAM</th>
+<th style="text-align: left;">Local NVMe Scratch Space</th>
+<th style="text-align: left;">Estimated Hourly Cost (Spot)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Up to 100 GB</strong></td>
+<td style="text-align: left;">~500 GB</td>
+<td style="text-align: left;"><code>c6i.8xlarge</code></td>
+<td style="text-align: left;">32</td>
+<td style="text-align: left;">64 GiB</td>
+<td style="text-align: left;">300 GB EBS (gp3)</td>
+<td style="text-align: left;">~$0.51 / hr</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>100 GB – 500 GB</strong></td>
+<td style="text-align: left;">~2.5 TB</td>
+<td style="text-align: left;"><code>r6id.8xlarge</code></td>
+<td style="text-align: left;">32</td>
+<td style="text-align: left;">256 GiB</td>
+<td style="text-align: left;">1x 1.9 TB NVMe Direct</td>
+<td style="text-align: left;">~$0.98 / hr</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>500 GB – 2 TB</strong></td>
+<td style="text-align: left;">~10 TB</td>
+<td style="text-align: left;"><code>r6id.16xlarge</code></td>
+<td style="text-align: left;">64</td>
+<td style="text-align: left;">512 GiB</td>
+<td style="text-align: left;">2x 1.9 TB NVMe Direct</td>
+<td style="text-align: left;">~$1.96 / hr</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>2 TB – 10 TB</strong></td>
+<td style="text-align: left;">~50 TB</td>
+<td style="text-align: left;"><code>r7gd.16xlarge</code></td>
+<td style="text-align: left;">64</td>
+<td style="text-align: left;">512 GiB</td>
+<td style="text-align: left;">2x 3.8 TB NVMe Direct</td>
+<td style="text-align: left;">~$1.75 / hr</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>10 TB+</strong></td>
+<td style="text-align: left;">~100 TB+</td>
+<td style="text-align: left;">Split to Parquet Partitions + DuckDB Scan</td>
+<td style="text-align: left;">128</td>
+<td style="text-align: left;">1,024 GiB</td>
+<td style="text-align: left;">Multiple NVMe Array (RAID 0)</td>
+<td style="text-align: left;">~$5.40 / hr</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. Linux Kernel &amp; OS Optimization Runbook</h2>
+<p>Running high-throughput Arrow workloads requires reconfiguring the Linux Virtual Memory (VM) subsystem to prevent premature termination via the Out-Of-Memory (OOM) killer and mitigate memory fragmentation.</p>
+<p>Run the following shell script during host provisioning (or baking into an AMI/Dockerfile entrypoint):</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ==============================================================================
+# Linux OS Kernel Tuning for High-Throughput In-Process Arrow/DuckDB/Polars
+# ==============================================================================
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+   echo &quot;[ERROR] This optimization script must be executed as root.&quot; 1&gt;&amp;2
+   exit 1
+fi
+
+echo &quot;[INFO] Configuring Virtual Memory Subsystem parameters...&quot;
+
+# 1. Prevent aggressive kernel memory overcommit killing the analytical process
+# 0 = heuristic overcommit, 1 = always overcommit (dangerous), 2 = do not overcommit
+sysctl -w vm.overcommit_memory=0
+
+# 2. Control cache reclamation behavior: lower value prevents aggressive swapping
+sysctl -w vm.swappiness=10
+
+# 3. Increase max open file descriptors (DuckDB and Polars scan thousands of Parquet files)
+sysctl -w fs.file-max=2097152
+
+# Set user-level resource limits
+cat &lt;&lt; 'EOF' &gt; /etc/security/limits.d/99-inprocess-analytics.conf
+*    soft  nofile  1048576
+*    hard  nofile  1048576
+*    soft  nproc   unlimited
+*    hard  nproc   unlimited
+*    soft  memlock unlimited
+*    hard  memlock unlimited
+EOF
+
+# 4. Configure Transparent Hugepages (THP)
+# MADVISE prevents latency spikes while allowing engines using jemalloc/mimalloc to exploit huge pages
+if test -f /sys/kernel/mm/transparent_hugepage/enabled; then
+   echo madvise &gt; /sys/kernel/mm/transparent_hugepage/enabled
+   echo &quot;[INFO] THP enabled mode set to 'madvise'.&quot;
+fi
+
+if test -f /sys/kernel/mm/transparent_hugepage/defrag; then
+   echo madvise &gt; /sys/kernel/mm/transparent_hugepage/defrag
+   echo &quot;[INFO] THP defrag mode set to 'madvise'.&quot;
+fi
+
+# 5. Set NVMe disk scheduler to 'none' to bypass kernel queuing overhead for high IOPS
+for nvme_disk in /sys/block/nvme*n1/queue/scheduler; do
+    if [ -f &quot;$nvme_disk&quot; ]; then
+        echo none &gt; &quot;$nvme_disk&quot;
+        echo &quot;[INFO] Configured scheduler 'none' for $nvme_disk&quot;
+    fi
+done
+
+echo &quot;[SUCCESS] Kernel parameters applied successfully.&quot;
+</code></pre>
+<hr />
+<h2>6. Production Implementation: Out-of-Core Streaming Polars Pipeline</h2>
+<p>This pipeline implements a production-grade, out-of-core transformation reading Parquet data from an AWS S3 bucket, applying aggregations, and streaming chunked output back to disk.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Module: production_polars_streaming.py
+Description: Production pipeline using Polars Out-Of-Core streaming engine over S3-hosted Parquet.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from typing import Final
+import polars as pl
+
+# -----------------------------------------------------------------------------
+# Configuration and Logging
+# -----------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] (%(threadName)s) %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger: Final[logging.Logger] = logging.getLogger(&quot;PolarsETL&quot;)
+
+# Configure environment limits to prevent system instability
+os.environ[&quot;POLARS_MAX_THREADS&quot;] = str(os.cpu_count() or 16)
+os.environ[&quot;POLARS_VERBOSE&quot;] = &quot;1&quot;  # Emits detailed engine execution traces
+
+# Cloud storage configurations
+S3_ENDPOINT_URL: Final[str] = os.getenv(&quot;AWS_ENDPOINT_URL&quot;, &quot;https://s3.us-east-1.amazonaws.com&quot;)
+SOURCE_BUCKET: Final[str] = &quot;s3://production-analytics-warehouse-us-east-1/telemetry&quot;
+TARGET_OUTPUT_PATH: Final[str] = &quot;/mnt/nvme/processed/telemetry_rollup&quot;
+
+# S3 storage options dictionary for Rust ObjectStore integration
+STORAGE_OPTIONS: Final[dict[str, str]] = {
+    &quot;aws_access_key_id&quot;: os.environ[&quot;AWS_ACCESS_KEY_ID&quot;],
+    &quot;aws_secret_access_key&quot;: os.environ[&quot;AWS_SECRET_ACCESS_KEY&quot;],
+    &quot;aws_region&quot;: os.getenv(&quot;AWS_DEFAULT_REGION&quot;, &quot;us-east-1&quot;),
+    &quot;endpoint_url&quot;: S3_ENDPOINT_URL,
+}
+
+
+def build_pipeline_plan(source_uri: str) -&gt; pl.LazyFrame:
+    &quot;&quot;&quot;
+    Constructs the unexecuted LazyFrame query graph.
+    Demonstrates predicate pushdown, projection pushdown, and expressions.
+    &quot;&quot;&quot;
+    logger.info(&quot;Building query logical plan...&quot;)
+
+    # Define source schema explicitly to prevent inference passes over S3
+    expected_schema: Final[pl.Schema] = pl.Schema(
+        {
+            &quot;device_id&quot;: pl.Utf8,
+            &quot;timestamp&quot;: pl.Datetime(time_unit=&quot;ms&quot;),
+            &quot;region&quot;: pl.Categorical,
+            &quot;error_code&quot;: pl.Int32,
+            &quot;cpu_utilization&quot;: pl.Float32,
+            &quot;memory_utilization&quot;: pl.Float32,
+            &quot;payload_size_bytes&quot;: pl.Int64,
+        }
+    )
+
+    lazy_df = pl.scan_parquet(
+        source_uri,
+        storage_options=STORAGE_OPTIONS,
+        schema=expected_schema,
+        parallel=&quot;prefiltered&quot;,
+        rechunk=False,
+        low_memory=True,
+        cache=False,
+    )
+
+    # Transform Plan: Predicate Pushdown + Projected Expression Derivations
+    transformed_lazy = (
+        lazy_df.filter(
+            (pl.col(&quot;timestamp&quot;) &gt;= pl.datetime(2024, 1, 1))
+            &amp; (pl.col(&quot;cpu_utilization&quot;) &lt;= 1.0)
+            &amp; (pl.col(&quot;cpu_utilization&quot;) &gt;= 0.0)
+            &amp; (pl.col(&quot;device_id&quot;).is_not_null())
+        )
+        .with_columns(
+            [
+                (pl.col(&quot;cpu_utilization&quot;) * 100.0).cast(pl.UInt8).alias(&quot;cpu_percent&quot;),
+                (pl.col(&quot;memory_utilization&quot;) * 100.0).cast(pl.UInt8).alias(&quot;memory_percent&quot;),
+                pl.col(&quot;timestamp&quot;).dt.truncate(&quot;1h&quot;).alias(&quot;time_bucket&quot;),
+            ]
+        )
+        .group_by([&quot;time_bucket&quot;, &quot;region&quot;, &quot;error_code&quot;])
+        .agg(
+            [
+                pl.len().alias(&quot;event_count&quot;),
+                pl.col(&quot;device_id&quot;).n_unique().alias(&quot;unique_reporting_devices&quot;),
+                pl.col(&quot;cpu_percent&quot;).mean().alias(&quot;avg_cpu_percent&quot;),
+                pl.col(&quot;memory_percent&quot;).max().alias(&quot;max_memory_percent&quot;),
+                pl.col(&quot;payload_size_bytes&quot;).sum().alias(&quot;total_payload_bytes&quot;),
+            ]
+        )
+        .sort([&quot;time_bucket&quot;, &quot;region&quot;])
+    )
+
+    return transformed_lazy
+
+
+def execute_streaming_write(lazy_plan: pl.LazyFrame, destination_dir: str) -&gt; None:
+    &quot;&quot;&quot;
+    Executes the streaming physical plan, spilling intermediate data to NVMe scratch disks.
+    &quot;&quot;&quot;
+    os.makedirs(destination_dir, exist_ok=True)
+    destination_file = os.path.join(destination_dir, &quot;aggregated_telemetry.parquet&quot;)
+
+    logger.info(&quot;Executing plan using out-of-core streaming engine...&quot;)
+
+    # Instruct Polars to execute graph via the streaming engine
+    try:
+        lazy_plan.sink_parquet(
+            destination_file,
+            compression=&quot;zstd&quot;,
+            compression_level=6,
+            statistics=True,
+            maintain_order=False,
+            slice=None,
+        )
+        logger.info(&quot;Streaming pipeline completed successfully. Output: %s&quot;, destination_file)
+    except pl.PolarsError as err:
+        logger.error(&quot;Polars execution failed: %s&quot;, str(err), exc_info=True)
+        raise SystemExit(1) from err
+
+
+def main() -&gt; None:
+    logger.info(&quot;Initializing in-process Polars streaming job...&quot;)
+    source_path = f&quot;{SOURCE_BUCKET}/*/*/*.parquet&quot;
+    plan = build_pipeline_plan(source_path)
+    execute_streaming_write(plan, TARGET_OUTPUT_PATH)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>7. Production Implementation: DuckDB Engine over Object Store &amp; Local Spill</h2>
+<p>DuckDB manages memory via an internal buffer manager that limits host memory usage to a specified ceiling, spilling intermediate hash aggregation and sort tables to an explicit NVMe-backed local scratch directory.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Module: production_duckdb_spill.py
+Description: Production pipeline for processing massive analytical queries via DuckDB
+with explicit memory ceilings, fast NVMe spills, and direct S3 reads.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from typing import Final
+import duckdb
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] (DuckDBMaster) %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger: Final[logging.Logger] = logging.getLogger(&quot;DuckDBPipeline&quot;)
+
+# Target scratch storage path on host NVMe volume
+SCRATCH_STORAGE_DIR: Final[str] = &quot;/mnt/nvme/duckdb_temp&quot;
+DATABASE_PERSIST_PATH: Final[str] = &quot;/mnt/nvme/duckdb_temp/analytics.duckdb&quot;
+OUTPUT_PARQUET_TARGET: Final[str] = &quot;/mnt/nvme/processed/enterprise_metric_cube.parquet&quot;
+
+# Strict memory envelope configuration (e.g., for a 64 GiB host, ceiling at 48 GiB)
+MAX_MEMORY_CEILING: Final[str] = &quot;48GB&quot;
+CPU_THREAD_LIMIT: Final[int] = os.cpu_count() or 16
+
+
+def configure_duckdb_context() -&gt; duckdb.DuckDBPyConnection:
+    &quot;&quot;&quot;
+    Initializes a managed DuckDB instance with deterministic memory, thread limits, 
+    and direct S3 acceleration via the httpfs extension.
+    &quot;&quot;&quot;
+    logger.info(&quot;Configuring DuckDB embedded context...&quot;)
+    os.makedirs(SCRATCH_STORAGE_DIR, exist_ok=True)
+
+    con: duckdb.DuckDBPyConnection = duckdb.connect(database=DATABASE_PERSIST_PATH)
+
+    # Set base execution parameters
+    con.execute(f&quot;SET threads = {CPU_THREAD_LIMIT};&quot;)
+    con.execute(f&quot;SET max_memory = '{MAX_MEMORY_CEILING}';&quot;)
+    con.execute(f&quot;SET temp_directory = '{SCRATCH_STORAGE_DIR}';&quot;)
+    con.execute(&quot;SET preserve_insertion_order = false;&quot;)
+
+    # Configure S3 integration
+    con.execute(&quot;INSTALL httpfs;&quot;)
+    con.execute(&quot;LOAD httpfs;&quot;)
+
+    aws_region = os.getenv(&quot;AWS_DEFAULT_REGION&quot;, &quot;us-east-1&quot;)
+    con.execute(f&quot;SET s3_region = '{aws_region}';&quot;)
+    con.execute(f&quot;SET s3_access_key_id = '{os.environ['AWS_ACCESS_KEY_ID']}';&quot;)
+    con.execute(f&quot;SET s3_secret_access_key = '{os.environ['AWS_SECRET_ACCESS_KEY']}';&quot;)
+
+    # Enable aggressive Parquet prefetching over Object Store
+    con.execute(&quot;SET enable_object_cache = true;&quot;)
+
+    logger.info(&quot;DuckDB context initialized with memory limit %s&quot;, MAX_MEMORY_CEILING)
+    return con
+
+
+def run_complex_analytical_cube(con: duckdb.DuckDBPyConnection) -&gt; None:
+    &quot;&quot;&quot;
+    Executes a high-cardinality multi-way join, non-equi window aggregation,
+    and sorts data that exceeds system RAM, forcing controlled disk spills.
+    &quot;&quot;&quot;
+    query: Final[str] = f&quot;&quot;&quot;
+    COPY (
+        WITH base_transactions AS (
+            SELECT 
+                txn_id,
+                user_id,
+                amount_cents,
+                currency,
+                txn_timestamp,
+                status
+            FROM read_parquet(
+                's3://production-analytics-warehouse-us-east-1/transactions/*/*/*.parquet',
+                hive_partitioning = true
+            )
+            WHERE txn_timestamp &gt;= TIMESTAMPTZ '2024-01-01 00:00:00+00'
+        ),
+        user_profiles AS (
+            SELECT 
+                user_id,
+                risk_tier,
+                registered_country
+            FROM read_parquet(
+                's3://production-analytics-warehouse-us-east-1/profiles/*.parquet'
+            )
+        )
+        SELECT 
+            t.txn_id,
+            t.user_id,
+            u.risk_tier,
+            u.registered_country,
+            t.currency,
+            t.amount_cents,
+            t.txn_timestamp,
+            -- Window function that creates high-memory partition states
+            AVG(t.amount_cents) OVER(
+                PARTITION BY t.user_id 
+                ORDER BY t.txn_timestamp 
+                RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW
+            ) AS rolling_30d_avg_cents,
+            COUNT(t.txn_id) OVER(
+                PARTITION BY t.user_id 
+                ORDER BY t.txn_timestamp 
+                RANGE BETWEEN INTERVAL 7 DAYS PRECEDING AND CURRENT ROW
+            ) AS rolling_7d_txn_count
+        FROM base_transactions t
+        INNER JOIN user_profiles u ON t.user_id = u.user_id
+        WHERE t.status = 'SETTLED'
+        ORDER BY t.txn_timestamp DESC, t.amount_cents DESC
+    ) TO '{OUTPUT_PARQUET_TARGET}' (
+        FORMAT PARQUET, 
+        COMPRESSION ZSTD, 
+        ROW_GROUP_SIZE 122880
+    );
+    &quot;&quot;&quot;
+
+    logger.info(&quot;Executing analytical query with out-of-core spill-to-disk guarantees...&quot;)
+    con.execute(query)
+    logger.info(&quot;Query successfully finalized. Output generated at: %s&quot;, OUTPUT_PARQUET_TARGET)
+
+
+def main() -&gt; None:
+    con = configure_duckdb_context()
+    try:
+        run_complex_analytical_cube(con)
+    finally:
+        con.close()
+        logger.info(&quot;DuckDB embedded session closed.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>8. The Zero-Copy Hybrid Bridge: Polars and DuckDB Interchange</h2>
+<p>The true power of modern in-process OLAP lies in <strong>dynamic engine chaining</strong>. In this pattern:
+1. <strong>DuckDB</strong> accesses millions of partitioned remote files over S3, executes predicate pushdowns, and computes analytical SQL joins.
+2. The result passes via pointer exchange (<strong>zero-copy Arrow PyCapsule protocol</strong>) directly into a <strong>Polars</strong> LazyFrame.
+3. <strong>Polars</strong> applies complex string mutations, dynamic unnesting, or vectorized transforms.
+4. Output is materialized without duplicate allocations in RAM.</p>
+<p>```python
+"""
+Module: zero_copy_hybrid_bridge.py
+Description: Demonstrates bidirectional zero-copy Arrow memory handoff between DuckDB and Polars.
+"""</p>
+<p>from <strong>future</strong> import annotations</p>
+<p>import logging
+import sys
+from typing import Final
+import duckdb
+import polars as pl
+import pyarrow as pa</p>
+<p>logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger: Final[logging.Logger] = logging.getLogger("HybridBridge")</p>
+<p>def generate_source_data(con: duckdb.DuckDBPyConnection) -&gt; None:
+    """Seeds in-memory relation within DuckDB to simulate external extraction."""
+    logger.info("Populating DuckDB initial relations in memory...")
+    con.execute("""
+        CREATE TABLE raw_sensor_events AS 
+        SELECT 
+            uuid()::VARCHAR AS event_id,
+            (random() * 1000)::INT AS sensor_id,
+            (random() * 50.0)::FLOAT AS metric_reading,
+            CURRENT_TIMESTAMP - INTERVAL ((random() * 10000)::INT) SECOND AS recorded_at,
+            ['SYS_OK', 'ALERT_HIGH', 'WARN_LOW'][(floor(random() * 3) + 1)::INT] AS flag
+        FROM range(5000000);
+    """)</p>
+<p>def execute_zero_copy_chain() -&gt; None:
+    """
+    Executes relational query in DuckDB, passes data to Polars via Arrow memory,
+    executes expression tree in Polars, and queries it back in DuckDB.
+    """
+    con = duckdb.connect(database=":memory:")
+    generate_source_data(con)</p>
+<pre><code>logger.info("Querying DuckDB and exporting via Arrow RecordBatchReader...")
+
+# 1. Execute SQL aggregation in DuckDB and obtain an Arrow Stream RecordBatchReader
+duckdb_cursor = con.cursor()
+arrow_reader: pa.RecordBatchReader = duckdb_cursor.execute("""
+    SELECT 
+        sensor_id,
+        flag,
+        AVG(metric_reading) AS avg_reading,
+        COUNT(event_id) AS total_events,
+        MIN(recorded_at) AS first_seen,
+        MAX(recorded_at) AS last_seen
+    FROM raw_sensor_events
+    GROUP BY sensor_id, flag
+""").fetch_record_batch()
+
+# 2. Ingest into Polars via PyArrow pointer translation (Zero-Copy)
+logger.info("Passing DuckDB Arrow buffers to Polars LazyFrame (Zero-Copy)...")
+polars_lazy = (
+    pl.scan_pyarrow_dataset(arrow_reader)
+    .filter(pl.col("total_events") &gt; 100)
+    .with_columns(
+        [
+            (pl.col("last_seen") - pl.col("first_seen")).dt.total_seconds().alias("active_duration_seconds"),
+            (pl.col("avg_reading") * 1.05).round(2).alias("projected_reading"),
+            pl.concat_str(
+                [pl.col("sensor_id").cast(pl.Utf8), pl.col("flag")],
+                separator="_"
+            ).alias("lookup_key")
+        ]
+    )
+)
+
+# 3. Materialize Polars transformations into an Arrow Table
+logger.info("Materializing Polars plan into physical Arrow Table...")
+polars_arrow_table: pa.Table = polars_lazy.collect().to_arrow()
+
+# 4. Mount the Polars Arrow Table back into DuckDB for final processing
+logger.info("Mounting Polars Arrow Table back into DuckDB context...")
+con.register("polars_arrow_view", polars_arrow_table)
+
+# 5. Run final analytical assertions inside DuckDB over the Polars memory space
+final_output = con.execute("""
+    SELECT 
+        lookup_key,
+        avg_reading,
+        projected_reading,
+        active_duration_seconds
+    FROM pol
+</code></pre>
+</body>
+</html>

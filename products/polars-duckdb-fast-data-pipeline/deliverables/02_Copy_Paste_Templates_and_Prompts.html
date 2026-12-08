@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Modern Polars & DuckDB Data Pipeline Playbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Extraction, Transformation &amp; Parquet Templates</h1>
+<p>This module delivers drop-in, zero-placeholder code templates, SQL recipes, and production engineering scripts to execute high-throughput ETL/ELT pipelines using Polars and DuckDB. These patterns bypass JVM overhead entirely, run in single-node environments (local or cloud instances), and handle multi-gigabyte to terabyte-scale workloads safely within tight memory limits.</p>
+<hr />
+<h2>1. Engine Configuration &amp; Memory Safety Limits</h2>
+<p>When running single-node engines at scale, unconstrained memory allocation causes sudden OS kernel OOM (Out Of Memory) kills. The following configuration templates enforce hard memory ceilings, spill-to-disk thresholds, and thread pool allocations for production runtimes.</p>
+<h3>1.1 DuckDB Out-Of-Core Production Initialization</h3>
+<p>Save this initialization script as <code>duckdb_engine.py</code>. It guarantees that queries that exceed physical RAM automatically spill intermediate partitions to disk instead of crashing.</p>
+<pre><code class="language-python">import os
+import duckdb
+
+def get_production_duckdb_connection(
+    database_path: str = &quot;:memory:&quot;,
+    max_memory_gb: int = 16,
+    temp_dir: str = &quot;/tmp/duckdb_spill&quot;,
+    threads: int = 8
+) -&gt; duckdb.DuckDBPyConnection:
+    &quot;&quot;&quot;
+    Initializes a production-hardened DuckDB connection configured
+    for controlled out-of-core processing and disk spilling.
+    &quot;&quot;&quot;
+    os.makedirs(temp_dir, exist_ok=True)
+
+    con = duckdb.connect(database=database_path)
+
+    # Enforce resource boundaries
+    con.execute(f&quot;SET max_memory = '{max_memory_gb}GB';&quot;)
+    con.execute(f&quot;SET temp_directory = '{temp_dir}';&quot;)
+    con.execute(f&quot;SET threads = {threads};&quot;)
+
+    # Optimize Parquet scans and memory reclamation
+    con.execute(&quot;SET preserve_insertion_order = false;&quot;)
+    con.execute(&quot;SET enable_progress_bar = false;&quot;)
+
+    return con
+</code></pre>
+<h3>1.2 Polars Global Memory &amp; Threading Environment</h3>
+<p>Polars relies on jemalloc/mimalloc and Rayon thread pools. Set these environment variables before the Python process boots or at the absolute entrypoint of your script.</p>
+<pre><code class="language-python">import os
+
+def configure_polars_runtime(
+    worker_threads: int = 8,
+    memory_limit_bytes: int = 17_179_869_184 # 16 GB
+) -&gt; None:
+    &quot;&quot;&quot;
+    Configures Polars low-level memory and thread allocation guards.
+    Must be invoked before importing polars in secondary submodules.
+    &quot;&quot;&quot;
+    # Restrict thread engine to prevent CPU oversubscription on shared nodes
+    os.environ[&quot;POLARS_MAX_THREADS&quot;] = str(worker_threads)
+
+    # Configure Polars Streaming Engine chunk allocations
+    os.environ[&quot;POLARS_STREAMING_CHUNK_SIZE&quot;] = &quot;50000&quot;
+
+    # Enable verbose logging for query plan engine
+    os.environ[&quot;POLARS_VERBOSE&quot;] = &quot;1&quot;
+</code></pre>
+<hr />
+<h2>2. DuckDB Cloud Storage &amp; Delta Lake Direct SQL Templates</h2>
+<p>DuckDB can read and write directly to cloud object stores and Delta tables without a running Spark cluster or JVM driver.</p>
+<h3>2.1 AWS S3 / Cloudflare R2 Native Secret Management &amp; Queries</h3>
+<p>This template installs and configures the native <code>httpfs</code> and <code>aws</code> extensions using modern DuckDB Unified Secret syntax, then queries and writes partitioned Parquet data directly to S3.</p>
+<pre><code class="language-python">import duckdb
+
+def setup_duckdb_s3_session(
+    con: duckdb.DuckDBPyConnection,
+    aws_access_key: str,
+    aws_secret_key: str,
+    aws_region: str = &quot;us-east-1&quot;,
+    s3_endpoint: str = &quot;s3.amazonaws.com&quot;
+) -&gt; None:
+    &quot;&quot;&quot;
+    Configures DuckDB with persistent authentication for S3 or S3-compatible endpoints.
+    &quot;&quot;&quot;
+    con.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+    con.execute(&quot;INSTALL aws; LOAD aws;&quot;)
+
+    # Clear existing secret if recycling connection
+    con.execute(&quot;DROP SECRET IF EXISTS s3_pipeline_creds;&quot;)
+
+    secret_query = f&quot;&quot;&quot;
+    CREATE SECRET s3_pipeline_creds (
+        TYPE S3,
+        KEY_ID '{aws_access_key}',
+        SECRET '{aws_secret_key}',
+        REGION '{aws_region}',
+        ENDPOINT '{s3_endpoint}',
+        USE_SSL true,
+        URL_STYLE 'path'
+    );
+    &quot;&quot;&quot;
+    con.execute(secret_query)
+
+def extract_and_compact_s3_logs(
+    con: duckdb.DuckDBPyConnection,
+    source_s3_uri: str,
+    target_s3_uri: str,
+    date_filter: str
+) -&gt; None:
+    &quot;&quot;&quot;
+    Reads uncompacted raw log Parquet files from S3, applies projection and aggregation,
+    and writes out partitioned, snappy-compressed target Parquet files back to S3.
+    &quot;&quot;&quot;
+    transform_and_write_sql = f&quot;&quot;&quot;
+    COPY (
+        SELECT 
+            request_id,
+            user_id,
+            status_code,
+            cast(latency_ms AS DOUBLE) as latency_ms,
+            strptime(event_time, '%Y-%m-%dT%H:%M:%S.%fZ') AS event_timestamp,
+            cast(strptime(event_time, '%Y-%m-%dT%H:%M:%S.%fZ') AS DATE) AS event_date,
+            endpoint
+        FROM read_parquet('{source_s3_uri}/**/*.parquet')
+        WHERE event_time &gt;= '{date_filter}'
+          AND status_code IS NOT NULL
+    ) 
+    TO '{target_s3_uri}' 
+    (
+        FORMAT PARQUET,
+        PARTITION_BY (event_date, status_code),
+        COMPRESSION ZSTD,
+        COMPRESSION_LEVEL 3,
+        OVERWRITE_OR_IGNORE 1,
+        ROW_GROUP_SIZE 122880
+    );
+    &quot;&quot;&quot;
+    con.execute(transform_and_write_sql)
+</code></pre>
+<h3>2.2 Delta Lake Extraction &amp; Atomic Append via DuckDB</h3>
+<p>Use this template to read directly from a Delta Lake table hosted on S3 or local storage, compute an aggregated data mart, and export the output with clean metadata.</p>
+<pre><code class="language-sql">-- Delta Lake Initialization &amp; Query Script
+INSTALL delta;
+LOAD delta;
+
+-- 1. Scan Delta Lake direct snapshot
+CREATE OR REPLACE TEMPORARY VIEW raw_delta_events AS
+SELECT 
+    customer_id,
+    transaction_id,
+    amount,
+    currency,
+    timestamp
+FROM delta_scan('s3://prod-lakehouse-warehouse/events/customer_transactions');
+
+-- 2. Aggregate and materialise Parquet metrics
+COPY (
+    SELECT 
+        customer_id,
+        currency,
+        DATE_TRUNC('month', timestamp) AS transaction_month,
+        COUNT(transaction_id) AS total_transactions,
+        SUM(amount) AS total_spend,
+        AVG(amount) AS avg_ticket_size,
+        APPROX_COUNT_DISTINCT(transaction_id) AS approx_unique_events
+    FROM raw_delta_events
+    GROUP BY 
+        customer_id,
+        currency,
+        DATE_TRUNC('month', timestamp)
+) 
+TO 's3://prod-lakehouse-warehouse/analytics/monthly_customer_aggregates/' 
+(
+    FORMAT PARQUET, 
+    COMPRESSION 'ZSTD', 
+    PER_THREAD_OUTPUT TRUE
+);
+</code></pre>
+<hr />
+<h2>3. Memory-Safe Polars Chunked &amp; Streaming Readers</h2>
+<p>When files exceed available system RAM, loading them via standard <code>pl.read_*</code> causes memory allocation crashes. Use these streaming and chunked pipeline templates to process arbitrary file sizes at consistent memory usage.</p>
+<h3>3.1 Streaming Ingestion &amp; Parquet Compaction Engine</h3>
+<p>This pipeline uses Polars' streaming execution engine (<code>sink_parquet()</code>) to read large files, normalize schema data types, drop invalid records, and flush compressed Parquet files directly to disk in fixed row groups.</p>
+<pre><code class="language-python">import polars as pl
+from pathlib import Path
+
+def stream_normalize_raw_events(
+    source_glob: str,
+    output_destination: str,
+    batch_size: int = 50_000
+) -&gt; None:
+    &quot;&quot;&quot;
+    Streams multi-file datasets using out-of-core operators.
+    Keeps memory footprint constant regardless of source input size.
+    &quot;&quot;&quot;
+    # 1. Define explicit target schema to prevent type inference divergence
+    enforced_schema = {
+        &quot;event_id&quot;: pl.String,
+        &quot;device_id&quot;: pl.String,
+        &quot;payload_version&quot;: pl.Int16,
+        &quot;raw_metric&quot;: pl.Float64,
+        &quot;is_authenticated&quot;: pl.Boolean,
+        &quot;timestamp_str&quot;: pl.String
+    }
+
+    # 2. Build non-executing LazyFrame with strict validation
+    lazy_pipeline = (
+        pl.scan_ndjson(
+            source_glob,
+            schema=enforced_schema,
+            infer_schema_length=0
+        )
+        .filter(pl.col(&quot;event_id&quot;).is_not_null())
+        .with_columns(
+            pl.col(&quot;timestamp_str&quot;)
+            .str.strptime(pl.Datetime(time_unit=&quot;ms&quot;, time_zone=&quot;UTC&quot;), &quot;%Y-%m-%dT%H:%M:%S%.fZ&quot;)
+            .alias(&quot;event_timestamp&quot;),
+            pl.col(&quot;raw_metric&quot;).fill_null(0.0)
+        )
+        .drop(&quot;timestamp_str&quot;)
+        .sort(&quot;event_timestamp&quot;) # Handled by out-of-core sort engine
+    )
+
+    # 3. Stream directly to optimized single or multi-part Parquet
+    Path(output_destination).parent.mkdir(parents=True, exist_ok=True)
+
+    lazy_pipeline.sink_parquet(
+        output_destination,
+        compression=&quot;zstd&quot;,
+        compression_level=3,
+        row_group_size=batch_size,
+        engine=&quot;streaming&quot;
+    )
+</code></pre>
+<h3>3.2 Iterative Batch Reader for Legacy API Push Workloads</h3>
+<p>When handling systems that reject lazy streaming (e.g., pushing data over JDBC or paginated REST endpoints), use an explicit batch cursor.</p>
+<pre><code class="language-python">import polars as pl
+from typing import Generator
+
+def chunked_csv_iterator(
+    file_path: str,
+    chunk_size: int = 100_000
+) -&gt; Generator[pl.DataFrame, None, None]:
+    &quot;&quot;&quot;
+    Yields bounded Polars DataFrames using low-level batch cursor allocation.
+    Guarantees that memory is reclaimed between generator steps.
+    &quot;&quot;&quot;
+    reader = pl.read_csv_batched(
+        file_path,
+        batch_size=chunk_size,
+        has_header=True,
+        infer_schema_length=5000,
+        low_memory=True
+    )
+
+    while True:
+        batches = reader.next_batches(1)
+        if not batches:
+            break
+        yield batches[0]
+</code></pre>
+<hr />
+<h2>4. Production Polars Transformation Pipeline Library</h2>
+<p>The following transformation pipelines solve four complex analytical engineering challenges using fully vectorized expressions. They use no <code>.apply()</code> or <code>.map_elements()</code> calls, avoiding Python GIL locks.</p>
+<h3>4.1 Window Functions: Deduplication, Rolling Metrics, and Partition Ranking</h3>
+<pre><code class="language-python">import polars as pl
+
+def execute_window_analytics(df: pl.DataFrame) -&gt; pl.DataFrame:
+    &quot;&quot;&quot;
+    Processes transaction logs to:
+    1. Deduplicate by taking the latest record per transaction_id.
+    2. Compute rolling 7-day spend per user over an ordered time window.
+    3. Rank top transactions per user over historical activity.
+    &quot;&quot;&quot;
+    return (
+        df.lazy()
+        # 1. Deduplication using window rank
+        .with_columns(
+            pl.col(&quot;ingestion_time&quot;)
+            .rank(method=&quot;dense&quot;, descending=True)
+            .over(&quot;transaction_id&quot;)
+            .alias(&quot;dedup_rank&quot;)
+        )
+        .filter(pl.col(&quot;dedup_rank&quot;) == 1)
+        .drop(&quot;dedup_rank&quot;)
+
+        # 2. Window ranking per partition
+        .with_columns(
+            pl.col(&quot;amount&quot;)
+            .rank(method=&quot;ordinal&quot;, descending=True)
+            .over(&quot;user_id&quot;)
+            .alias(&quot;user_purchase_rank&quot;)
+        )
+
+        # 3. Sort for sliding window evaluation
+        .sort([&quot;user_id&quot;, &quot;transaction_timestamp&quot;])
+
+        # 4. Rolling aggregated window across time intervals
+        .with_columns(
+            pl.col(&quot;amount&quot;)
+            .rolling_sum(
+                window_size=&quot;7d&quot;,
+                by=&quot;transaction_timestamp&quot;,
+                closed=&quot;both&quot;
+            )
+            .over(&quot;user_id&quot;)
+            .alias(&quot;rolling_7d_total_spend&quot;)
+        )
+        .collect()
+    )
+</code></pre>
+<h3>4.2 Dynamic Nested JSON and Struct Flattening Engine</h3>
+<pre><code class="language-python">import polars as pl
+
+def flatten_complex_json_payloads(raw_df: pl.DataFrame) -&gt; pl.DataFrame:
+    &quot;&quot;&quot;
+    Parses and unpacks deeply nested JSON with dynamic struct keys
+    and variable-length child arrays without dropping down to Python dictionaries.
+    &quot;&quot;&quot;
+    json_schema = pl.Struct([
+        pl.Field(&quot;trace_id&quot;, pl.String),
+        pl.Field(&quot;metadata&quot;, pl.Struct([
+            pl.Field(&quot;client_ip&quot;, pl.String),
+            pl.Field(&quot;country&quot;, pl.String)
+        ])),
+        pl.Field(&quot;line_items&quot;, pl.List(pl.Struct([
+            pl.Field(&quot;item_id&quot;, pl.String),
+            pl.Field(&quot;quantity&quot;, pl.Int32),
+            pl.Field(&quot;unit_price&quot;, pl.Float64)
+        ])))
+    ])
+
+    return (
+        raw_df.lazy()
+        # Parse unescaped JSON text into typed Structs
+        .with_columns(
+            pl.col(&quot;raw_json_column&quot;)
+            .str.json_decode(schema=json_schema)
+            .alias(&quot;parsed&quot;)
+        )
+        # Unpack primary struct level
+        .unnest(&quot;parsed&quot;)
+        .unnest(&quot;metadata&quot;)
+        # Explode nested array of items
+        .explode(&quot;line_items&quot;)
+        # Unpack nested array struct columns
+        .unnest(&quot;line_items&quot;)
+        .with_columns(
+            (pl.col(&quot;quantity&quot;).cast(pl.Float64) * pl.col(&quot;unit_price&quot;)).alias(&quot;total_item_spend&quot;)
+        )
+        .collect()
+    )
+</code></pre>
+<h3>4.3 High-Frequency As-Of Joining (Market Ticks to Order Book)</h3>
+<p>As-of joins match records from two tables based on timestamps that are near each other rather than exactly equal. This is critical for matching trades to the prevailing quote without lookahead bias.</p>
+<pre><code class="language-python">import polars as pl
+
+def reconcile_market_ticks_to_quotes(
+    trades_df: pl.DataFrame, 
+    quotes_df: pl.DataFrame
+) -&gt; pl.DataFrame:
+    &quot;&quot;&quot;
+    Performs backward temporal as-of join to pair high-frequency executions
+    to the most recent valid market quote up to 500 milliseconds prior.
+    &quot;&quot;&quot;
+    trades_sorted = trades_df.sort(&quot;execution_time&quot;)
+    quotes_sorted = quotes_df.sort(&quot;quote_time&quot;)
+
+    return trades_sorted.join_asof(
+        quotes_sorted,
+        left_on=&quot;execution_time&quot;,
+        right_on=&quot;quote_time&quot;,
+        by=&quot;symbol&quot;,
+        strategy=&quot;backward&quot;,
+        tolerance=&quot;500ms&quot;
+    ).filter(
+        # Drop executions with no preceding quote match
+        pl.col(&quot;bid_price&quot;).is_not_null()
+    )
+</code></pre>
+<h3>4.4 Sessionization Pipeline via Dynamic Gap-Filling</h3>
+<pre><code class="language-python">import polars as pl
+
+def compute_user_sessions(
+    events_df: pl.DataFrame,
+    inactivity_threshold_seconds: int = 1800 # 30 minutes
+) -&gt; pl.DataFrame:
+    &quot;&quot;&quot;
+    Calculates distinct user session IDs based on periods of inactivity.
+    Generates deterministic, sequential global session markers.
+    &quot;&quot;&quot;
+    return (
+        events_df.lazy()
+        .sort([&quot;user_id&quot;, &quot;timestamp&quot;])
+        .with_columns(
+            # Calculate gap since previous activity
+            (pl.col(&quot;timestamp&quot;) - pl.col(&quot;timestamp&quot;).shift(1))
+            .dt.total_seconds()
+            .over(&quot;user_id&quot;)
+            .alias(&quot;idle_duration_secs&quot;)
+        )
+        .with_columns(
+            # Flag when idle time breaks session threshold
+            (
+                (pl.col(&quot;idle_duration_secs&quot;) &gt; inactivity_threshold_seconds) | 
+                pl.col(&quot;idle_duration_secs&quot;).is_null()
+            )
+            .cast(pl.Int32)
+            .alias(&quot;new_session_flag&quot;)
+        )
+        .with_columns(
+            # Increment session counter per partition
+            pl.col(&quot;new_session_flag&quot;)
+            .cum_sum()
+            .over(&quot;user_id&quot;)
+            .alias(&quot;session_number&quot;)
+        )
+        .with_columns(
+            # Build unified session key
+            pl.concat_str([
+                pl.col(&quot;user_id&quot;),
+                pl.lit(&quot;_SESSION_&quot;),
+                pl.col(&quot;session_number&quot;)
+            ]).alias(&quot;session_id&quot;)
+        )
+        .drop([&quot;idle_duration_secs&quot;, &quot;new_session_flag&quot;])
+        .collect()
+    )
+</code></pre>
+<hr />
+<h2>5. Concurrent Threadpool Batch Loader</h2>
+<p>This production-grade script coordinates multi-threaded extractions across cloud/local file systems using concurrent workers and connection bounds. It writes validated, compact output partitions using bounded thread workers.</p>
+<pre><code class="language-python">import concurrent.futures
+from dataclasses import dataclass
+import polars as pl
+from typing import List
+import time
+import logging
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;batch_loader&quot;)
+
+@dataclass
+class IngestionTask:
+    partition_id: str
+    source_uri: str
+    destination_uri: str
+
+def _process_single_partition(task: IngestionTask, max_retries: int = 3) -&gt; bool:
+    &quot;&quot;&quot;
+    Loads, optimizes, and writes a single partition with retry handling.
+    &quot;&quot;&quot;
+    attempt = 0
+    backoff = 1.0
+
+    while attempt &lt; max_retries:
+        try:
+            # 1. Lazily inspect schema and read input partition
+            q = (
+                pl.scan_parquet(task.source_uri)
+                .filter(pl.col(&quot;is_valid&quot;) == True)
+                .with_columns(
+                    pl.current_timestamp().alias(&quot;processed_at&quot;)
+                )
+            )
+
+            # 2. Write out with strict Parquet specifications
+            q.sink_parquet(
+                task.destination_uri,
+                compression=&quot;zstd&quot;,
+                compression_level=3,
+                row_group_size=65_536,
+                engine=&quot;streaming&quot;
+            )
+
+            logger.info(f&quot;Task {task.partition_id} succeeded.&quot;)
+            return True
+
+        except Exception as e:
+            attempt += 1
+            logger.warning(
+                f&quot;Task {task.partition_id} failed on attempt {attempt}/{max_retries}. &quot;
+                f&quot;Error: {str(e)}. Retrying in {backoff}s...&quot;
+            )
+            time.sleep(backoff)
+            backoff *= 2.0
+
+    logger.error(f&quot;Task {task.partition_id} failed after {max_retries} attempts.&quot;)
+    return False
+
+def execute_concurrent_pipeline(tasks: List[IngestionTask], max_workers: int = 4) -&gt; None:
+    &quot;&quot;&quot;
+    Executes multiple ingestion tasks across bounded threads.
+    Limits thread pool size to prevent high thread contention.
+    &quot;&quot;&quot;
+    logger.info(f&quot;Starting batch runner with {len(tasks)} tasks over {max_workers} workers.&quot;)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map = {
+            executor.submit(_process_single_partition, task): task 
+            for task in tasks
+        }
+
+        failures = 0
+        for future in concurrent.futures.as_completed(future_map):
+            task = future_map[future]
+            try:
+                success = future.result()
+                if not success:
+                    failures += 1
+            except Exception as exc:
+                logger.critical(f&quot;Task {task.partition_id} crashed with unhandled exception: {exc}&quot;)
+                failures += 1
+
+    if failures &gt; 0:
+        raise RuntimeError(f&quot;Pipeline finished with {failures} failed task partitions.&quot;)
+    logger.info(&quot;Pipeline completed successfully with zero failures.&quot;)
+</code></pre>
+<hr />
+<h2>6. Spark-to-Polars/DuckDB Modernization Prompt Library</h2>
+<p>Use these system and user prompts with an LLM to reliably convert legacy PySpark code into production-grade Polars or DuckDB pipelines.</p>
+<h3>6.1 System Architecture Modernization Prompt</h3>
+<pre><code class="language-text">You are an expert Data Engineer specializing in modern high-performance columnar engines, specifically Polars and DuckDB.
+Your role is to translate bloated, expensive Apache Spark pipelines into ultra-fast, single-node or containerized execution pipelines using either DuckDB (for direct SQL/S3/Delta Lake aggregation) or Polars (for in-memory, complex vectorized transformation logic).
+
+### STRICT CODE CONVERSION RULES:
+1. NEVER emit pandas or use .apply(), .map_elements(), or iterate via Python rows/generators. Rely exclusively on native Polars vectorized expressions or DuckDB SQL functions.
+2. Replace Spark's broadcast joins with native Polars in-memory joins (`join()`) or DuckDB standard hash joins.
+3. Replace Spark `coalesce(1)` or `repartition()` with Polars `.rechunk()` or configured target sinks via `sink_parquet(row_group_size=...)` or DuckDB's `COPY ... (ROW_GROUP_SIZE ..., PER_THREAD_OUTPUT ...)`.
+4. Replace Spark's Window functions with Polars `.over()` partitions or DuckDB SQL `OVER (PARTITION BY ... ORDER BY ...)`.
+5. Ensure memory safety: If queries can spill to disk, specify DuckDB's `SET max_memory` / `SET temp_directory` or Polars lazy engine using `.sink_parquet(engine=&quot;streaming&quot;)`.
+6. Retain schema precision: explicitly cast numeric columns (e.g., using `pl.Int64`, `pl.Float64`) to prevent schema divergence downstream.
+</code></pre>
+<h3>6.2 Modernization Audit &amp; Code Migration Prompt</h3>
+<pre><code class="language-text">Review the following PySpark production pipeline and generate an equivalent implementation using Modern Polars (v1.x+) and DuckDB.
+
+Input PySpark Pipeline:
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, when, sum, row_number
+from pyspark.sql.window import Window
+
+spark = SparkSession.builder.appName(&quot;TelemetryCompaction&quot;).getOrCreate()
+
+df = spark.read.parquet(&quot;s3a://production-lake/telemetry_events/&quot;)
+
+filtered_df = df.filter(col(&quot;status&quot;) == &quot;SUCCESS&quot;).withColumn(
+    &quot;clean_payload&quot;, when(col(&quot;payload&quot;).isNull(), &quot;{}&quot;).otherwise(col(&quot;payload&quot;))
+)
+
+window_spec = Window.partitionBy(&quot;device_id&quot;).orderBy(col(&quot;timestamp&quot;).desc())
+ranked_df = filtered_df.withColumn(&quot;row_num&quot;, row_number().over(window_spec)).filter(col(&quot;row_num&quot;) == 1)
+
+aggregated_df = ranked_df.groupBy(&quot;region&quot;).agg(
+    sum(&quot;latency&quot;).alias(&quot;total_latency&quot;),
+    sum(&quot;cost&quot;).alias(&quot;total_operational_cost&quot;)
+)
+
+aggregated_df.write.mode(&quot;overwrite&quot;).partitionBy(&quot;region&quot;).parquet(&quot;s3a://production-lake/telemetry_metrics/&quot;)
+</code></pre>
+<p>Requirements for Output:
+1. Determine if Polars LazyFrames or DuckDB SQL is the better replacement engine (justify in 2 sentences based on memory and I/O efficiency).
+2. Provide a fully written, copy-pasteable script including all setup, environment variables, credentials handling, memory limits, and file writing.
+3. Optimize the Parquet output format with ZSTD compression and 128MB row group sizing.
+4. Include zero placeholders or arbitrary variable names.
+```</p>
+<hr />
+<h2>7. Operational Checklist: Production Parquet &amp; Memory Profiling</h2>
+<p>Before promoting any Polars or DuckDB script to production, verify every setting against this operational standard.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Vector</th>
+<th style="text-align: left;">Production Standard</th>
+<th style="text-align: left;">Audit Command / Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Row Group Size</strong></td>
+<td style="text-align: left;">Set between <strong>64,000 and 128,000 records</strong> (or ~64MB–128MB uncompressed). Small row groups degrade query scan speeds; large row groups inflate RAM during parallel chunk reads.</td>
+<td style="text-align: left;"><strong>DuckDB:</strong> <code>ROW_GROUP_SIZE 122880</code><br><strong>Polars:</strong> <code>sink_parquet(..., row_group_size=100_000)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compression</strong></td>
+<td style="text-align: left;">Standardize on <strong>Zstandard (<code>ZSTD</code>) Level 3</strong>. Snappy offers faster writes at the cost of higher storage expenses; Gzip is CPU-prohibitive.</td>
+<td style="text-align: left;"><strong>DuckDB:</strong> <code>COMPRESSION ZSTD</code><br><strong>Polars:</strong> <code>compression="zstd", compression_level=3</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Ceiling</strong></td>
+<td style="text-align: left;">Reserve at least <strong>25% of node RAM for the OS</strong> to prevent kernel kills.</td>
+<td style="text-align: left;"><strong>DuckDB:</strong> Set <code>max_memory</code> to <code>&lt;= 75%</code> total RAM.<br><strong>Polars:</strong> Bound threads using <code>POLARS_MAX_THREADS</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spill Directory</strong></td>
+<td style="text-align: left;">Mount an ephemeral SSD/NVMe volume to host memory spill operations. Avoid mounting intermediate scratch space over network block storage (e.g., EBS gp2/gp3).</td>
+<td style="text-align: left;"><strong>DuckDB:</strong> <code>SET temp_directory = '/mnt/fast_nvme/duck_spill';</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Vector Engine</strong></td>
+<td style="text-align: left;">Avoid Python row iteration (<code>.iter_rows()</code>, <code>.apply()</code>).</td>
+<td style="text-align: left;">Run your test script using <code>python -X faulthandler</code>. If the GIL dominates CPU usage, check for unvectorized Polars expressions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Schema Uniformity</strong></td>
+<td style="text-align: left;">Parquet column types must be verified before compaction.</td>
+<td style="text-align: left;">Use <code>pl.scan_parquet(..., schema=target_schema)</code> to prevent type coercion errors across heterogeneous chunk batches.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>8. End-to-End Production Script: The High-Throughput Aggregation Pipeline</h2>
+<p>This complete production script combines the patterns from this module into an automated pipeline. It initializes storage secrets, extracts partitioned data via DuckDB, transforms nested payloads via Polars LazyFrames, and uses the Polars streaming engine to write Parquet files to cloud storage.</p>
+<p>Save this script as <code>run_production_pipeline.py</code>:</p>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>"""
+Production Data Pipeline: Polars + DuckDB
+Executes S3 ingest, out-of-core transforms, and atomic target writing.
+"""</p>
+<p>import os
+import sys
+import logging
+import duckdb
+import polars as pl</p>
+<h1>1. Global Engine Setup</h1>
+<p>os.environ["POLARS_MAX_THREADS"] = "8"
+os.environ["POLARS_STREAMING_CHUNK_SIZE"] = "65536"</p>
+<p>logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [ETL] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger("production_pipeline")</p>
+<p>def run_pipeline() -&gt; None:
+    logger.info("Initializing high-throughput DuckDB-Polars pipeline.")</p>
+<pre><code># S3 and storage target configuration
+source_bucket = "s3://telemetry-ingress-records/raw"
+temp_local_staging = "/tmp/pipeline_staging/intermediate_output.parquet"
+final_output_dir = "/tmp/pipeline_staging/analytics_mart"
+
+os.makedirs("/tmp/pipeline_staging", exist_ok=True)
+os.makedirs("/tmp/duckdb_spill", exist_ok=True)
+
+# 2. DuckDB SQL Ingestion &amp; Vectorized Extraction
+logger.info("Step 1: DuckDB extraction and initial out-of-core processing...")
+duck_con = duckdb.connect(database=":memory:")
+duck_con.execute("SET max_memory = '12GB';")
+duck_con.execute("SET temp_directory = '/tmp/duckdb_spill';")
+duck_con.execute("SET preserve_insertion_order = false;")
+
+# S3 Access Configuration via DuckDB Secrets
+duck_con.execute("INSTALL httpfs; LOAD httpfs;")
+duck_con.execute("""
+CREATE SECRET s3_config (
+    TYPE S3,
+    REGION 'us-east-1',
+    USE_SSL true
+);
+""")
+
+# Filter and extract records to a staged Parquet file
+extract_sql = f"""
+COPY (
+    SELECT 
+        device_id,
+        user_id,
+        cast(latency_ms as DOUBLE) as latency_ms,
+        error_code,
+        payload_json,
+        strptime(event_time, '%Y-%m-%d %H:%M:%S') as event_timestamp
+    FROM read_parquet('{source_bucket}/*/*.parquet')
+    WHERE event_time &gt;= CURRENT_DATE - INTERVAL 7 DAY
+      AND device_id IS NOT NULL
+) TO '{temp_local_staging}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+"""
+
+# Mocking execution path if running in offline sandbox environment
+if os.environ.get("EXECUTE_OFFLINE", "0") == "1":
+    logger.warning("EXECUTE_OFFLINE=1 detected. Skipping S3 fetch; reading synthetic local data.")
+    duck_con.execute(f"""
+    COPY (
+        SELECT 
+            'device_' || (i % 1000)::VARCHAR as device_id,
+            'user_' || (i % 50000)::VARCHAR as user_id,
+            (random() * 450.0)::DOUBLE as latency_ms,
+            (CASE WHEN random() &gt; 0.95 THEN 500 ELSE 200 END)::INTEGER as error_code,
+            '{{"app": {{"version": "2.4.1"}}, "network": {{"carrier": "ATT"}}}}'
+</code></pre>
+</body>
+</html>
