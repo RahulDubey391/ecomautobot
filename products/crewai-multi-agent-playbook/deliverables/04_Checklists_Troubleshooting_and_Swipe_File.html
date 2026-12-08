@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The CrewAI Multi-Agent Automation Playbook: Autonomous Teams, Hierarchical Workflows & Custom Tooling</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Token Optimization, Guardrails &amp; Production Audit Rubrics</h1>
+<p>Deploying multi-agent architectures into production environments introduces failure modes unseen in single-prompt completions: recursive tool loops, manager delegation ping-pong, rapid token compounding, and cascading hallucinations. </p>
+<p>This guide covers operational checklists, defensive code implementations, fallback mechanics, and cost models to make your CrewAI deployments production-ready.</p>
+<hr />
+<h2>1. Pre-Flight Production Launch Checklist</h2>
+<p>Every crew deployed to an internet-facing API, event queue, or automated cron trigger must satisfy 100% of the following audit gates.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Gate ID</th>
+<th style="text-align: left;">Domain</th>
+<th style="text-align: left;">Audit Checkpoint</th>
+<th style="text-align: left;">Verification Method</th>
+<th style="text-align: left;">Hard Fail Criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>CFG-01</strong></td>
+<td style="text-align: left;">Architecture</td>
+<td style="text-align: left;">Explicit Process Control</td>
+<td style="text-align: left;">Inspect <code>Crew(process=...)</code> instantiation.</td>
+<td style="text-align: left;"><code>Process.hierarchical</code> configured without a designated <code>manager_llm</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>CFG-02</strong></td>
+<td style="text-align: left;">Execution</td>
+<td style="text-align: left;">Iteration Hard Caps</td>
+<td style="text-align: left;">Inspect <code>Agent(max_iter=...)</code> and <code>max_execution_time</code>.</td>
+<td style="text-align: left;">Any agent running with <code>max_iter &gt; 15</code> or <code>max_execution_time=None</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>CFG-03</strong></td>
+<td style="text-align: left;">Tooling</td>
+<td style="text-align: left;">Tool Return Sanitization</td>
+<td style="text-align: left;">Validate tool output schemas and truncation logic.</td>
+<td style="text-align: left;">Raw JSON payloads $&gt; 8,000$ characters injected into context.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>CFG-04</strong></td>
+<td style="text-align: left;">Tooling</td>
+<td style="text-align: left;">Error Handling Blocks</td>
+<td style="text-align: left;">Inspect <code>@tool</code> definitions for <code>try/except</code> captures.</td>
+<td style="text-align: left;">Unhandled exceptions bubble up and terminate the entire crew runtime.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MEM-01</strong></td>
+<td style="text-align: left;">Persistence</td>
+<td style="text-align: left;">Memory Eviction Strategy</td>
+<td style="text-align: left;">Inspect short-term/long-term storage adapters.</td>
+<td style="text-align: left;">SQLite used in multi-pod/containerized concurrent runtimes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-01</strong></td>
+<td style="text-align: left;">Secrets</td>
+<td style="text-align: left;">Zero Raw Keys in Agent Context</td>
+<td style="text-align: left;">Run regex scan across prompts, task descriptions, and tools.</td>
+<td style="text-align: left;">Plaintext credentials, JWTs, or database URIs present in system text.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RES-01</strong></td>
+<td style="text-align: left;">Reliability</td>
+<td style="text-align: left;">Multi-Provider Failover</td>
+<td style="text-align: left;">Inspect LLM initialization and provider fallbacks.</td>
+<td style="text-align: left;">Single model endpoint without a cross-provider fallback route.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MON-01</strong></td>
+<td style="text-align: left;">Observability</td>
+<td style="text-align: left;">Distributed Step Tracing</td>
+<td style="text-align: left;">Check OpenTelemetry/Langfuse/AgentOps instrumentation.</td>
+<td style="text-align: left;">Execution completes without granular span IDs for sub-agent tool calls.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Infinite-Loop Mitigation &amp; Execution Circuit Breakers</h2>
+<p>In hierarchical or multi-agent configurations, agents often enter cyclical traps: Agent A returns incomplete data, Agent B asks Agent A to clarify, and the cycle repeats until context exhaust or rate limits hit.</p>
+<h3>Root Causes</h3>
+<ol>
+<li><strong>Tool Output Indecision:</strong> The tool returns an ambiguous error string (e.g., <code>"Record not found"</code>), leading the agent to retry with the same parameters.</li>
+<li><strong>Ping-Pong Delegation:</strong> A Manager agent repeatedly delegates sub-tasks back and forth between two agents without synthesizing partial returns.</li>
+<li><strong>Refusal to Terminate:</strong> The agent's <code>Thought</code> block determines the criteria are unsatisfied, repeating the action step indefinitely.</li>
+</ol>
+<h3>Production Implementation: The Circuit-Breaker Callback Pattern</h3>
+<p>This production wrapper monitors execution loops in real-time using CrewAI's <code>step_callback</code>. If an agent invokes the same tool with identical inputs 3 times, or reaches an anomalous step count, it forces task termination.</p>
+<pre><code class="language-python">import hashlib
+import json
+import logging
+from typing import Any, Dict
+from crewai.agents.parser import AgentAction, AgentFinish
+
+logger = logging.getLogger(&quot;crewai.guardrails&quot;)
+
+class CrewExecutionCircuitBreaker:
+    def __init__(self, max_identical_calls: int = 3, max_total_steps: int = 12):
+        self.max_identical_calls = max_identical_calls
+        self.max_total_steps = max_total_steps
+        self.tool_call_history: Dict[str, list] = {}
+        self.agent_step_counts: Dict[str, int] = {}
+
+    def _generate_call_signature(self, tool_name: str, tool_input: Any) -&gt; str:
+        &quot;&quot;&quot;Serializes tool calls to create deterministic state hashes.&quot;&quot;&quot;
+        try:
+            if isinstance(tool_input, dict):
+                normalized = json.dumps(tool_input, sort_keys=True)
+            else:
+                normalized = str(tool_input).strip()
+        except Exception:
+            normalized = str(tool_input)
+
+        return hashlib.sha256(f&quot;{tool_name}:{normalized}&quot;.encode()).hexdigest()
+
+    def step_callback(self, step_output: Any) -&gt; None:
+        &quot;&quot;&quot;
+        Intercepts step outputs from agents before next LLM cycle.
+        Compatible with CrewAI step_callback signatures.
+        &quot;&quot;&quot;
+        if isinstance(step_output, AgentFinish):
+            return
+
+        if not isinstance(step_output, AgentAction):
+            return
+
+        tool_name = step_output.tool
+        tool_input = step_output.tool_input
+        # CrewAI injects agent identity in tracing context
+        agent_name = getattr(step_output, &quot;agent&quot;, &quot;default_agent&quot;)
+
+        # Step count tracking
+        self.agent_step_counts[agent_name] = self.agent_step_counts.get(agent_name, 0) + 1
+        if self.agent_step_counts[agent_name] &gt; self.max_total_steps:
+            logger.error(
+                f&quot;[CIRCUIT_BREAKER] Agent '{agent_name}' breached step threshold: &quot;
+                f&quot;{self.agent_step_counts[agent_name]}/{self.max_total_steps} steps.&quot;
+            )
+            raise SystemExit(f&quot;Execution terminated: Hard step limit hit by agent '{agent_name}'.&quot;)
+
+        # Loop detection logic
+        sig = self._generate_call_signature(tool_name, tool_input)
+        history = self.tool_call_history.setdefault(agent_name, [])
+        history.append(sig)
+
+        # Count consecutive identical calls
+        consecutive_matches = 0
+        for entry in reversed(history):
+            if entry == sig:
+                consecutive_matches += 1
+            else:
+                break
+
+        if consecutive_matches &gt;= self.max_identical_calls:
+            logger.critical(
+                f&quot;[CIRCUIT_BREAKER] Infinite Loop Detected! Agent '{agent_name}' triggered &quot;
+                f&quot;tool '{tool_name}' {consecutive_matches} times with identical inputs.&quot;
+            )
+            raise RuntimeError(
+                f&quot;Halting Agent '{agent_name}': Repeated execution of {tool_name} with args: {tool_input}&quot;
+            )
+</code></pre>
+<h3>Crew Configuration with Guardrails</h3>
+<pre><code class="language-python">import os
+from crewai import Agent, Crew, Process, Task
+from langchain_openai import ChatOpenAI
+
+circuit_breaker = CrewExecutionCircuitBreaker(max_identical_calls=3, max_total_steps=10)
+
+researcher = Agent(
+    role=&quot;Systems Telemetry Analyst&quot;,
+    goal=&quot;Extract and normalize performance metrics from cluster logs.&quot;,
+    backstory=&quot;You parse dense infrastructure logs with zero tolerance for repetition.&quot;,
+    max_iter=8,  # Hard ceiling on agent iterations
+    max_execution_time=120,  # 2-minute hard wall-clock timeout
+    verbose=True,
+    step_callback=circuit_breaker.step_callback,
+    llm=ChatOpenAI(model=&quot;gpt-4o&quot;, temperature=0.0)
+)
+
+telemetry_task = Task(
+    description=&quot;Analyze the provided cluster logs for memory leak anomalies. Do not guess.&quot;,
+    expected_output=&quot;A structured list of nodes exceeding 85% memory utilization.&quot;,
+    agent=researcher
+)
+
+production_crew = Crew(
+    agents=[researcher],
+    tasks=[telemetry_task],
+    process=Process.sequential,
+    max_rpm=30  # Strict rate-limiting at the crew level
+)
+</code></pre>
+<hr />
+<h2>3. Hallucination Detection &amp; Output Validation Rubrics</h2>
+<p>Unstructured outputs cause unrecoverable errors in downstream ingestion pipelines. Production agents must use schema validation backed by a secondary verification rubric.</p>
+<pre><code>+-------------------+       +--------------------+       +----------------------+
+|  Specialist Agent | ----&gt; |  Pydantic Schema   | ----&gt; |  Secondary Critic    |
+|  (Initial Output) |       |  (Type &amp; Range)    |       |  (Fact Verification) |
++-------------------+       +--------------------+       +----------------------+
+                                     |                              |
+                                (Validation                    (Assertion
+                                  Failure)                      Failure)
+                                     v                              v
+                            +-----------------+            +------------------+
+                            | Self-Correction |            | Escalate / Flag  |
+                            | Execution Loop  |            |   to Telemetry   |
+                            +-----------------+            +------------------+
+</code></pre>
+<h3>Deterministic Output Structure via Pydantic</h3>
+<pre><code class="language-python">from typing import List, Literal
+from pydantic import BaseModel, Field, field_validator
+
+class SecurityIncidentReport(BaseModel):
+    incident_id: str = Field(..., regex=r&quot;^SEC-\d{4}-[A-Z]{3}$&quot;)
+    severity: Literal[&quot;LOW&quot;, &quot;MEDIUM&quot;, &quot;HIGH&quot;, &quot;CRITICAL&quot;]
+    affected_hosts: List[str] = Field(..., min_items=1)
+    confidence_score: float = Field(..., ge=0.0, le=1.0)
+    root_cause_summary: str = Field(..., min_length=20, max_length=500)
+    remediation_applied: bool
+
+    @field_validator(&quot;root_cause_summary&quot;)
+    def reject_generic_explanations(cls, value: str) -&gt; str:
+        prohibited_phrases = [&quot;unknown&quot;, &quot;could not determine&quot;, &quot;as an ai&quot;, &quot;various issues&quot;]
+        if any(phrase in value.lower() for phrase in prohibited_phrases):
+            raise ValueError(f&quot;Non-deterministic or uninformative summary detected: '{value}'&quot;)
+        return value
+</code></pre>
+<h3>The Double-Check Verification Critic System Prompt</h3>
+<p>To catch hallucinations that conform to schema syntax but contain factually fabricated data, route the output through a dedicated verifier task.</p>
+<pre><code class="language-markdown">You are the Lead Verification Auditor. Your role is adversarial validation.
+
+TASK:
+Examine the PRIMARY_AGENT_OUTPUT against the RAW_CONTEXT_DATA provided. 
+Identify any claims, variables, metrics, or hostnames that cannot be proven directly from the context.
+
+EVALUATION RUBRIC:
+1. Grounding Assertion: Every metric quoted must match the exact numerical value in RAW_CONTEXT_DATA.
+2. Null State Integrity: If RAW_CONTEXT_DATA omits information, confirm the primary agent didn't infer it.
+3. Logical Consistency: Ensure remediation actions align directly with the diagnosed failure mode.
+
+INPUT DATA:
+RAW_CONTEXT_DATA:
+{raw_context}
+
+PRIMARY_AGENT_OUTPUT:
+{primary_output}
+
+OUTPUT REQUIREMENT:
+Emit a valid JSON object matching this specification:
+{
+  &quot;is_grounded&quot;: true/false,
+  &quot;discrepancies&quot;: [&quot;list of hallucinations or unsupported assumptions&quot;],
+  &quot;corrected_output&quot;: &quot;Fully corrected payload or null if perfectly grounded&quot;
+}
+</code></pre>
+<h3>Production Implementation with Output Validation</h3>
+<pre><code class="language-python">from crewai import Agent, Crew, Process, Task
+from langchain_openai import ChatOpenAI
+
+auditor_agent = Agent(
+    role=&quot;Quality Assurance Auditor&quot;,
+    goal=&quot;Verify data fidelity with absolute strictness.&quot;,
+    backstory=&quot;You are a meticulous auditor who rejects any ungrounded claim.&quot;,
+    llm=ChatOpenAI(model=&quot;gpt-4o&quot;, temperature=0.0)
+)
+
+extraction_task = Task(
+    description=&quot;Extract the system incident telemetry from the logs.&quot;,
+    expected_output=&quot;Validated security incident model.&quot;,
+    output_pydantic=SecurityIncidentReport,
+    agent=researcher
+)
+
+audit_task = Task(
+    description=&quot;Audit the extraction output for factual hallucinations using the context data.&quot;,
+    expected_output=&quot;Audit confirmation JSON indicating factual grounding.&quot;,
+    agent=auditor_agent,
+    context=[extraction_task]  # Ingests previous task output directly
+)
+</code></pre>
+<hr />
+<h2>4. Resilient Fallbacks, Rate Limiting &amp; Multi-Provider Routing</h2>
+<p>Agent workflows generate bursts of concurrent requests. Standard API quotas can easily be exhausted during a multi-turn planning run.</p>
+<h3>Complete Fallback Configuration</h3>
+<p>Use LangChain’s <code>.with_fallbacks()</code> directly with CrewAI agents to ensure that when your primary LLM throws a 429 (Rate Limit) or 503 (Overloaded), execution fails over cleanly to a secondary cloud provider.</p>
+<pre><code class="language-python">import os
+from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
+
+# Primary Model: High Capability (OpenAI)
+primary_llm = ChatOpenAI(
+    model=&quot;gpt-4o&quot;,
+    temperature=0.0,
+    api_key=os.getenv(&quot;OPENAI_API_KEY&quot;),
+    max_retries=1  # Fast-fail over to the backup
+)
+
+# Secondary Model: High Capability Alternative (Anthropic)
+fallback_llm_anthropic = ChatAnthropic(
+    model=&quot;claude-3-5-sonnet-20241022&quot;,
+    temperature=0.0,
+    api_key=os.getenv(&quot;ANTHROPIC_API_KEY&quot;),
+    max_retries=2
+)
+
+# Tertiary Model: Ultra-Low Latency / High RPM Backup (Groq Llama-3.3-70B)
+fallback_llm_groq = ChatGroq(
+    model=&quot;llama-3.3-70b-versatile&quot;,
+    temperature=0.0,
+    api_key=os.getenv(&quot;GROQ_API_KEY&quot;)
+)
+
+# Bind the dynamic failover chain
+resilient_llm = primary_llm.with_fallbacks([fallback_llm_anthropic, fallback_llm_groq])
+</code></pre>
+<h3>Resilient Production Tool Decorator (Exponential Backoff + Jitter)</h3>
+<p>Wrap all network-bound, disk-bound, or database tools in a defensive retry wrapper before passing them to CrewAI agents.</p>
+<pre><code class="language-python">import random
+import time
+from functools import wraps
+from crewai.tools import tool
+
+def resilient_tool(max_retries: int = 3, base_delay: float = 1.0, max_delay: float = 10.0):
+    &quot;&quot;&quot;Decorator ensuring tools survive transient network flakes and remote rate limits.&quot;&quot;&quot;
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            retries = 0
+            while retries &lt; max_retries:
+                try:
+                    return func(*args, **kwargs)
+                except Exception as exc:
+                    retries += 1
+                    if retries &gt;= max_retries:
+                        # Log error and return clean string so the agent can adapt
+                        return f&quot;Tool Execution Permanent Failure: {str(exc)}. Do not retry with the same input.&quot;
+
+                    # Full jitter backoff formula
+                    delay = min(max_delay, base_delay * (2 ** (retries - 1)))
+                    jitter = random.uniform(0, delay * 0.1)
+                    total_sleep = delay + jitter
+
+                    time.sleep(total_sleep)
+            return &quot;Unexpected end of retry loop.&quot;
+        return wrapper
+    return decorator
+
+@tool(&quot;Query ElasticSearch Logs&quot;)
+@resilient_tool(max_retries=3, base_delay=1.5)
+def query_elasticsearch(query: str) -&gt; str:
+    &quot;&quot;&quot;Executes a search query against the operational telemetry database.&quot;&quot;&quot;
+    # Simulation of network call
+    if &quot;network_error&quot; in query:
+        raise ConnectionResetError(&quot;Remote ES host closed connection unexpectedly.&quot;)
+    return f&quot;Logs matching '{query}': [2026-03-31T12:00:00Z] Status=200 OK.&quot;
+</code></pre>
+<hr />
+<h2>5. Multi-Agent Cost &amp; Token Optimization Formulas</h2>
+<p>Multi-agent token consumption scales non-linearly. The context accumulates with every round trip, task delegation, and tool observation.</p>
+<pre><code>Token Compounding Trajectory:
+
+Tokens
+  ^                                                     / [Hierarchical + Tools]
+  |                                                    /
+  |                                            . - - *
+  |                                      . - '      /
+  |                                . - '           /
+  |                          . - '                /  &lt;-- Memory Injection Window
+  |                    . - '                     /
+  |              . - '                          /   
+  |        . - '                               /    
+  |  . - '                                    /     
+  +------------------------------------------+-------------------------------&gt;
+  Step 1       Step 2       Step 3         Step 4       Step 5         Steps
+</code></pre>
+<h3>The Multi-Agent Cost Formula</h3>
+<p>For an execution with $N$ agents executing $T$ total tasks, cost calculations must account for the accumulation of previous tool returns within the active context window:</p>
+<p>$$\text{Total Cost} = \sum_{k=1}^{S} \left[ C_{in} \cdot \left( I_{base} + \sum_{j=1}^{k-1} (O_{tool, j} + O_{agent, j}) \right) + C_{out} \cdot O_{k} \right]$$</p>
+<p>Where:
+* $S$: Total execution steps across all agents (typically $S \approx T \times 2.5$).
+* $I_{base}$: Static prompt context (System Prompt, Agent Backstory, Roles, Schema definitions).
+* $O_{tool, j}$: Token volume returned by a tool at step $j$.
+* $O_{agent, j}$: Token volume output by the LLM reasoning process at step $j$.
+* $C_{in}, C_{out}$: Cost per input/output token for the target model.</p>
+<h3>Worked Production Example</h3>
+<ul>
+<li><strong>Agent Backstories &amp; Task Prompts ($I_{base}$):</strong> $1,200 \text{ tokens}$</li>
+<li><strong>Average Tool Return ($O_{tool}$):</strong> $800 \text{ tokens}$</li>
+<li><strong>Average Agent Output per Step ($O_{agent}$):</strong> $250 \text{ tokens}$</li>
+<li><strong>Steps ($S$):</strong> 6 steps (2 agents, 3 actions each)</li>
+<li><strong>Pricing (GPT-4o standard):</strong> $\$2.50 / 1\text{M input}$, $\$10.00 / 1\text{M output}$</li>
+</ul>
+<p>$$\begin{aligned}
+\text{Step 1 Input} &amp;= 1200 \
+\text{Step 2 Input} &amp;= 1200 + (800 + 250) = 2250 \
+\text{Step 3 Input} &amp;= 2250 + 1050 = 3300 \
+\text{Step 4 Input} &amp;= 3300 + 1050 = 4350 \
+\text{Step 5 Input} &amp;= 4350 + 1050 = 5400 \
+\text{Step 6 Input} &amp;= 5400 + 1050 = 6450 \
+\mathbf{\text{Total Input Tokens}} &amp;= \mathbf{22,950 \text{ tokens}} \quad (\$0.0573) \
+\mathbf{\text{Total Output Tokens}} &amp;= 6 \times 250 = \mathbf{1,500 \text{ tokens}} \quad (\$0.0150) \
+\mathbf{\text{Single Execution Cost}} &amp;= \mathbf{\$0.0723}
+\end{aligned}$$</p>
+<p><em>At $10,000 \text{ executions/month}$, baseline execution runs at <strong>$723.00/month</strong>.</em></p>
+<h3>Token Reduction Levers</h3>
+<p>To scale efficiently, apply these reduction tactics:</p>
+<ol>
+<li><strong>Context Slicing (Immediate 40% Input Token Drop):</strong> Never return unparsed JSON from tools. Use a parser to extract only target fields before returning data to the agent.</li>
+<li><strong>Short-Term Memory Scoping:</strong> Set <code>memory=False</code> on task-specific workers that do not require multi-turn context, re-enabling it only at the manager synthesis level.</li>
+<li><strong>Structured Truncation:</strong> Enforce a hard ceiling on tool return strings via an environment-wide interceptor:</li>
+</ol>
+<pre><code class="language-python">def sanitize_tool_response(raw_output: str, max_chars: int = 1500) -&gt; str:
+    &quot;&quot;&quot;Clamps tool output to protect input context limits.&quot;&quot;&quot;
+    if len(raw_output) &lt;= max_chars:
+        return raw_output
+
+    truncated = raw_output[:max_chars]
+    return f&quot;{truncated}\n...[WARNING: Output truncated: {len(raw_output) - max_chars} characters omitted.]&quot;
+</code></pre>
+<hr />
+<h2>6. The Production Swipe File</h2>
+<h3>Swipe Template 1: The Deterministic Specialist</h3>
+<p>Use this pattern for individual contributor agents performing parsing, extraction, or code generation without dynamic delegation.</p>
+<pre><code class="language-python">from crewai import Agent
+
+deterministic_specialist = Agent(
+    role=&quot;Structured Telemetry Extractor&quot;,
+    goal=&quot;Extract target server metrics precisely matching the schema without commentary.&quot;,
+    backstory=(
+        &quot;You are an automated extraction processor. You parse data directly. &quot;
+        &quot;You do not engage in conversation, summarize context, or supply advice. &quot;
+        &quot;You output only the data required by the task schema.&quot;
+    ),
+    memory=False,  # Eliminates previous conversational baggage
+    max_iter=3,    # Zero room for infinite exploration
+    max_execution_time=30,
+    allow_delegation=False,  # Stops agents from wasting context delegating sideways
+    verbose=False
+)
+</code></pre>
+<h3>Swipe Template 2: The Hierarchical Manager Controller</h3>
+<p>Use this configuration to prevent manager agents from continuously spinning off unnecessary delegation branches.</p>
+<pre><code class="language-python">from crewai import Agent
+
+manager_controller = Agent(
+    role=&quot;Incident Response Coordinator&quot;,
+    goal=&quot;Synthesize reports from sub-agents to resolve the primary incident.&quot;,
+    backstory=(
+        &quot;You manage a team of technical specialists. You only delegate tasks &quot;
+        &quot;that require distinct tool access not available to you. &quot;
+        &quot;Once every specialist completes their assigned task, you must aggregate &quot;
+        &quot;their outputs and terminate the run immediately by providing the final answer. &quot;
+        &quot;Never re-delegate a completed task.&quot;
+    ),
+    memory=True,
+    max_iter=5,
+    allow_delegation=True
+)
+</code></pre>
+<hr />
+<h2>7. Complete Reference Architecture: <code>resilient_crew_runner.py</code></h2>
+<p>This self-contained, production-grade script wires together circuit breakers, fallbacks, structured Pydantic outputs, and token controls.</p>
+<pre><code class="language-python">import os
+import sys
+import json
+import logging
+from typing import List
+from pydantic import BaseModel, Field
+from crewai import Agent, Crew, Process, Task
+from crewai.tools import tool
+from langchain_openai import ChatOpenAI
+from langchain_anthropic import ChatAnthropic
+
+# 1. Setup Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(&quot;production_runner&quot;)
+
+# 2. Schema Definitions
+class ComponentHealth(BaseModel):
+    name: str = Field(..., description=&quot;Service or database identifier&quot;)
+    status: str = Field(..., description=&quot;UP, DEGRADED, or DOWN&quot;)
+    latency_ms: float = Field(..., ge=0.0, description=&quot;Observed round-trip latency&quot;)
+
+class ProductionStatusReport(BaseModel):
+    overall_status: str = Field(..., description=&quot;HEALTHY, WARNING, CRITICAL&quot;)
+    components: List[ComponentHealth] = Field(..., min_items=1)
+    action_required: bool = Field(..., description=&quot;Whether manual intervention is necessary&quot;)
+
+# 3. Defensive Custom Tools
+@tool(&quot;Fetch Cluster Infrastructure Health&quot;)
+def fetch_cluster_health(cluster_id: str) -&gt; str:
+    &quot;&quot;&quot;Queries cluster orchestrator API for active node state.&quot;&quot;&quot;
+    logger.info(f&quot;Executing cluster health lookup for: {cluster_id}&quot;)
+    # Deterministic simulation of payload
+    metrics = [
+        {&quot;name&quot;: &quot;auth-service&quot;, &quot;status&quot;: &quot;UP&quot;, &quot;latency_ms&quot;: 42.1},
+        {&quot;name&quot;: &quot;payment-gateway&quot;, &quot;status&quot;: &quot;DEGRADED&quot;, &quot;latency_ms&quot;: 845.3},
+        {&quot;name&quot;: &quot;primary-postgres&quot;, &quot;status&quot;: &quot;UP&quot;, &quot;latency_ms&quot;: 1.2}
+    ]
+    return json.dumps(metrics)
+
+# 4. Resilient LLM Setup with Direct Fallbacks
+primary_llm = ChatOpenAI(
+    model=&quot;gpt-4o&quot;,
+    temperature=0.0,
+    api_key=os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;mock-key-for-validation&quot;),
+    max_retries=1
+)
+
+fallback_llm = ChatAnthropic(
+    model=&quot;claude-3-5-sonnet-20241022&quot;,
+    temperature=0.0,
+    api_key=os.getenv(&quot;ANTHROPIC_API_KEY&quot;, &quot;mock-key-for-validation&quot;),
+    max_retries=2
+)
+
+fault_tolerant_llm = primary_llm.with_fallbacks([fallback_llm])
+
+# 5. Production Agent Definitions
+sre_agent = Agent(
+    role=&quot;Site Reliability Engineer&quot;,
+    goal=&quot;Extract, analyze, and format cluster availability telemetry.&quot;,
+    backstory=(
+        &quot;You parse telemetry from enterprise infrastructure clusters. &quot;
+        &quot;You output strictly grounded analyses without assumptions.&quot;
+    ),
+    tools=[fetch_cluster_health],
+    llm=fault_tolerant_llm,
+    max_iter=4,
+    max_execution_time=60,
+    allow_delegation=False,
+    memory=False,
+    verbose=True
+)
+
+# 6. Task Definition with Pydantic Enforcement
+telemetry_assessment_task = Task(
+    description=(
+        &quot;Query the cluster infrastructure health for cluster ID: 'us-east-prod-01'. &quot;
+        &quot;Parse the latency and status flags into the target schema. &quot;
+        &quot;Flag action_required as true if any service has latency &gt; 500ms or status != 'UP'.&quot;
+    ),
+    expected_output=&quot;A correctly formatted ProductionStatusReport Pydantic object.&quot;,
+    output_pydantic=ProductionStatusReport,
+    agent=sre_agent
+)
+
+# 7. Execution Orchestrator
+def run_resilient_pipeline() -&gt; ProductionStatusReport:
+    crew = Crew(
+        agents=[sre_agent],
+        tasks=[telemetry_assessment_task],
+        process=Process.sequential,
+        max_rpm=20,
+        verbose=True
+    )
+
+    logger.info(&quot;Initializing resilient crew execution loop...&quot;)
+    result = crew.kickoff()
+    logger.info(&quot;Crew execution finalized successfully.&quot;)
+
+    return result
+
+if __name__ == &quot;__main__&quot;:
+    # Test execution check
+    if os.getenv(&quot;OPENAI_API_KEY&quot;):
+        output = run_resilient_pipeline()
+        print(f&quot;\nFinal Schema Output:\n{output.pydantic.model_dump_json(indent=2)}&quot;)
+    else:
+        print(&quot;API keys not set. Export OPENAI_API_KEY to execute runner directly.&quot;)
+</code></pre>
+<hr />
+<h2>8. Post-Mortem Debugging Runbook</h2>
+<p>When an agent fails in production, follow this protocol to isolate the issue:</p>
+<pre><code>                  +---------------------------+
+                  | Agent Failure Detected    |
+                  +---------------------------+
+                                |
+                 Is there a Tool Call Loop?
+                                |
+               +----------------+----------------+
+               | YES                             | NO
+               v                                 v
+   [Loop Breaker Triggered]          Did it fail JSON Validation?
+   - Check tool error output         - Check raw output vs Pydantic
+   - Lower Agent max_iter            - Add Field descriptions
+   - Enforce regex parameter         - Check context truncation
+     validation                      
+                                                 |
+                                 +---------------+---------------+
+                                 | YES                           | NO
+                                 v                               v
+                     [Schema Validation Error]     [HTTP 429/500 Provider Outage]
+                     - Add regex constraints       - Verify with_fallbacks chain
+                     - Enable Double-Check Critic  - Check exponential backoff
+                     - Lower LLM temperature to 0   - Verify tool network wrapper
+</code></pre>
+<h3>Production Troubleshooting Steps</h3>
+<ol>
+<li><strong>Tool Cycling:</strong> If the agent triggers <code>RuntimeError: Halting Agent...</code>, verify whether the target tool returned an unparsed error string. Ensure the tool returns actionable diagnostics (e.g., <code>"Error: Missing user_id. Required format: UUID4"</code>), rather than generic messages like <code>"Failed"</code>.</li>
+<li><strong>Context Window Breaches:</strong> If the execution fails with context length errors, insert a string-truncation hook (<code>sanitize_tool_response</code>) on external tool returns, and set <code>memory=False</code> on stateless pipeline workers.</li>
+<li><strong>Invalid JSON / Structural Rejection:</strong> If <code>output_pydantic</code> raises an unhandled <code>ValidationError</code>, add field descriptions directly to your Pydantic model (<code>Field(..., description="...")</code>). These descriptions are automatically parsed by CrewAI to construct the agent's schema generation prompt.</li>
+</ol>
+</body>
+</html>
