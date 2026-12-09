@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Flink & Streaming Lakehouse Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<h2>1. Exhaustive Backpressure Debugging Playbook</h2>
+<p>Backpressure in Apache Flink occurs when downstream operators cannot process incoming records at the rate upstream operators produce them. Because Flink uses a credit-based flow control mechanism at the Netty transport layer, backpressure propagates upstream until it reaches the ingest sources (e.g., Kafka, Pulsar), slowing down consumer read rates.</p>
+<h3>1.1 The 4-Step Triage Sequence</h3>
+<pre><code>[Step 1: Locate Bottleneck] ──&gt; [Step 2: Inspect Buffers] ──&gt; [Step 3: Thread Dump Profile] ──&gt; [Step 4: Subsystem Isolation]
+       │                                 │                                    │                                  │
+Identify furthest               Verify OutPoolUsage ≈ 1.0            Isolate thread state:              Differentiate:
+downstream task with            and InPoolUsage ≈ 1.0 on             - TIMED_WAITING (RocksDB)          - CPU Saturation
+Backpressure Ratio &gt; 0.5        source; High InPoolUsage             - BLOCKED (Locks)                  - I/O / Lakehouse Latency
+and low downstream pressure.    on consumer.                         - RUNNABLE (CPU Spin)              - GC Pauses
+</code></pre>
+<h4>Step 1: Identify the Root-Cause Task (Locate the Victim vs. Perpetrator)</h4>
+<ol>
+<li>Navigate to the Flink Web UI &gt; <strong>Job Graph</strong>.</li>
+<li>Select the <strong>BackPressure</strong> tab. Flink calculates the backpressure ratio as:
+   $$\text{BackPressure Ratio} = \frac{\text{Time task thread was blocked on buffer requests}}{\text{Total sampling duration}}$$</li>
+<li>Find the operator pipeline segment where backpressure transitions from high to low:</li>
+<li><strong>Upstream Operator</strong>: Backpressure Ratio $\ge 0.5$ (OK/Red).</li>
+<li><strong>Downstream Operator</strong>: Backpressure Ratio $&lt; 0.1$ (Green/Normal), but its <strong>Busy Time Ratio</strong> ($\text{ms/s}$) is $\ge 0.8$ ($80\%$).</li>
+<li><em>Rule:</em> The true bottleneck is <strong>the first operator downstream</strong> that has a low backpressure ratio but a high busy ratio or is stalled on external I/O.</li>
+</ol>
+<h4>Step 2: Metric Buffer Verification</h4>
+<p>Query the low-level Netty metrics for the suspected subtasks:
+- <code>numBuffersOutLocalChannel</code>: Number of buffers occupied for local TaskManager exchanges.
+- <code>numBuffersOutRemoteChannel</code>: Number of buffers occupied for cross-TaskManager Netty transfers.
+- <code>outPoolUsage</code>: Ratio of allocated output buffers to total available output buffers.
+- <code>inPoolUsage</code>: Ratio of allocated input buffers to total available input buffers.</p>
+<p><em>Diagnosis Signature:</em>
+- If <code>inPoolUsage &gt; 0.9</code> and <code>outPoolUsage &gt; 0.9</code> across all tasks in an edge: Downstream consumer is the bottleneck.
+- If <code>inPoolUsage &lt; 0.2</code> and <code>outPoolUsage &gt; 0.9</code> at the source task: The network layer (Netty serialization or TCP window) is the bottleneck.
+- If <code>inPoolUsage &lt; 0.1</code> and <code>outPoolUsage &lt; 0.1</code>, but operator throughput is low: Task thread is blocked inside user code, garbage collection, or external synchronous I/O.</p>
+<h4>Step 3: On-Demand Profiling and Thread Dumps</h4>
+<p>Execute an on-demand thread dump directly via the Flink Web UI or CLI:</p>
+<pre><code class="language-bash"># Capture 3 thread dumps at 5-second intervals via TaskManager Pod
+kubectl exec -it flink-taskmanager-1-2 -n streaming-lakehouse -- \
+  jstack -l &lt;PID&gt; &gt; /tmp/tm_dump_$(date +%s).txt
+</code></pre>
+<p>Scan the dumps for the TaskManager processing thread pattern: <code>Legacy Source Thread - &lt;TaskName&gt;</code> or <code>&lt;OperatorName&gt; (X/Y)</code>.
+- If blocked in <code>org.rocksdb.RocksDB.get()</code> or <code>put()</code>: RocksDB block cache churn or compaction stalls.
+- If blocked in <code>org.apache.iceberg.flink.sink.IcebergFilesCommitter</code>: Lakehouse catalog commit contention.
+- If blocked in <code>org.apache.hadoop.fs.s3a.S3AFileSystem</code>: Object store throttling (HTTP 503 Slow Down).
+- If state is <code>RUNNABLE</code> inside user classes: Heavy serialization, regex compilation, or complex processing logic.</p>
+<h4>Step 4: System Subsystem Isolation</h4>
+<p>Run the following matrix to identify hardware and system-level resource exhaustion:</p>
+<pre><code class="language-bash"># 1. Check for CPU throttling inside container cgroups
+cat /sys/fs/cgroup/cpu/cpu.stat
+
+# 2. Check I/O wait times and disk throughput on local NVMe / RocksDB mounts
+iostat -xz 1 10
+
+# 3. Check for major GC events and JVM pause times
+jstat -gcutil &lt;PID&gt; 1000 10
+</code></pre>
+<hr />
+<h3>1.2 Root-Cause Action Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Symptoms &amp; Metrics</th>
+<th style="text-align: left;">Metric Thresholds</th>
+<th style="text-align: left;">Underlying Root Cause</th>
+<th style="text-align: left;">Direct Remediation Step</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>busyTimeMsPerSecond</code> &gt; 900, <code>backPressuredTimeMsPerSecond</code> &lt; 100 on Sink Operator; Iceberg Sink subtask backpressuring upstream joins.</td>
+<td style="text-align: left;">- <code>IcebergFilesCommitter.lastCommitDurationMs</code> &gt; 15000<br>- InPoolUsage &gt; 0.9</td>
+<td style="text-align: left;">Manifest file merge contention or object storage metadata latency during catalog commits.</td>
+<td style="text-align: left;">1. Enable manifest caching: <code>write.format.default=parquet</code><br>2. Set <code>commit.manifest.target-size-bytes=268435456</code><br>3. Switch Iceberg catalog to Nessie, REST, or Glue with exponential backoff.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>busyTimeMsPerSecond</code> &lt; 100, <code>backPressuredTimeMsPerSecond</code> &gt; 800 on Map/FlatMap; Low CPU consumption on TaskManager.</td>
+<td style="text-align: left;">- <code>outPoolUsage</code> &gt; 0.95<br>- <code>inPoolUsage</code> &lt; 0.05 on downstream TaskManager</td>
+<td style="text-align: left;">Network saturation or cross-AZ network latency between TaskManagers.</td>
+<td style="text-align: left;">1. Colocate TaskManagers in the same Availability Zone.<br>2. Increase <code>taskmanager.network.memory.fraction</code> from <code>0.1</code> to <code>0.2</code>.<br>3. Enable adaptive batching: <code>execution.batch-shuffle-mode=ALL_EXCHANGES</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>busyTimeMsPerSecond</code> &gt; 850, high JVM CPU usage; High GC overhead.</td>
+<td style="text-align: left;">- <code>Status.JVM.GarbageCollector.G1_Old_Generation.Time</code> delta &gt; 1000ms/min<br>- <code>jvm.memory.heap.used</code> &gt; 90%</td>
+<td style="text-align: left;">JVM GC pause cycles freezing task threads; state spilling or high allocation rate in user UDFs.</td>
+<td style="text-align: left;">1. Migrate user state from heap to <code>EmbeddedRocksDBStateBackend</code>.<br>2. Set <code>-XX:InitiatingHeapOccupancyPercent=45</code> and <code>-XX:G1ReservePercent=15</code>.<br>3. Eliminate dynamic object instantiation in <code>processElement()</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;">Task thread alternating between <code>RUNNABLE</code> and <code>TIMED_WAITING</code> on RocksDB methods.</td>
+<td style="text-align: left;">- <code>rocksdb.write-stall</code> &gt; 0<br>- <code>rocksdb.actual-delayed-write-rate</code> &gt; 0</td>
+<td style="text-align: left;">RocksDB write stall due to <code>max-write-buffer-number</code> exceeded or compaction cannot keep up.</td>
+<td style="text-align: left;">1. Allocate dedicated NVMe SSDs for <code>state.backend.rocksdb.localdir</code>.<br>2. Increase <code>state.backend.rocksdb.thread.num</code> to <code>4</code> or <code>8</code>.<br>3. Set <code>state.backend.rocksdb.compaction.style=LEVEL</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;">Single subtask has <code>busyTimeMsPerSecond</code> &gt; 950 while other parallel subtasks sit at &lt; 200.</td>
+<td style="text-align: left;">- Inter-subtask standard deviation of <code>numRecordsIn</code> &gt; 50%</td>
+<td style="text-align: left;">Data skew on <code>keyBy()</code> hash partitioning.</td>
+<td style="text-align: left;">1. Salt high-cardinality keys using a compound key strategy: <code>key = originalKey + "_" + (random.nextInt(saltFactor))</code>.<br>2. Run a two-stage aggregation (partial pre-aggregate + final aggregate).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Checkpoint Alignment Bottleneck Checklist</h2>
+<p>Flink checkpoints capture consistent state across distributed streams. With <strong>Aligned Checkpoints</strong>, checkpoint barriers travel through the data stream alongside records. If an operator receives barriers from multiple input channels at different times, it must pause processing on faster channels until the barrier arrives on all channels, resulting in <strong>checkpoint alignment duration spikes</strong>.</p>
+<pre><code>Input Channel 1 ───[Barrier N]─────────────────────────────────&gt; [Alignment Buffer] ──┐
+                                                                 (Processing Stalls)    │──&gt; [State Snapshot]
+Input Channel 2 ───────────────[Record]──[Record]──[Barrier N]─&gt; [Processes Records] ──┘
+</code></pre>
+<h3>2.1 Aligned vs. Unaligned Checkpoint Decision Framework</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Criterion</th>
+<th style="text-align: left;">Aligned Checkpoints (<code>aligned</code>)</th>
+<th style="text-align: left;">Unaligned Checkpoints (<code>unaligned</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Backpressure Behavior</strong></td>
+<td style="text-align: left;">Alignment stalls during severe backpressure.</td>
+<td style="text-align: left;">Barriers overtake in-flight network buffers; zero alignment wait time.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>State Size Footprint</strong></td>
+<td style="text-align: left;">Minimal; only captures RocksDB/Heap state.</td>
+<td style="text-align: left;">High; captures state <strong>plus</strong> all in-flight data in network buffers.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>I/O Overhead</strong></td>
+<td style="text-align: left;">Low disk write demand during barrier arrival.</td>
+<td style="text-align: left;">High write load on checkpoint storage; requires higher S3/HDFS throughput.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Recovery Time (RTO)</strong></td>
+<td style="text-align: left;">Fast; no in-flight buffers to reprocess.</td>
+<td style="text-align: left;">Higher; must restore and drain persisted in-flight buffers on restart.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Lakehouse (Iceberg) Sinks</strong></td>
+<td style="text-align: left;">Recommended. Native Iceberg sinks commit state on completed checkpoint events.</td>
+<td style="text-align: left;">Risky. Rapid unaligned barriers can trigger out-of-order files commits if misconfigured.</td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 Alignment Bottleneck Troubleshooting Checklist</h3>
+<p>Review the following operational checks when <code>checkpointAlignmentTime</code> spikes above 15 seconds:</p>
+<ul>
+<li>
+<p>[ ] <strong>Check 1: Evaluate In-Flight Buffer Congestion</strong>
+  Verify the channel alignment delay by querying:
+  <code>flink_taskmanager_job_task_operator_checkpointAlignmentTime</code>
+  If alignment duration is within 10% of total checkpoint duration, the bottleneck is upstream network queues delaying barrier transit.</p>
+</li>
+<li>
+<p>[ ] <strong>Check 2: Audit Downstream Iceberg Barrier Handling</strong>
+  Iceberg sinks wait for the snapshot notification (<code>notifyCheckpointComplete()</code>) to commit transactions to the catalog. Ensure the Iceberg committer is not blocking operator execution during alignment. The committer operator should have parallelism set to <code>1</code> to avoid catalog lock contention unless using dynamic catalogs (e.g., Snowflake, REST).</p>
+</li>
+<li>
+<p>[ ] <strong>Check 3: Inspect RocksDB Sync Phase Latency</strong>
+  Differentiate between synchronous snapshot duration and asynchronous write duration:</p>
+</li>
+<li>Synchronous Duration (<code>flink_taskmanager_job_task_checkpoint_sync_duration_ms</code>): Must remain <code>&lt; 50ms</code>. RocksDB pauses processing only to take a point-in-time manifest snapshot. If <code>&gt; 500ms</code>, local disk I/O operations are saturated.</li>
+<li>
+<p>Asynchronous Duration (<code>flink_taskmanager_job_task_checkpoint_async_duration_ms</code>): Represents upload duration to object storage. If high, check network egress and S3 upload thread counts.</p>
+</li>
+<li>
+<p>[ ] <strong>Check 4: Enable Alignment Timeout Switching</strong>
+  Do not keep checkpoints purely aligned or unaligned. Configure Flink to switch from aligned to unaligned dynamically only when the alignment timeout threshold is crossed.</p>
+</li>
+</ul>
+<hr />
+<h3>2.3 Production Checkpoint Configuration: <code>flink-conf.yaml</code></h3>
+<p>The configuration below ensures low alignment times, bounded storage churn, and compatibility with streaming Iceberg commits.</p>
+<pre><code class="language-yaml"># ==============================================================================
+# Production Checkpointing &amp; Fault Tolerance Profile
+# ==============================================================================
+
+# Core Interval &amp; Mode
+execution.checkpointing.mode: EXACTLY_ONCE
+execution.checkpointing.interval: 60000
+execution.checkpointing.min-pause-between-checkpoints: 30000
+execution.checkpointing.timeout: 600000
+execution.checkpointing.max-concurrent-checkpoints: 1
+
+# Buffer Debloating (Reduces Alignment Latency dynamically)
+taskmanager.network.memory.buffer-debloat.enabled: true
+taskmanager.network.memory.buffer-debloat.target: 1000ms
+taskmanager.network.memory.buffer-debloat.period: 200ms
+taskmanager.network.memory.buffer-debloat.samples: 20
+
+# Dynamic Unaligned Checkpoint Fallback
+# Starts aligned; converts to unaligned if alignment takes longer than 15 seconds
+execution.checkpointing.unaligned.enabled: true
+execution.checkpointing.alignment-timeout: 15s
+execution.checkpointing.unaligned.max-subtasks-per-channel-state-file: 5
+
+# State Backend &amp; Persistent Storage Configuration
+state.backend.type: rocksdb
+state.checkpoints.dir: s3a://prod-flink-checkpoints-us-east-1/pipelines/lakehouse-ingest
+state.savepoints.dir: s3a://prod-flink-savepoints-us-east-1/pipelines/lakehouse-ingest
+state.backend.incremental: true
+state.backend.rocksdb.clean-background-threads-privilege: true
+
+# RocksDB Snapshot Tuning
+state.backend.rocksdb.checkpoint.transfer.thread.num: 8
+state.backend.rocksdb.use-ingest-db-restore-mode: true
+
+# Iceberg Committer Compatibility
+# Ensure externalized checkpoints remain intact on deliberate job cancellation
+execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+</code></pre>
+<hr />
+<h2>3. State Leak Prevention &amp; RocksDB Audit Rubric</h2>
+<p>State memory leaks in Flink lead directly to container terminations by the Linux Out-Of-Memory (OOM) killer. While managed off-heap memory is constrained by RocksDB, unmanaged memory leaks (such as unevicted state keys, growing user collections, or misconfigured C++ block allocations) bypass garbage collection entirely.</p>
+<pre><code>Total TaskManager Container Memory (cgroup limit)
+┌────────────────────────────────────────────────────────────────────────┐
+│  JVM Heap (Framework + User Objects)                                  │
+├────────────────────────────────────────────────────────────────────────┤
+│  JVM Metaspace + Overhead                                              │
+├────────────────────────────────────────────────────────────────────────┤
+│  Flink Managed Memory                                                  │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │ RocksDB Block Cache (Strictly Bounded by Flink)                  │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+├────────────────────────────────────────────────────────────────────────┤
+│  UNMANAGED OFF-HEAP (Risk Zone: State Leaks / Unbounded Native Buffers)│
+│  - RocksDB MemTables (if not managed)                                  │
+│  - User Native Libraries &amp; Netty Allocations                           │
+└────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>3.1 State Design Audit Rubric</h3>
+<p>Use this checklist to identify code-level and memory allocation bugs before deploying to production.</p>
+<ul>
+<li>
+<p>[ ] <strong>Rubric Item 1: State TTL Everywhere</strong>
+  Every keyed state structure (<code>ValueState</code>, <code>ListState</code>, <code>MapState</code>) must contain an explicit <code>StateTtlConfig</code>. Even if business logic expects finite keys, missing expiration leads to accumulation of dormant keys over multi-month runs.</p>
+</li>
+<li>
+<p>[ ] <strong>Rubric Item 2: MapState vs. ValueState<HashMap></strong>
+  Never store a Java collection (<code>HashMap</code>, <code>ArrayList</code>) inside a <code>ValueState</code>. Serialization overhead will trigger severe GC thrashing, and updates require deserializing the entire map. Use <code>MapState&lt;K, V&gt;</code> or <code>ListState&lt;V&gt;</code>, which RocksDB stores as discrete native key-value pairs.</p>
+</li>
+<li>
+<p>[ ] <strong>Rubric Item 3: Strict RocksDB Native Memory Accounting</strong>
+  Ensure RocksDB allocations are bound by Flink's managed memory framework. Verify <code>state.backend.rocksdb.memory.managed: true</code> is set. If <code>false</code>, RocksDB will allocate independent C++ heap memory per subtask and column family, bypassing container boundaries.</p>
+</li>
+<li>
+<p>[ ] <strong>Rubric Item 4: Cleanup of Inactive Timers</strong>
+  Timers registered via <code>KeyedProcessFunction</code> (<code>Context.timerService().registerEventTimeTimer(...)</code>) occupy on-heap or off-heap state. Clear cancelled timers explicitly using <code>deleteEventTimeTimer()</code>. Unpurged timers remain in state until their execution timestamp passes.</p>
+</li>
+</ul>
+<hr />
+<h3>3.2 Production State TTL Implementation (Java)</h3>
+<p>This production-grade pattern prevents state leaks by combining read/write state eviction, proactive background expiration, and compacted file cleanup.</p>
+<pre><code class="language-java">package com.lakehouse.streaming.state;
+
+import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.api.common.state.StateTtlConfig;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.common.time.Time;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
+import org.apache.flink.util.Collector;
+
+import java.io.Serializable;
+
+public class LeakSafeDeduplicationFunction extends KeyedProcessFunction&lt;String, TransactionEvent, TransactionRecord&gt; {
+
+    private static final long serialVersionUID = 1L;
+
+    // Explicit 7-day TTL bound for deduplication keys
+    private static final long STATE_TTL_DAYS = 7;
+
+    private transient ValueState&lt;WindowStateMetadata&gt; stateMetadata;
+
+    @Override
+    public void open(OpenContext openContext) {
+        // Build state TTL configuration
+        StateTtlConfig ttlConfig = StateTtlConfig
+            .newBuilder(Time.days(STATE_TTL_DAYS))
+            // Update timestamp on state creation and record updates
+            .setUpdateType(StateTtlConfig.UpdateType.OnCreateAndWrite)
+            // Never return expired records if they have not been physically removed
+            .setStateVisibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+            // Proactively cleanup expired state during full RocksDB snapshotting
+            .cleanupFullSnapshot()
+            // Cleanup expired state entries during RocksDB background compaction
+            // Compacts every 1000 state entries checked
+            .cleanupInRocksdbCompactFilter(1000, Time.hours(1))
+            .build();
+
+        ValueStateDescriptor&lt;WindowStateMetadata&gt; descriptor = new ValueStateDescriptor&lt;&gt;(
+            &quot;window-metadata-state&quot;,
+            TypeInformation.of(WindowStateMetadata.class)
+        );
+
+        // Bind TTL configuration to the descriptor
+        descriptor.enableTimeToLive(ttlConfig);
+
+        this.stateMetadata = getRuntimeContext().getState(descriptor);
+    }
+
+    @Override
+    public void processElement(
+            TransactionEvent value,
+            Context ctx,
+            Collector&lt;TransactionRecord&gt; out) throws Exception {
+
+        WindowStateMetadata current = stateMetadata.value();
+
+        if (current == null) {
+            // First time processing this event key
+            WindowStateMetadata metadata = new WindowStateMetadata(
+                value.getEventId(),
+                ctx.timestamp(),
+                1L
+            );
+            stateMetadata.update(metadata);
+            out.collect(new TransactionRecord(value, false));
+        } else {
+            // Duplicate detected; update metadata counts and drop duplicate emissions
+            current.setOccurrences(current.getOccurrences() + 1);
+            stateMetadata.update(current);
+        }
+    }
+
+    // Static nested class ensuring serializability without enclosing class references
+    public static class WindowStateMetadata implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private String eventId;
+        private long firstSeenTimestamp;
+        private long occurrences;
+
+        public WindowStateMetadata() {}
+
+        public WindowStateMetadata(String eventId, long firstSeenTimestamp, long occurrences) {
+            this.eventId = eventId;
+            this.firstSeenTimestamp = firstSeenTimestamp;
+            this.occurrences = occurrences;
+        }
+
+        public String getEventId() { return eventId; }
+        public void setEventId(String eventId) { this.eventId = eventId; }
+        public long getFirstSeenTimestamp() { return firstSeenTimestamp; }
+        public void setFirstSeenTimestamp(long firstSeenTimestamp) { this.firstSeenTimestamp = firstSeenTimestamp; }
+        public long getOccurrences() { return occurrences; }
+        public void setOccurrences(long occurrences) { this.occurrences = occurrences; }
+    }
+}
+</code></pre>
+<hr />
+<h3>3.3 TaskManager Native Memory Math for RocksDB</h3>
+<p>To guarantee Kubernetes Pods are not killed by the Linux OOM-Killer (<code>Exit Code 137</code>), size container limits using the formulas below.</p>
+<pre><code>Total Process Memory = JVM Heap + Managed Memory + JVM Metaspace + JVM Overhead
+Container Limit      = Total Process Memory * 1.15 (Overhead Buffer)
+</code></pre>
+<h4>Memory Distribution Formulas</h4>
+<ol>
+<li>
+<p><strong>JVM Metaspace + Overhead:</strong>
+   $$\text{Framework Overhead} = \max(\text{taskmanager.memory.framework.overhead.min}, \text{Total Process Memory} \times 0.10)$$
+   $$\text{Metaspace} = 256\text{ MB}$$</p>
+</li>
+<li>
+<p><strong>Managed Memory Allocation (RocksDB Sizing):</strong>
+   Set <code>taskmanager.memory.managed.fraction: 0.40</code>. This reserves 40% of memory for off-heap state tables, block cache, and write buffers.</p>
+</li>
+<li>
+<p><strong>RocksDB Internal Breakdown (Controlled by Managed Memory):</strong>
+   When <code>state.backend.rocksdb.memory.managed: true</code>, Flink's cache controller assigns off-heap memory based on two ratios:</p>
+</li>
+<li><strong>Write Buffer Manager (MemTables):</strong> Controlled by <code>state.backend.rocksdb.memory.write-buffer-ratio</code> (Default: <code>0.5</code>).
+     $$\text{MemTable Budget} = \text{Managed Memory} \times 0.50$$</li>
+<li><strong>High-Priority Buffer (Index &amp; Bloom Filters):</strong> Controlled by <code>state.backend.rocksdb.memory.high-prio-pool-ratio</code> (Default: <code>0.1</code>).
+     $$\text{Index/Bloom Filter Budget} = \text{Managed Memory} \times 0.10$$</li>
+<li>
+<p><strong>Block Cache (Read Cache):</strong>
+     $$\text{Block Cache Budget} = \text{Managed Memory} \times (1.0 - 0.50 - 0.10) = \text{Managed Memory} \times 0.40$$</p>
+</li>
+<li>
+<p><strong>K8s Container Request vs. Limit Safety Margin:</strong>
+   If Total Process Memory is configured as <code>16384 MB</code> (16 GB):
+   $$\text{Kubernetes Limit} = 16384 \times 1.15 \approx 18841\text{ MB} \implies \mathbf{19}\text{ Gi}$$
+   $$\text{Kubernetes Request} = \mathbf{19}\text{ Gi} \quad \text{(Guaranteed QoS to prevent CFS throttling)}$$</p>
+</li>
+</ol>
+<hr />
+<h2>4. Production Metric Monitoring &amp; Prometheus Alerting Swipe File</h2>
+<h3>4.1 Mission-Critical Metric Cheat Sheet</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric Group</th>
+<th style="text-align: left;">Metric Identifier</th>
+<th style="text-align: left;">Component Target</th>
+<th style="text-align: left;">Warning Threshold</th>
+<th style="text-align: left;">Critical Action Trigger</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Pipeline Latency</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_latency_source_id_operator_id_track_latency</code></td>
+<td style="text-align: left;">End-to-End Processing</td>
+<td style="text-align: left;">$&gt; 5000\text{ ms}$</td>
+<td style="text-align: left;">Check downstream TaskManager busy time and data skew.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Watermark Lag</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_task_currentInputWatermark</code><br><code>flink_taskmanager_job_task_currentOutputWatermark</code></td>
+<td style="text-align: left;">Event-time progress</td>
+<td style="text-align: left;">Delta $&gt; 60\text{ s}$</td>
+<td style="text-align: left;">Source partition stall or unconsumed partition partitions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Backpressure</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_task_backPressuredTimeMsPerSecond</code></td>
+<td style="text-align: left;">Operator pipeline</td>
+<td style="text-align: left;">$&gt; 500\text{ ms/s}$ ($50\%$)</td>
+<td style="text-align: left;">Trigger backpressure triage sequence.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Checkpoint Duration</strong></td>
+<td style="text-align: left;"><code>flink_jobmanager_job_lastCheckpointDuration</code></td>
+<td style="text-align: left;">JobManager / Snapshotting</td>
+<td style="text-align: left;">$&gt; 180\text{ s}$</td>
+<td style="text-align: left;">Alignment stalling or slow asynchronous state storage uploads.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Checkpoint Failure</strong></td>
+<td style="text-align: left;"><code>flink_jobmanager_job_numberOfFailedCheckpoints</code></td>
+<td style="text-align: left;">JobManager Health</td>
+<td style="text-align: left;">Count increase $&gt; 0$</td>
+<td style="text-align: left;">Imminent pipeline failure; potential transactional sink write abortion.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RocksDB Write Stalls</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_task_rocksdb_is_write_stopped</code></td>
+<td style="text-align: left;">Off-Heap RocksDB Engine</td>
+<td style="text-align: left;">Value $= 1$</td>
+<td style="text-align: left;">Immediate NVMe I/O saturation or disk fill-up. Compact or expand storage.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Iceberg Sink Latency</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_task_operator_IcebergFilesCommitter_lastCommitDurationMs</code></td>
+<td style="text-align: left;">Catalog Metadata Commits</td>
+<td style="text-align: left;">$&gt; 30000\text{ ms}$</td>
+<td style="text-align: left;">Catalog lock starvation; object store throttling on manifest upload.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Iceberg Uncommitted Data</strong></td>
+<td style="text-align: left;"><code>flink_taskmanager_job_task_operator_IcebergFilesCommitter_uncommittedDataFiles</code></td>
+<td style="text-align: left;">Lakehouse Commit Backlog</td>
+<td style="text-align: left;">$&gt; 1000\text{ files}$</td>
+<td style="text-align: left;">Stop ingest; files will cause catastrophic metadata bloat on next commit.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>4.2 Complete Prometheus Alerting Rules (<code>flink_alerts.yml</code>)</h3>
+<p>Copy and paste this production-ready alert suite directly into your Prometheus / Alertmanager setup.</p>
+<p>```yaml
+groups:
+  - name: flink_lakehouse_production_alerts
+    rules:
+      # ========================================================================
+      # Checkpoint Failures
+      # ========================================================================
+      - alert: FlinkCheckpointFailureDetected
+        expr: increase(flink_jobmanager_job_numberOfFailedCheckpoints[5m]) &gt; 0
+        for: 2m
+        labels:
+          severity: critical
+          tier: lakehouse-streaming
+        annotations:
+          summary: "Flink pipeline checkpoint failed: {{ $labels.job_name }}"
+          description: "Job {{ $labels.job_name }} recorded {{ $value }} checkpoint failures within the last 5 minutes. Downstream transactional lakehouse consistency is impaired."
+          runbook_url: "https://wiki.internal/runbooks/flink-checkpoint-failure"</p>
+<pre><code>  - alert: FlinkCheckpointDurationApproachingTimeout
+    expr: flink_jobmanager_job_lastCheckpointDuration &gt; 300000
+    for: 5m
+    labels:
+      severity: warning
+      tier: lakehouse-streaming
+    annotations:
+      summary: "Flink checkpoint duration &gt; 5 minutes: {{ $labels.job_name }}"
+      description: "Checkpoint duration is {{ $value | humanizeDuration }}. Checkpoint alignment timeout or object storage upload saturation is imminent."
+
+  # ========================================================================
+  # Backpressure &amp; Bottlenecks
+  # ========================================================================
+  - alert: FlinkTaskSustainedBackpressure
+    expr: flink_taskmanager_job_task_backPressuredTimeMsPerSecond &gt; 700
+    for: 10m
+    labels:
+      severity: warning
+      tier: lakehouse-streaming
+    annotations:
+      summary: "Severe backpressure on {{ $labels.job_name }} -&gt; {{ $labels.task_name }}"
+      description: "Subtask {{ $labels.subtask_index }} of operator {{ $labels.task_name }} is backpressured {{ $value }}ms/s (&gt;70%). Verify downstream dependencies."
+
+  # ========================================================================
+  # RocksDB Health &amp; Write Stalls
+  # ========================================================================
+  - alert: FlinkRocksDBWriteStallActive
+    expr: flink_taskmanager_job_task_rocksdb_is_write_stopped == 1
+    for: 30s
+    labels:
+      severity: critical
+      tier: lakehouse-streaming
+    annotations:
+      summary: "RocksDB Write Stall Active: {{ $labels.task_name }}"
+      description: "RocksDB writes are blocked on subtask {{ $labels.subtask_index }}. Flush MemTable or Compaction threads cannot keep up with write rate."
+
+  # ========================================================================
+  # Event Time Progress &amp; Watermark Lag
+  # ========================================================================
+  - alert: FlinkEventTimeWatermarkStalled
+    expr: |
+      (time() * 1000) - flink_taskmanager_job_task_currentOutputWatermark
+      &gt; 900000 and flink_taskmanager_job_task_currentOutputWatermark &gt; 0
+    for: 15m
+    labels:
+      severity: critical
+      tier: lakehouse-streaming
+    annotations:
+      summary: "Watermark lag exceeded 15m on {{ $labels.task_name }}"
+      description: "Current watermark output lag is {{ $value | humanizeDuration }}. Upstream source partition is either empty, idled incorrectly, or experiencing severe clock drift."
+
+  # ========================================================================
+  # Iceberg Sink &amp; Lakehouse Catalogs
+  # ========================================================================
+  - alert: FlinkIcebergCatalogCommitStall
+    expr: flink_taskmanager_job_task_operator_IcebergFilesCommitter_lastCommitDurationMs &gt; 45000
+    for: 3m
+    labels:
+      severity: critical
+      tier: lakehouse-streaming
+    annotations:
+      summary: "Iceberg commit duration critical: {{ $labels.job_name }}"
+      description: "IcebergFilesCommitter took {{ $value }}ms to execute catalog commit. Check for concurrent commit contention, Iceberg metadata size, or catalog timeouts."
+
+  - alert: FlinkIcebergUncommittedDataBloat
+    expr: flink_taskmanager_job_task_operator_IcebergFilesCommitter_uncommittedDataFiles &gt; 5000
+    for: 5m
+    labels:
+      severity: critical
+      tier: lakehouse-streaming
+    annotations:
+      summary: "Iceberg uncommitted data files accumulating: {{ $labels.job_name }}"
+      description: "There are currently {{ $value }} uncommitted files waiting for transaction finalization. Imminent catalog snapshot size explosion."
+
+  # ========================================================================
+  # JVM &amp; Pod Resource Exhaustion
+  # ========================================================================
+  - alert: FlinkTaskManagerMemoryPressure
+    expr: |
+      container_memory_working_set_bytes{container="flink-taskmanager"}
+      / container_spec_memory_limit_bytes{container="flink-taskmanager"} &gt; 0.90
+    for: 3m
+    labels:
+      severity: critical
+      tier: lakehouse-streaming
+    annotations:
+      summary: "TaskManager memory at 90% limit: {{ $labels.pod }}"
+      description: "TaskManager Pod {{ $labels.pod }} is at {{ $value | humanizePercentage }} of its cgroup memory limit. Imminent OOMKilled risk."
+</code></pre>
+</body>
+</html>

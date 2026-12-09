@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Flink & Streaming Lakehouse Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Configurations &amp; Code</h1>
+<p>This module provides production-grade, drop-in configurations, DDL templates, infrastructure manifests, and pipeline scripts for mission-critical Apache Flink deployments writing to Apache Iceberg lakehouses. Every block is formatted for direct operational deployment with zero placeholders.</p>
+<hr />
+<h2>1. Flink SQL DDL Catalog &amp; Table Templates</h2>
+<h3>1.1 Apache Iceberg REST Catalog Setup (Production AWS S3 / MinIO)</h3>
+<p>Execute in the Flink SQL Client or submit via SQL Gateway to initialize an Iceberg REST catalog backed by an S3-compatible object store.</p>
+<pre><code class="language-sql">CREATE CATALOG iceberg_catalog WITH (
+  'type' = 'iceberg',
+  'catalog-type' = 'rest',
+  'uri' = 'http://iceberg-rest.lakehouse.svc.cluster.local:8181',
+  'warehouse' = 's3a://prod-lakehouse-warehouse/iceberg-data/',
+  's3.endpoint' = 'https://s3.us-east-1.amazonaws.com',
+  's3.path-style-access' = 'false',
+  'io-impl' = 'org.apache.iceberg.aws.s3.S3FileIO',
+  'client.region' = 'us-east-1'
+);
+
+USE CATALOG iceberg_catalog;
+CREATE DATABASE IF NOT EXISTS telemetry_bronze;
+USE telemetry_bronze;
+</code></pre>
+<hr />
+<h3>1.2 Upstream Kafka Ingestion Table with Watermarks &amp; Metadata</h3>
+<p>This DDL maps high-velocity operational telemetry from an Apache Kafka topic. It extracts metadata headers, handles event-time watermarking with a 5-second bounded out-of-orderness tolerance, and uses JSON parsing with dead-letter fault tolerance.</p>
+<pre><code class="language-sql">CREATE TABLE telemetry_bronze.kafka_device_events (
+  `device_id` STRING,
+  `metric_type` STRING,
+  `metric_value` DOUBLE,
+  `battery_level` FLOAT,
+  `firmware_version` STRING,
+  `ip_address` STRING,
+  `event_timestamp` TIMESTAMP(3),
+  `kafka_ingest_time` TIMESTAMP(3) METADATA FROM 'timestamp' VIRTUAL,
+  `kafka_partition` INT METADATA FROM 'partition' VIRTUAL,
+  `kafka_offset` BIGINT METADATA FROM 'offset' VIRTUAL,
+  WATERMARK FOR `event_timestamp` AS `event_timestamp` - INTERVAL '5' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'iot.edge.events.v1',
+  'properties.bootstrap.servers' = 'kafka-broker-1.kafka.svc.cluster.local:9092,kafka-broker-2.kafka.svc.cluster.local:9092',
+  'properties.group.id' = 'flink-bronze-ingestion-consumer',
+  'scan.startup.mode' = 'earliest-offset',
+  'format' = 'json',
+  'json.fail-on-missing-field' = 'false',
+  'json.ignore-parse-errors' = 'true',
+  'json.timestamp-format.standard' = 'ISO-8601'
+);
+</code></pre>
+<hr />
+<h3>1.3 High-Throughput Partitioned Iceberg Sink Table</h3>
+<p>This sink enforces Apache Iceberg equality deletes for deduplication on <code>(device_id, metric_type)</code>, utilizes Parquet compression, enables small-file mitigation via target file sizes, and writes partitioned records by event date and metric.</p>
+<pre><code class="language-sql">CREATE TABLE telemetry_bronze.iceberg_device_events_sink (
+  `device_id` STRING,
+  `metric_type` STRING,
+  `metric_value` DOUBLE,
+  `battery_level` FLOAT,
+  `firmware_version` STRING,
+  `ip_address` STRING,
+  `event_timestamp` TIMESTAMP(3),
+  `event_date` STRING,
+  PRIMARY KEY (`device_id`, `metric_type`) NOT ENFORCED
+) PARTITIONED BY (`event_date`, `metric_type`)
+WITH (
+  'format-version' = '2',
+  'write.format.default' = 'parquet',
+  'write.parquet.compression-codec' = 'zstd',
+  'write.parquet.compression-level' = '7',
+  'write.target-file-size-bytes' = '134217728', -- 128 MB target file size
+  'write.upsert.enabled' = 'true',
+  'write.metadata.previous-versions-max' = '10',
+  'write.metadata.delete-after-commit.enabled' = 'true',
+  'write.distribution-mode' = 'hash',
+  'commit.manifest.target-size-bytes' = '8388608' -- 8 MB manifest sizes
+);
+</code></pre>
+<hr />
+<h3>1.4 Streaming Insertion and Partition Derivation Pipeline</h3>
+<p>Continuous streaming query transforming Kafka ingest to partitioned Iceberg format, applying in-flight column pruning and partition derivation.</p>
+<pre><code class="language-sql">SET 'execution.checkpointing.interval' = '60000'; -- Commit Iceberg manifests every 60s
+SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
+SET 'table.exec.sink.not-null-enforcer' = 'DROP';
+
+INSERT INTO telemetry_bronze.iceberg_device_events_sink
+SELECT 
+  device_id,
+  metric_type,
+  metric_value,
+  battery_level,
+  firmware_version,
+  ip_address,
+  event_timestamp,
+  DATE_FORMAT(event_timestamp, 'yyyy-MM-dd') AS event_date
+FROM telemetry_bronze.kafka_device_events
+WHERE device_id IS NOT NULL 
+  AND event_timestamp IS NOT NULL;
+</code></pre>
+<hr />
+<h3>1.5 PostgreSQL CDC Source to Iceberg Upsert Table</h3>
+<p>Captures transactional change logs (CDC) from an operational database using Debezium and streams the writes directly to an Iceberg lakehouse table handling <code>INSERT</code>, <code>UPDATE</code>, and <code>DELETE</code> semantics natively.</p>
+<pre><code class="language-sql">CREATE TABLE postgres_order_cdc (
+  `order_id` BIGINT,
+  `customer_id` BIGINT,
+  `order_status` STRING,
+  `total_amount` DECIMAL(12, 2),
+  `updated_at` TIMESTAMP(3),
+  PRIMARY KEY (`order_id`) NOT ENFORCED
+) WITH (
+  'connector' = 'postgres-cdc',
+  'hostname' = 'pg-master.db.svc.cluster.local',
+  'port' = '5432',
+  'username' = 'debezium_cdc_user',
+  'password' = 'ProductionSecurePassword123!',
+  'database-name' = 'ecommerce_db',
+  'schema-name' = 'public',
+  'table-name' = 'orders',
+  'decoding.plugin.name' = 'pgoutput',
+  'slot.name' = 'flink_lakehouse_cdc_slot',
+  'debezium.snapshot.mode' = 'initial'
+);
+
+CREATE TABLE iceberg_catalog.telemetry_bronze.dim_orders_lakehouse (
+  `order_id` BIGINT,
+  `customer_id` BIGINT,
+  `order_status` STRING,
+  `total_amount` DECIMAL(12, 2),
+  `updated_at` TIMESTAMP(3),
+  PRIMARY KEY (`order_id`) NOT ENFORCED
+) WITH (
+  'format-version' = '2',
+  'write.upsert.enabled' = 'true',
+  'write.parquet.compression-codec' = 'snappy'
+);
+
+INSERT INTO iceberg_catalog.telemetry_bronze.dim_orders_lakehouse
+SELECT 
+  order_id, 
+  customer_id, 
+  order_status, 
+  total_amount, 
+  updated_at 
+FROM postgres_order_cdc;
+</code></pre>
+<hr />
+<h2>2. Production PyFlink Event Enrichment Pipeline</h2>
+<p>This complete PyFlink script demonstrates real-time asynchronous data enrichment using an external key-value cache (Redis) via Async I/O, integrates standard watermarks, and formats payloads for streaming ingestion into an Iceberg Sink.</p>
+<p>Save this script as <code>pyflink_enrichment_pipeline.py</code>.</p>
+<pre><code class="language-python">import json
+import os
+import sys
+import asyncio
+from typing import Iterator
+
+from pyflink.common import WatermarkStrategy, Time, Duration
+from pyflink.common.serialization import SimpleStringSchema
+from pyflink.common.typeinfo import Types
+from pyflink.datastream import StreamExecutionEnvironment, CheckpointingMode, ExternalizedCheckpointCleanup
+from pyflink.datastream.connectors.kafka import KafkaSource, KafkaOffsetsInitializer
+from pyflink.datastream.functions import AsyncFunction, ResultFuture
+
+class RedisAsyncEnrichmentFunction(AsyncFunction):
+    &quot;&quot;&quot;
+    Non-blocking external lookup function using asyncio.
+    Performs batch reads or asynchronous calls against Redis.
+    &quot;&quot;&quot;
+    def __init__(self, redis_host: str, redis_port: int):
+        self.redis_host = redis_host
+        self.redis_port = redis_port
+        self.redis_pool = None
+
+    def open(self, runtime_context):
+        # Initialized on each TaskManager worker instance
+        import redis.asyncio as aioredis
+        self.redis_pool = aioredis.ConnectionPool(
+            host=self.redis_host, 
+            port=self.redis_port, 
+            db=0, 
+            max_connections=50
+        )
+
+    def close(self):
+        if self.redis_pool:
+            asyncio.run(self.redis_pool.disconnect())
+
+    def async_invoke(self, input_str: str, result_future: ResultFuture):
+        loop = asyncio.get_event_loop()
+        loop.create_task(self._async_lookup(input_str, result_future))
+
+    async def _async_lookup(self, input_str: str, result_future: ResultFuture):
+        import redis.asyncio as aioredis
+        try:
+            record = json.loads(input_str)
+            customer_id = record.get(&quot;customer_id&quot;)
+
+            client = aioredis.Redis(connection_pool=self.redis_pool)
+            cached_tier = await client.get(f&quot;customer:tier:{customer_id}&quot;)
+
+            record[&quot;customer_tier&quot;] = cached_tier.decode('utf-8') if cached_tier else &quot;STANDARD&quot;
+            record[&quot;enriched_at_epoch_ms&quot;] = int(loop.time() * 1000)
+
+            result_future.complete([json.dumps(record)])
+        except Exception as e:
+            # Drop record to dead-letter, or fall back with defaults to prevent pipeline halt
+            fallback_record = json.loads(input_str)
+            fallback_record[&quot;customer_tier&quot;] = &quot;UNKNOWN_ERROR&quot;
+            fallback_record[&quot;error_cause&quot;] = str(e)
+            result_future.complete([json.dumps(fallback_record)])
+
+def run_enrichment_job():
+    env = StreamExecutionEnvironment.get_execution_environment()
+
+    # -------------------------------------------------------------------------
+    # Core Checkpoint Configuration
+    # -------------------------------------------------------------------------
+    env.enable_checkpointing(30000, CheckpointingMode.EXACTLY_ONCE)
+    ckpt_config = env.get_checkpoint_config()
+    ckpt_config.set_checkpoint_timeout(60000)
+    ckpt_config.set_min_pause_between_checkpoints(15000)
+    ckpt_config.set_max_concurrent_checkpoints(1)
+    ckpt_config.enable_unaligned_checkpoints(True)
+    ckpt_config.set_externalized_checkpoint_cleanup(
+        ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION
+    )
+
+    # -------------------------------------------------------------------------
+    # Source: Kafka Stream
+    # -------------------------------------------------------------------------
+    kafka_source = KafkaSource.builder() \
+        .set_bootstrap_servers(&quot;kafka-broker.kafka.svc.cluster.local:9092&quot;) \
+        .set_topics(&quot;order.events.raw&quot;) \
+        .set_group_id(&quot;pyflink-order-enrichment-cg&quot;) \
+        .set_starting_offsets(KafkaOffsetsInitializer.committed_offsets()) \
+        .set_value_only_deserializer(SimpleStringSchema()) \
+        .build()
+
+    watermark_strategy = WatermarkStrategy.for_bounded_out_of_orderness(
+        Duration.of_seconds(5)
+    )
+
+    raw_stream = env.from_source(
+        source=kafka_source,
+        watermark_strategy=watermark_strategy,
+        source_name=&quot;Kafka_Order_Events_Source&quot;
+    )
+
+    # -------------------------------------------------------------------------
+    # Async Lookup Pattern
+    # -------------------------------------------------------------------------
+    enrichment_fn = RedisAsyncEnrichmentFunction(
+        redis_host=&quot;redis-master.storage.svc.cluster.local&quot;, 
+        redis_port=6379
+    )
+
+    # Enforce concurrency timeout and maximum concurrent requests
+    enriched_stream = AsyncFunction.unordered_wait(
+        raw_stream,
+        enrichment_fn,
+        Time.milliseconds(2500),
+        500 # Capacity of internal buffer for in-flight async calls
+    )
+
+    # -------------------------------------------------------------------------
+    # Sink: Enriched Egress Kafka Topic (Ready for Iceberg Flink SQL Ingestion)
+    # -------------------------------------------------------------------------
+    from pyflink.datastream.connectors.kafka import KafkaSink, KafkaRecordSerializationSchema
+
+    kafka_sink = KafkaSink.builder() \
+        .set_bootstrap_servers(&quot;kafka-broker.kafka.svc.cluster.local:9092&quot;) \
+        .set_record_serializer(
+            KafkaRecordSerializationSchema.builder()
+                .set_topic(&quot;order.events.enriched&quot;)
+                .set_value_serialization_schema(SimpleStringSchema())
+                .build()
+        ) \
+        .build()
+
+    enriched_stream.sink_to(kafka_sink).name(&quot;Kafka_Enriched_Events_Sink&quot;)
+
+    env.execute(&quot;PyFlink_Order_Async_Redis_Enrichment_Pipeline&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    run_enrichment_job()
+</code></pre>
+<hr />
+<h2>3. Tuned RocksDB State Backend Configurations</h2>
+<p>Below is a production-hardened <code>flink-conf.yaml</code> snippet designed to prevent Out-Of-Memory (OOM) exceptions and fragmentation when processing multi-terabyte state across rocksdb-backed task managers.</p>
+<h3>3.1 Production RocksDB Configuration (<code>flink-conf.yaml</code>)</h3>
+<pre><code class="language-yaml"># ==============================================================================
+# Flink State Backend: RocksDB Production Tuned
+# ==============================================================================
+state.backend.type: rocksdb
+state.backend.incremental: true
+state.checkpoints.dir: s3a://prod-lakehouse-warehouse/flink-checkpoints/
+state.savepoints.dir: s3a://prod-lakehouse-warehouse/flink-savepoints/
+
+# S3 Client Performance Tuning
+fs.s3a.connection.maximum: 512
+fs.s3a.fast.upload: true
+fs.s3a.fast.upload.buffer: disk
+fs.s3a.fast.upload.disk.limit: 2147483648 # 2GB
+fs.s3a.threads.max: 128
+
+# Memory Management Architecture
+state.backend.rocksdb.memory.managed: true
+state.backend.rocksdb.memory.write-buffer-ratio: 0.5
+state.backend.rocksdb.memory.high-prio-pool-ratio: 0.1
+
+# Compaction &amp; Thread Tuning
+state.backend.rocksdb.thread.num: 8
+state.backend.rocksdb.max-background-jobs: 6
+state.backend.rocksdb.compaction.style: LEVEL
+state.backend.rocksdb.use-direct-reads: true
+state.backend.rocksdb.use-direct-io-for-flush-and-compaction: true
+
+# RocksDB File Management
+state.backend.rocksdb.localdir: /data/flink/rocksdb
+state.backend.rocksdb.files.open: 100000
+
+# Checkpointing Resilience
+execution.checkpointing.max-concurrent-checkpoints: 1
+execution.checkpointing.min-pause-between-checkpoints: 30000
+execution.checkpointing.timeout: 180000
+execution.checkpointing.unaligned: true
+execution.checkpointing.alignment-timeout: 15s
+</code></pre>
+<hr />
+<h3>3.2 TaskManager Memory Allocation Matrices</h3>
+<p>RocksDB runs as native off-heap code (C++). Allocating excessive memory to the JVM heap starves RocksDB and causes Kubernetes kernel OOM killer events (<code>ExitCode 137</code>).</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">TaskManager Profile</th>
+<th style="text-align: left;">Total Container Memory</th>
+<th style="text-align: left;">JVM Heap (<code>taskmanager.memory.task.heap.size</code>)</th>
+<th style="text-align: left;">Managed Memory RocksDB (<code>taskmanager.memory.managed.size</code>)</th>
+<th style="text-align: left;">Network Memory (<code>taskmanager.memory.network.max</code>)</th>
+<th style="text-align: left;">JVM Overhead / Metaspace</th>
+<th style="text-align: left;">RocksDB Block Cache Target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>8 GB Worker</strong></td>
+<td style="text-align: left;"><code>8192 MB</code></td>
+<td style="text-align: left;"><code>2048 MB</code></td>
+<td style="text-align: left;"><code>3686 MB</code> (45%)</td>
+<td style="text-align: left;"><code>819 MB</code> (10%)</td>
+<td style="text-align: left;"><code>1639 MB</code></td>
+<td style="text-align: left;">~1.8 GB</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>16 GB Worker</strong></td>
+<td style="text-align: left;"><code>16384 MB</code></td>
+<td style="text-align: left;"><code>4096 MB</code></td>
+<td style="text-align: left;"><code>8192 MB</code> (50%)</td>
+<td style="text-align: left;"><code>1638 MB</code> (10%)</td>
+<td style="text-align: left;"><code>2458 MB</code></td>
+<td style="text-align: left;">~4.1 GB</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>32 GB Worker</strong></td>
+<td style="text-align: left;"><code>32768 MB</code></td>
+<td style="text-align: left;"><code>8192 MB</code></td>
+<td style="text-align: left;"><code>18022 MB</code> (55%)</td>
+<td style="text-align: left;"><code>3276 MB</code> (10%)</td>
+<td style="text-align: left;"><code>3278 MB</code></td>
+<td style="text-align: left;">~9.0 GB</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Kubernetes Operator Manifests (Production CRDs)</h2>
+<p>Deploy standard Flink clusters using the official <code>FlinkDeployment</code> Custom Resource (CRD <code>flink.apache.org/v1beta1</code>) via the Flink Kubernetes Operator.</p>
+<h3>4.1 Production <code>FlinkDeployment</code> Custom Resource</h3>
+<pre><code class="language-yaml">apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: flink-iceberg-telemetry-pipeline
+  namespace: data-streaming
+spec:
+  image: flink-custom-lakehouse:1.17.2-scala_2.12-java11
+  imagePullPolicy: IfNotPresent
+  flinkVersion: v1_17
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: &quot;4&quot;
+    parallelism.default: &quot;16&quot;
+    state.backend.type: rocksdb
+    state.backend.incremental: &quot;true&quot;
+    state.checkpoints.dir: s3a://prod-lakehouse-warehouse/checkpoints/telemetry/
+    state.savepoints.dir: s3a://prod-lakehouse-warehouse/savepoints/telemetry/
+    high-availability.type: kubernetes
+    high-availability.storageDir: s3a://prod-lakehouse-warehouse/ha/telemetry/
+    metrics.reporters: prometheus
+    metrics.reporter.prometheus.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+    metrics.reporter.prometheus.port: &quot;9249&quot;
+  serviceAccount: flink-k8s-operator-sa
+  jobManager:
+    resource:
+      memory: &quot;4096m&quot;
+      cpu: 2.0
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+          - name: flink-main-container
+            volumeMounts:
+              - name: flink-artifacts
+                mountPath: /opt/flink/usrlib
+        volumes:
+          - name: flink-artifacts
+            emptyDir: {}
+  taskManager:
+    resource:
+      memory: &quot;16384m&quot;
+      cpu: 4.0
+    replicas: 4
+    podTemplate:
+      spec:
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  labelSelector:
+                    matchExpressions:
+                      - key: app
+                        operator: In
+                        values:
+                          - flink-iceberg-telemetry-pipeline
+                  topologyKey: kubernetes.io/hostname
+        containers:
+          - name: flink-main-container
+            volumeMounts:
+              - name: rocksdb-storage
+                mountPath: /data/flink/rocksdb
+        volumes:
+          - name: rocksdb-storage
+            emptyDir:
+              medium: Memory
+              sizeLimit: 12Gi
+  job:
+    jarURI: local:///opt/flink/usrlib/lakehouse-ingestion-fatjar.jar
+    entryClass: com.lakehouse.streaming.TelemetryPipelineJob
+    parallelism: 16
+    upgradeMode: savepoint
+    state: running
+</code></pre>
+<hr />
+<h3>4.2 Horizontal Pod Autoscaler and Metric Scrape Configuration</h3>
+<p>Annotated Service Monitor manifest allowing Prometheus Operator to harvest cluster metrics natively.</p>
+<pre><code class="language-yaml">apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: flink-telemetry-pipeline-monitor
+  namespace: data-streaming
+  labels:
+    release: prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: flink-iceberg-telemetry-pipeline
+  endpoints:
+    - port: metrics
+      interval: 10s
+      path: /
+      scrapeTimeout: 8s
+      metricRelabelings:
+        - sourceLabels: [__name__]
+          regex: &quot;flink_taskmanager_job_task_operator_.*&quot;
+          action: keep
+</code></pre>
+<hr />
+<h2>5. Diagnostic Runbooks &amp; Incident Prompts</h2>
+<p>Use the following incident prompts when debugging production Flink-Iceberg issues with internal LLM systems, diagnostic agents, or platform triage scripts.</p>
+<h3>5.1 OOM &amp; Native Memory Leak Diagnostic Prompt</h3>
+<pre><code class="language-text">You are an expert distributed systems engineer specializing in Apache Flink and the JVM. Analyze the following TaskManager incident logs and environment metrics:
+
+Context:
+- TaskManager Container Memory Limit: 16384 MB
+- JVM Max Heap: 4096 MB
+- Managed Memory: 8192 MB
+- State Backend: EmbeddedRocksDBStateBackend
+- Sinks: Apache Iceberg with Parquet output
+- Exit Reason: Kubernetes exit code 137 (OOMKilled)
+
+Incident Logs:
+[PASTE TASKMANAGER LOG TAIL AND GC LOGS HERE]
+
+Task:
+1. Determine if the OOM was caused by:
+   a) Direct buffer native leaks (Netty/Network buffers)
+   b) RocksDB native memory allocation exceeding managed boundaries
+   c) Native Parquet writer dictionary/row-group buffering off-heap
+   d) JVM Metaspace/Thread stack growth
+2. Isolate the specific configuration discrepancy in the provided environment context.
+3. Output exact configuration changes for `flink-conf.yaml` to mathematically bound the offending allocation.
+</code></pre>
+<hr />
+<h3>5.2 Checkpoint Barrier Lag &amp; Backpressure Diagnostic Prompt</h3>
+<pre><code class="language-text">You are a streaming platform architect diagnosing backpressure and checkpoint degradation in an Apache Flink streaming pipeline with an Apache Iceberg sink.
+
+Metrics Dump:
+- flink_taskmanager_job_task_checkpointAlignmentTime: [VALUE ms]
+- flink_taskmanager_job_task_buffers_outPoolUsage: [VALUE %]
+- flink_taskmanager_job_task_buffers_inPoolUsage: [VALUE %]
+- flink_taskmanager_job_task_backPressuredTimeMsPerSecond: [VALUE ms]
+- Iceberg Commits Per Minute: [VALUE]
+- Catalog REST Latency: [VALUE ms]
+
+Operator Trace:
+[PASTE FLINK UI OPERATOR WATERFALL AND CALL STACK HERE]
+
+Analyze the above data and provide:
+1. Root cause identification: Distinguish between upstream skew, network buffer saturation, slow Iceberg metadata commit transactions, or object store (S3) rate limits.
+2. An assessment of whether unaligned checkpoints (`execution.checkpointing.unaligned: true`) will resolve or worsen this scenario.
+3. A corrective operational runbook with 3 sequential mitigation steps.
+</code></pre>
+<hr />
+<h2>6. Production Operational Runbook: Pre-Flight Checklist</h2>
+<p>Every checklist item must be verified prior to promoting any Flink job writing into Apache Iceberg to a production environment.</p>
+<p>```markdown</p>
+<h3>Pre-Flight Verification Checklist</h3>
+<ul>
+<li>[ ] 1. Checkpoint Configuration</li>
+<li>[ ] Checkpoint interval is set between 30s and 120s (avoids high Iceberg commit metadata frequency).</li>
+<li>[ ] Min pause between checkpoints is &gt;= 15 seconds.</li>
+<li>[ ] Checkpoint timeout is set to at least 3x the average checkpoint duration.</li>
+<li>
+<p>[ ] <code>ExternalizedCheckpointCleanup</code> is set to <code>RETAIN_ON_CANCELLATION</code>.</p>
+</li>
+<li>
+<p>[ ] 2. State &amp; RocksDB Memory Bounds</p>
+</li>
+<li>[ ] <code>state.backend.rocksdb.memory.managed</code> is set to <code>true</code>.</li>
+<li>[ ] The sum of (Task Heap + Managed Memory + Network Memory + Metaspace + Overhead) is strictly &lt;= K8s memory limits.</li>
+<li>
+<p>[ ] TaskManager local storage (<code>state.backend.rocksdb.localdir</code>) points to dedicated high-IOPS NVMe, SSD, or fast <code>emptyDir</code> mount.</p>
+</li>
+<li>
+<p>[ ] 3. Iceberg Sink Health &amp; Catalog</p>
+</li>
+<li>[ ] Table format is specified as Version 2 (<code>format-version: 2</code>) if equality deletes or upserts are required.</li>
+<li>[ ] Commit retries are configured (<code>commit.retry.num-retries: 5</code> or higher).</li>
+<li>[ ] Small file protection configured (<code>write.target-file-size-bytes</code> matched to typical 128MB or 256MB bounds).</li>
+<li>
+<p>[ ] Downstream Spark or Flink Compaction / Snapshot Expiration maintenance cron jobs are scheduled.</p>
+</li>
+<li>
+<p>[ ] 4. Resiliency &amp; High Availability</p>
+</li>
+<li>[ ] Flink JobManager HA is active (<code>high-availability.type: kubernetes</code> or <code>zookeeper</code>).</li>
+<li>[ ] <code>high-availability.storageDir</code> writes directly to persistent object store (S3/GCS/MinIO).</li>
+<li>[ ] Upgrade mode is set to <code>savepoint</code> or <code>last-state</code> in the Kubernetes Operator spec.</li>
+</ul>
+</body>
+</html>

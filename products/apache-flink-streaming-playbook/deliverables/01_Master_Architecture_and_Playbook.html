@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Flink & Streaming Lakehouse Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<h2>1. Flink Runtime Internals &amp; Execution Topology</h2>
+<p>Apache Flink decouples stream processing execution into a distributed master-worker architecture optimized for stateful, low-latency streaming. Understanding the interaction between threads, memory boundaries, and network buffers is essential for architecting enterprise-grade pipelines.</p>
+<pre><code>+--------------------------------------------------------------------------------------------------+
+|                                    FLINK CLUSTER RUNTIME                                         |
++--------------------------------------------------------------------------------------------------+
+                                           |
+                    +----------------------+----------------------+
+                    |         JobManager (Active Leader)         |
+                    |  - Dispatcher &amp; REST Endpoint               |
+                    |  - JobMaster (ExecutionGraph per Job)       |
+                    |  - Checkpoint Coordinator (Barriers)        |
+                    |  - Slot Pool &amp; ResourceManager (K8s/YARN)   |
+                    +----------------------+----------------------+
+                                           |
+                 RPC Communication (Akka)  |  Heartbeats / Slot Allocation
+                                           v
+       +-----------------------------------+-----------------------------------+
+       |                                                                       |
+       v                                                                       v
++-----------------------------------------+   +-----------------------------------------+
+|        TaskManager Container 01         |   |        TaskManager Container 02         |
+| +-------------------------------------+ |   | +-------------------------------------+ |
+| | Task Slot 1       | Task Slot 2     | |   | | Task Slot 1       | Task Slot 2     | |
+| | (Thread: Source)  | (Thread: Sink)  | |   | | (Thread: Process) | (Thread: Join)  | |
+| +-------------------------------------+ |   | +-------------------------------------+ |
+| +-------------------------------------+ |   | +-------------------------------------+ |
+| | JVM Task Heap   | Managed Memory    | |   | | JVM Task Heap   | Managed Memory    | |
+| | (Objects/State) | (RocksDB Off-Heap)| |   | | (Objects/State) | (RocksDB Off-Heap)| |
+| +-----------------+-------------------+ |   | +-----------------+-------------------+ |
+| | Network Buffers (Netty Credit Flow) | |   | | Network Buffers (Netty Credit Flow) | |
+| +-------------------------------------+ |   | +-------------------------------------+ |
++-----------------------------------------+   +-----------------------------------------+
+       ^                                                                       ^
+       |                                                                       |
+       +------------------- High-Throughput Network Shuffle -------------------+
+                            (Netty Channels / Credit-Based)
+</code></pre>
+<h3>1.1 The Control Plane: JobManager Under the Hood</h3>
+<p>The JobManager manages distributed execution through three distinct processes:</p>
+<ol>
+<li><strong>ResourceManager:</strong> Manages slot allocations across container runtimes (Kubernetes, YARN, or Standalone). When resource requirements change during dynamic scaling or task failure, the ResourceManager provisions or releases TaskManager pods.</li>
+<li><strong>Dispatcher:</strong> Exposes the Flink REST interface on port 8081, accepts application JAR submissions, and spawns individual <code>JobMaster</code> threads per job execution graph.</li>
+<li><strong>JobMaster:</strong> Transforms the logical stream graph (<code>StreamGraph</code>) into the physical <code>ExecutionGraph</code>. It coordinates distributed checkpoints by injecting checkpoint barrier events into source operators and aggregates checkpoint acknowledgments from leaf tasks.</li>
+</ol>
+<h3>1.2 The Data Plane: TaskManagers, Slots, and Thread Mapping</h3>
+<p>TaskManagers are worker nodes running as discrete JVM instances. </p>
+<ul>
+<li><strong>Task Slots:</strong> A TaskManager advertises fixed computational slices called Task Slots (<code>taskmanager.numberOfTaskSlots</code>). A slot represents a fixed fraction of assigned TaskManager resources (primarily Managed Memory and Task Heap).</li>
+<li><strong>Threads vs. Slots:</strong> Slots isolate <em>memory</em>, not CPU. Each slot executes tasks on separate Java threads within the single JVM. If a TaskManager has 4 slots, 4 operator subtasks run concurrently across 4 distinct worker threads.</li>
+<li><strong>Slot Sharing Groups (SSGs):</strong> By default, subtasks of different operators from the same job share a slot if they belong to the default sharing group (<code>default</code>). This colocates consecutive pipeline stages (e.g., <code>Source -&gt; FlatMap -&gt; KeyBy/Process</code>), minimizing inter-slot network serialization and balancing resource usage across TaskManagers.</li>
+</ul>
+<h3>1.3 Flink TaskManager Memory Layout</h3>
+<p>Misunderstanding the Flink JVM memory model is the primary cause of out-of-memory (OOM) errors and TaskManager process termination. Flink partitions TaskManager memory into distinct off-heap and on-heap pools.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Memory Component</th>
+<th style="text-align: left;">JVM Placement</th>
+<th style="text-align: left;">Purpose</th>
+<th style="text-align: left;">Key Tuning Parameter</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Framework Heap</strong></td>
+<td style="text-align: left;">On-Heap</td>
+<td style="text-align: left;">Internal JobManager-to-TaskManager communication, coordinate state metadata.</td>
+<td style="text-align: left;"><code>taskmanager.memory.framework.heap.size</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Task Heap</strong></td>
+<td style="text-align: left;">On-Heap</td>
+<td style="text-align: left;">User code execution, record processing, <code>HashMapStateBackend</code> storage.</td>
+<td style="text-align: left;"><code>taskmanager.memory.task.heap.size</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Task Off-Heap</strong></td>
+<td style="text-align: left;">Off-Heap (Direct)</td>
+<td style="text-align: left;">Direct memory allocations by custom operator logic.</td>
+<td style="text-align: left;"><code>taskmanager.memory.task.off-heap.size</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Network Memory</strong></td>
+<td style="text-align: left;">Off-Heap (Direct)</td>
+<td style="text-align: left;">Netty channel buffers for shuffling, partitioning, and credit-based flow control.</td>
+<td style="text-align: left;"><code>taskmanager.memory.network.fraction</code><br><code>taskmanager.memory.network.min</code><br><code>taskmanager.memory.network.max</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Managed Memory</strong></td>
+<td style="text-align: left;">Off-Heap (Native)</td>
+<td style="text-align: left;">EmbeddedRocksDB state backend allocations, batch sorting, and join buffers.</td>
+<td style="text-align: left;"><code>taskmanager.memory.managed.fraction</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JVM Metaspace</strong></td>
+<td style="text-align: left;">Native</td>
+<td style="text-align: left;">JVM class metadata, internal method tables.</td>
+<td style="text-align: left;"><code>taskmanager.memory.jvm-metaspace.size</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JVM Overhead</strong></td>
+<td style="text-align: left;">Native</td>
+<td style="text-align: left;">Thread stacks, native code allocations, native memory used by OS calls.</td>
+<td style="text-align: left;"><code>taskmanager.memory.jvm-overhead.fraction</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. State Backends: HashMap vs. EmbeddedRocksDB</h2>
+<p>The selection and configuration of your state backend dictates checkpoint performance, steady-state processing latency, maximum state capacity, and GC overhead.</p>
+<pre><code>  HashMapStateBackend                     EmbeddedRocksDBStateBackend
++--------------------------+            +-----------------------------+
+| JVM Task Heap            |            | Native Off-Heap Allocations |
+|                          |            |                             |
+|  +--------------------+  |            |  +-----------------------+  |
+|  | Unserialized Java  |  |            |  | RocksDB Block Cache   |  |
+|  | Objects (POJOs)    |  |            |  +-----------------------+  |
+|  +--------------------+  |            |  | WriteBuffer (MemTable)|  |
+|                          |            |  +-----------------------+  |
+| Ultra-low latency        |            |  | Column Families       |  |
+| High GC overhead at scale|            |  +-----------------------+  |
++--------------------------+            +-----------------------------+
+            |                                          |
+            | Snapshots                                | Incremental Snapshots
+            v                                          v
++--------------------------+            +-----------------------------+
+| Synchronous Heap Copy    |            | Flushes MemTable to SST     |
+| + Full Async S3 Upload   |            | Hard links SST -&gt; Async S3  |
++--------------------------+            +-----------------------------+
+</code></pre>
+<h3>2.1 Technical Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;"><code>HashMapStateBackend</code></th>
+<th style="text-align: left;"><code>EmbeddedRocksDBStateBackend</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>State Storage</strong></td>
+<td style="text-align: left;">Unserialized Java objects on JVM Heap.</td>
+<td style="text-align: left;">Serialized byte arrays inside native RocksDB C++ instances.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Read Latency</strong></td>
+<td style="text-align: left;">Nanosecond-level (direct memory reference).</td>
+<td style="text-align: left;">Microsecond-level (requires de-serialization, cache/disk lookups).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Write Latency</strong></td>
+<td style="text-align: left;">Nanosecond-level.</td>
+<td style="text-align: left;">Microsecond-level (MemTable write + WAL bypass).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>State Size Limit</strong></td>
+<td style="text-align: left;">Bounded strictly by available Task Heap memory.</td>
+<td style="text-align: left;">Bounded by local disk/SSD capacity per node.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Garbage Collection</strong></td>
+<td style="text-align: left;">Significant pressure. High object churn increases risk of Stop-the-World pauses.</td>
+<td style="text-align: left;">Minimal pressure. Primary state lives in native C++ memory allocations.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Checkpoint Strategy</strong></td>
+<td style="text-align: left;">Full checkpoints by default (or savepoint-like deduplication). Slower for large states.</td>
+<td style="text-align: left;">Incremental checkpoints natively supported. Uploads only newly created SST files.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>CPU Overhead</strong></td>
+<td style="text-align: left;">Minimal (no serialization during operations).</td>
+<td style="text-align: left;">High (constant SerDe via TypeSerializers for every read/write).</td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 Production Memory Sizing Formulas</h3>
+<p>When using <code>EmbeddedRocksDBStateBackend</code>, native C++ memory must be managed directly via Flink's managed memory allocator to prevent Linux Kernel Out-Of-Memory (<code>OOMKilled</code>) termination events.</p>
+<p>Set the managed memory budget to contain RocksDB block caches and write buffers:</p>
+<p>$$\text{Managed Memory} = \text{Total TaskManager Memory} \times \text{taskmanager.memory.managed.fraction}$$</p>
+<p>Within native RocksDB operations, memory usage partitions across Column Families:</p>
+<p>$$\text{Memory per CF} = \text{WriteBuffer (MemTable) Size} \times \text{max_write_buffer_number} + \text{Block Cache Size}$$</p>
+<p>To prevent native memory leaks, ensure that <code>state.backend.rocksdb.memory.managed</code> is set to <code>true</code>. This tells Flink to apply the cache sizing calculation:</p>
+<p>$$\text{Block Cache Target} = \text{Managed Memory} \times (1.0 - \text{state.backend.rocksdb.memory.write-buffer-ratio} - \text{state.backend.rocksdb.memory.high-prio-pool-ratio})$$</p>
+<h3>2.3 Concrete Configuration Templates</h3>
+<h4>Baseline <code>flink-conf.yaml</code> for High-Throughput RocksDB</h4>
+<pre><code class="language-yaml"># ==============================================================================
+# State Backend: EmbeddedRocksDB with Managed Memory Isolation
+# ==============================================================================
+state.backend: rocksdb
+state.checkpoint.storage: filesystem
+state.checkpoints.dir: s3p://lakehouse-checkpoints-prod/flink-state/checkpoints
+state.savepoints.dir: s3p://lakehouse-checkpoints-prod/flink-state/savepoints
+state.backend.incremental: true
+
+# Control native RocksDB memory via Flink Managed Memory (prevents OOMKilled events)
+state.backend.rocksdb.memory.managed: true
+state.backend.rocksdb.memory.write-buffer-ratio: 0.4
+state.backend.rocksdb.memory.high-prio-pool-ratio: 0.1
+
+# Compaction &amp; Thread Tuning
+state.backend.rocksdb.thread.num: 4
+state.backend.rocksdb.compaction.style: LEVEL
+state.backend.rocksdb.use-bloom-filter: true
+state.backend.rocksdb.bloom-filter.bits-per-key: 10
+state.backend.rocksdb.bloom-filter.block-based-mode: false
+
+# Storage Directories (Multi-Spindle SSD mounts for RocksDB local spill)
+state.backend.rocksdb.localdir: /data01/flink/rocksdb,/data02/flink/rocksdb
+
+# ==============================================================================
+# TaskManager Total Memory Allocation (16GB Pod Example)
+# ==============================================================================
+taskmanager.memory.process.size: 16384m
+taskmanager.memory.flink.size: 14336m
+taskmanager.memory.jvm-metaspace.size: 512m
+taskmanager.memory.jvm-overhead.min: 1536m
+taskmanager.memory.jvm-overhead.max: 1536m
+
+# Flink Component Sub-Allocations
+taskmanager.memory.framework.heap.size: 256m
+taskmanager.memory.framework.off-heap.size: 128m
+taskmanager.memory.task.heap.size: 4096m
+taskmanager.memory.task.off-heap.size: 512m
+taskmanager.memory.managed.fraction: 0.45
+taskmanager.memory.network.fraction: 0.15
+taskmanager.memory.network.min: 1024m
+taskmanager.memory.network.max: 2048m
+</code></pre>
+<h4>Custom Options Factory for Advanced RocksDB Engine Tuning</h4>
+<pre><code class="language-java">package com.lakehouse.flink.state;
+
+import org.apache.flink.configuration.ConfigOption;
+import org.apache.flink.configuration.ConfigOptions;
+import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.contrib.streaming.state.ConfigurableRocksDBOptionsFactory;
+import org.rocksdb.BlockBasedTableConfig;
+import org.rocksdb.BloomFilter;
+import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.CompactionStyle;
+import org.rocksdb.DBOptions;
+import org.rocksdb.IndexType;
+import org.rocksdb.LRUCache;
+import org.rocksdb.TableFormatConfig;
+
+import java.util.Collection;
+
+public class HighThroughputRocksDBOptionsFactory implements ConfigurableRocksDBOptionsFactory {
+
+    @Override
+    public DBOptions createDBOptions(DBOptions currentOptions, Collection&lt;ClassLoader&gt; handles) {
+        return currentOptions
+            .setMaxOpenFiles(-1)
+            .setIncreaseParallelism(Runtime.getRuntime().availableProcessors())
+            .setMaxBackgroundJobs(6)
+            .setBytesPerSync(1048576); // 1MB sync pacing to stop disk stalls
+    }
+
+    @Override
+    public ColumnFamilyOptions createColumnOptions(ColumnFamilyOptions currentOptions, Collection&lt;ClassLoader&gt; handles) {
+        BlockBasedTableConfig tableConfig = new BlockBasedTableConfig();
+
+        // Block-based Bloom Filter optimization
+        tableConfig.setFilterPolicy(new BloomFilter(10.0, false));
+        tableConfig.setBlockSize(16 * 1024L); // 16KB blocks
+        tableConfig.setBlockCache(new LRUCache(256 * 1024 * 1024L)); // 256MB local cache fallback
+        tableConfig.setCacheIndexAndFilterBlocks(true);
+        tableConfig.setPinL0FilterAndIndexBlocksInCache(true);
+        tableConfig.setIndexType(IndexType.kTwoLevelIndexSearch);
+
+        return currentOptions
+            .setTableFormatConfig(tableConfig)
+            .setCompactionStyle(CompactionStyle.LEVEL)
+            .setWriteBufferSize(64 * 1024 * 1024L) // 64MB MemTable
+            .setMaxWriteBufferNumber(4)
+            .setMinWriteBufferNumberToMerge(2)
+            .setTargetFileSizeBase(64 * 1024 * 1024L)
+            .setLevelZeroFileNumCompactionTrigger(4);
+    }
+
+    @Override
+    public ConfigurableRocksDBOptionsFactory configure(ReadableConfig configuration) {
+        return this;
+    }
+}
+</code></pre>
+<hr />
+<h2>3. Fault Tolerance &amp; End-to-End Exactly-Once Semantics (EOS)</h2>
+<p>Flink's fault tolerance system coordinates snapshots across a streaming pipeline to ensure states can be recovered accurately after failures.</p>
+<h3>3.1 Asynchronous Barrier Snapshotting (ABS) Execution Flow</h3>
+<pre><code>Checkpoint Coordinator (JobMaster)
+     |
+     | 1. Broadcasts Barrier (ID: 42)
+     v
+[ Kafka Source ] ------------------------+
+     |                                    |
+     | Consumes Records                   | 2. Flushes partition offsets,
+     | Emits Barrier 42 downstream        |    takes synchronous state snapshot
+     v                                    v
+[ Process Function ]                 (State Backend Uploads)
+     |                                    |
+     | Receives Barrier 42 on Input 0     |
+     | (Blocks Input 0, awaits Input 1)   |
+     | Receives Barrier 42 on Input 1     |
+     | (Alignment Complete)               |
+     | Emits Barrier 42 downstream        | 3. Asynchronously uploads
+     v                                    |    local state to S3/GCS
+[ Two-Phase Commit Sink ]                 |
+     |                                    |
+     | Receives Barrier 42                |
+     | Ends pre-commit transaction        |
+     | Opens new transaction (ID: 43)     |
+     v                                    v
+Checkpoint Coordinator &lt;------------------+
+     |
+     | 4. All tasks acknowledged!
+     | Broadcasts COMMIT confirmation to all sinks
+     v
+[ Two-Phase Commit Sink ] -&gt; Commits transaction (ID: 42) to target system.
+</code></pre>
+<h3>3.2 Barrier Alignment vs. Unaligned Checkpoints</h3>
+<ul>
+<li><strong>Aligned Checkpoints:</strong> When an operator receives Checkpoint Barrier $N$ from an upstream channel, it suspends processing on that channel until it receives Barrier $N$ from <strong>all</strong> incoming channels. </li>
+<li><em>Downside:</em> In the presence of upstream data skew or downstream backpressure, barrier alignment pauses high-throughput channels, increasing end-to-end processing latency.</li>
+<li><strong>Unaligned Checkpoints:</strong> Operators do not wait for barriers to arrive on all channels. As soon as the first Barrier $N$ arrives, the operator immediately:</li>
+<li>Copies all in-flight buffers across upstream network channels directly into the checkpoint state.</li>
+<li>Forwards Barrier $N$ downstream without waiting for the slower channels.</li>
+<li>Writes downstream output buffers into the checkpoint state.</li>
+<li><em>Trade-off:</em> Checkpoint sizes grow significantly due to captured in-flight channel state, and recovery times scale up because in-flight records must be re-processed upon restart.</li>
+</ul>
+<h4>Unaligned Checkpoints Configuration</h4>
+<pre><code class="language-yaml">execution.checkpointing.unaligned: true
+execution.checkpointing.aligned-checkpoint-timeout: 15000ms # Only switch to unaligned if alignment takes &gt;15s
+execution.checkpointing.max-concurrent-checkpoints: 1
+</code></pre>
+<h3>3.3 The Two-Phase Commit (<code>TwoPhaseCommitSinkFunction</code>) Lifecycle</h3>
+<p>To achieve end-to-end exactly-once semantics from message sources (Kafka) to sinks, external sinks must participate in Flink’s checkpointing protocol via a two-phase commit:</p>
+<ol>
+<li><strong>Phase 1: Pre-Commit (Driven by Checkpoint Barrier Arrival)</strong></li>
+<li>Sink receives Barrier $N$.</li>
+<li>Sink closes its current open write transaction (e.g., transactional files written to temporary paths or open Kafka transactions).</li>
+<li>A snapshot of the uncommitted transaction metadata is flushed into Flink's managed state.</li>
+<li>Sink opens a new transaction handle for upcoming records belonging to Checkpoint $N+1$.</li>
+<li>Sink acknowledges Checkpoint $N$ back to the <code>CheckpointCoordinator</code>.</li>
+<li><strong>Phase 2: Commit (Driven by Checkpoint Success Callback)</strong></li>
+<li><code>CheckpointCoordinator</code> receives successful acknowledgments from every subtask in the graph.</li>
+<li><code>CheckpointCoordinator</code> broadcasts a <code>notifyCheckpointComplete(checkpointId)</code> callback down the topology.</li>
+<li>The sink operator receives this callback and formally commits the transaction associated with Checkpoint $N$ (e.g., atomic rename of directory paths, committing Iceberg metadata, or executing <code>commitTransaction()</code> in Kafka).</li>
+<li>If a TaskManager crashes before <code>notifyCheckpointComplete</code> finishes, the job restarts from Checkpoint $N$, reads the pending transaction descriptors from state, and re-executes Phase 2 idempotently.</li>
+</ol>
+<hr />
+<h2>4. Production Watermarking &amp; Event-Time Alignment</h2>
+<p>Watermarks serve as assertions of completeness in event-time processing. A watermark $W(t)$ informs operators that no records with an event timestamp $t' \le t$ should arrive.</p>
+<pre><code>Incoming Stream (Partitions)
+Partition 0: [e(10:01)] --- [e(10:03)] --- [e(10:04)] ---------&gt; Max Seen: 10:04
+Partition 1: [e(10:00)] --- [IDLE: No Data Traffic] -----------&gt; Skew Risk!
+                                                                      |
+With Idle Timeout: Partition 1 marked IDLE ---------------------------+
+Resulting Stream Watermark = 10:04 - 5s (Allowed Lateness)
+</code></pre>
+<h3>4.1 Production-Grade Watermark Implementation</h3>
+<pre><code class="language-java">package com.lakehouse.flink.watermarks;
+
+import org.apache.flink.api.common.eventtime.SerializableTimestampAssigner;
+import org.apache.flink.api.common.eventtime.Watermark;
+import org.apache.flink.api.common.eventtime.WatermarkGenerator;
+import org.apache.flink.api.common.eventtime.WatermarkOutput;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+
+import java.time.Duration;
+
+public class ResilientWatermarkStrategy&lt;T extends BaseMetricEvent&gt; implements WatermarkStrategy&lt;T&gt; {
+
+    private final Duration maxOutOfOrderness;
+    private final Duration idleTimeout;
+
+    public ResilientWatermarkStrategy(Duration maxOutOfOrderness, Duration idleTimeout) {
+        this.maxOutOfOrderness = maxOutOfOrderness;
+        this.idleTimeout = idleTimeout;
+    }
+
+    @Override
+    public WatermarkGenerator&lt;T&gt; createWatermarkGenerator(WatermarkGeneratorSupplier.Context context) {
+        return new BoundedOutOfOrdernessGenerator(maxOutOfOrderness.toMillis());
+    }
+
+    @Override
+    public SerializableTimestampAssigner&lt;T&gt; createTimestampAssigner(TimestampAssignerSupplier.Context context) {
+        return (event, recordTimestamp) -&gt; {
+            long ts = event.getEventTimestampMillis();
+            // Reject anomalous forward dates (e.g., clocks misconfigured &gt; 2 hours in the future)
+            long wallClock = System.currentTimeMillis();
+            if (ts &gt; wallClock + 7200000L) {
+                return wallClock;
+            }
+            return ts;
+        };
+    }
+
+    private static class BoundedOutOfOrdernessGenerator implements WatermarkGenerator&lt;BaseMetricEvent&gt; {
+        private final long maxOutOfOrdernessMillis;
+        private long currentMaxTimestamp;
+
+        public BoundedOutOfOrdernessGenerator(long maxOutOfOrdernessMillis) {
+            this.maxOutOfOrdernessMillis = maxOutOfOrdernessMillis;
+            this.currentMaxTimestamp = Long.MIN_VALUE + maxOutOfOrdernessMillis + 1;
+        }
+
+        @Override
+        public void onEvent(BaseMetricEvent event, long eventTimestamp, WatermarkOutput output) {
+            currentMaxTimestamp = Math.max(currentMaxTimestamp, eventTimestamp);
+        }
+
+        @Override
+        public void onPeriodicEmit(WatermarkOutput output) {
+            // Emit watermark periodically based on execution.checkpointing.interval
+            output.emitWatermark(new Watermark(currentMaxTimestamp - maxOutOfOrdernessMillis - 1));
+        }
+    }
+
+    public WatermarkStrategy&lt;T&gt; build() {
+        return this.withIdleness(this.idleTimeout);
+    }
+}
+</code></pre>
+<h3>4.2 Handling Skewed Sources with Watermark Alignment</h3>
+<p>When processing multi-partition Kafka topics where partition ingest rates vary, high-throughput partitions can advance the pipeline's watermark prematurely. This causes slower partitions to have their data dropped as late data.</p>
+<p>Use Flink’s Watermark Alignment feature to throttle faster source partitions:</p>
+<pre><code class="language-java">WatermarkStrategy&lt;MetricEvent&gt; alignedStrategy = WatermarkStrategy
+    .&lt;MetricEvent&gt;forBoundedOutOfOrderness(Duration.ofSeconds(10))
+    .withTimestampAssigner((event, timestamp) -&gt; event.getTimestamp())
+    .withIdleness(Duration.ofMinutes(1))
+    // Group partitions to align watermarks within a 30-second window
+    .withWatermarkAlignment(&quot;kafka-source-group&quot;, Duration.ofSeconds(30), Duration.ofSeconds(5));
+</code></pre>
+<ul>
+<li><strong>Alignment Mechanism:</strong> The subtask reading the fast partition polls its local watermark. If it advances more than 30 seconds ahead of the cluster-wide minimal watermark for <code>kafka-source-group</code>, Flink suspends reading on that partition's split until the other partitions catch up.</li>
+</ul>
+<hr />
+<h2>5. Low-Latency Lakehouse Committers (Apache Iceberg)</h2>
+<p>Writing streaming data into an ACID Lakehouse format (Apache Iceberg) with exactly-once guarantees requires converting continuous record streams into discrete atomic snapshot commits without generating millions of small files.</p>
+<h3>5.1 The Mechanics of the Flink-Iceberg Committer Pipeline</h3>
+<p>The official Flink Iceberg integration translates continuous dataflow into commits using a two-stage operator topology:</p>
+<pre><code>[ IcebergStreamWriter ] (Parallelism: N)
+   |  - Writes incoming records to local uncommitted parquet files (.parquet)
+   |  - On Checkpoint Barrier N:
+   |      - Flushes open files to S3/GCS.
+   |      - Sends DataFile descriptors (paths, counts, metrics) downstream.
+   v
+[ IcebergFilesCommitter ] (Parallelism: 1)
+   |  - Collects all DataFile descriptors emitted for Checkpoint N.
+   |  - Persists descriptors into local operator state.
+   |  - On notifyCheckpointComplete(N):
+   |      - Reads DataFile descriptors for Checkpoint N.
+   |      - Opens Iceberg Table Commit Transaction: AppendFiles or OverwriteFiles.
+   |      - Writes new metadata json &amp; updates table snapshot reference atomically.
+</code></pre>
+<pre><code>           +---------------------------------------------+
+           | Parallel Subtask 1: IcebergStreamWriter     |
+           | Writes local Parquet: s3://.../part-0.parquet|
+           +---------------------------------------------+
+                                  |
+                                  | Barrier N Emits DataFile Descriptors
+                                  v
++-------------------------------------------------------------------------------+
+| Non-Parallel Global Operator: IcebergFilesCommitter                           |
+| 1. Collects DataFiles from subtasks 1...N                                     |
+| 2. Waits for CheckpointCoordinator notifyCheckpointComplete(N)                |
+| 3. Writes Snapshot: metadata/v42.metadata.json                                |
+| 4. Atomically updates catalog pointer via Compare-And-Swap (CAS)              |
++-------------------------------------------------------------------------------+
+</code></pre>
+<h3>5.2 End-to-End Pipeline Configuration</h3>
+<pre><code class="language-java">package com.lakehouse.flink.pipeline;
+
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.kafka.source.KafkaSource;
+import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
+import org.apache.flink.formats.json.JsonDeserializationSchema;
+import org.apache.flink.streaming.api.CheckpointingMode;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.flink.CatalogLoader;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.sink.IcebergSink;
+import org.apache.iceberg.flink.sink.RowDataTaskWriterFactory;
+
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+
+public class ProductionStreamingLakehousePipeline {
+
+    public static void main(String[] args) throws Exception {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        // Checkpointing and State Configuration
+        env.enableCheckpointing(60000, CheckpointingMode.EXACTLY_ONCE);
+        CheckpointConfig checkpointConfig = env.getCheckpointConfig();
+        checkpointConfig.setMinPauseBetweenCheckpoints(30000);
+        checkpointConfig.setCheckpointTimeout(120000);
+        checkpointConfig.setMaxConcurrentCheckpoints(1);
+        checkpointConfig.setTolerableCheckpointFailureNumber(2);
+        checkpointConfig.setExternalizedCheckpointCleanup(
+            CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION
+        );
+
+        // Kafka Source
+        KafkaSource&lt;TelemetryEvent&gt; source = KafkaSource.&lt;TelemetryEvent&gt;builder()
+            .setBootstrapServers(&quot;kafka-broker-1:9092,kafka-broker-2:9092&quot;)
+            .setTopics(&quot;telemetry.events.raw&quot;)
+            .setGroupId(&quot;flink-lakehouse-ingest-group&quot;)
+            .setStartingOffsets(OffsetsInitializer.earliest())
+            .setValueOnlyDeserializer(new JsonDeserializationSchema&lt;&gt;(TelemetryEvent.class))
+            .build();
+
+        DataStream&lt;TelemetryEvent&gt; stream = env.fromSource(
+            source,
+            WatermarkStrategy.&lt;TelemetryEvent&gt;forBoundedOutOfOrderness(Duration.ofSeconds(15))
+                .withTimestampAssigner((event, timestamp) -&gt; event.getEventTimestamp())
+                .withIdleness(Duration.ofSeconds(60)),
+            &quot;KafkaSecureSource&quot;
+        );
+
+        // Catalog Properties Configuration
+        Map&lt;String, String&gt; catalogProperties = new HashMap&lt;&gt;();
+        catalogProperties.put(&quot;type&quot;, &quot;iceberg&quot;);
+        catalogProperties.put(&quot;catalog-type&quot;, &quot;rest&quot;);
+        catalogProperties.put(&quot;uri&quot;, &quot;https://iceberg-catalog.internal.net&quot;);
+        catalogProperties.put(&quot;warehouse&quot;, &quot;s3p://lakehouse-data-prod/warehouse/&quot;);
+        catalogProperties.put(&quot;io-impl&quot;, &quot;org.apache.iceberg.aws.s3.S3FileIO&quot;);
+
+        CatalogLoader catalogLoader = CatalogLoader.custom(
+            &quot;production_catalog&quot;,
+            catalogProperties,
+            new Configuration(),
+            &quot;org.apache.iceberg.rest.RESTCatalog&quot;
+        );
+
+        TableLoader tableLoader = TableLoader.fromCatalog(
+            catalogLoader, 
+            TableIdentifier.of(&quot;metrics_db&quot;, &quot;device_telemetry&quot;)
+        );
+
+        // Iceberg Sink Configuration
+        IcebergSink.Builder builder = IcebergSink.forRow(stream, TelemetrySchema.ROW_TYPE)
+            .tableLoader(tableLoader)
+            .tableEventTimeExtractor((row) -&gt; row.getLong(0))
+            .writeParallelism(16)
+            // Tuning file generation
+            .set(&quot;write.format.default&quot;, FileFormat.PARQUET.name())
+            .set(&quot;write.target-file-size-bytes&quot;, String.valueOf(128 * 1024 * 1024L)) // 128 MB target
+            .set(&quot;write.parquet.compression-codec&quot;, &quot;ZSTD&quot;)
+            .set(&quot;write.parquet.compression-level&quot;, &quot;7&quot;)
+            .set(&quot;commit.retry.num-retries&quot;, &quot;10&quot;)
+            .set(&quot;commit.retry.min-wait-ms&quot;, &quot;100&quot;)
+            .set(&quot;commit.retry.max-wait-ms&quot;, &quot;5000&quot;);
+
+        builder.append();
+
+        env.execute(&quot;Production-Telemetry-Ingestion-Pipeline&quot;);
+    }
+}
+</code></pre>
+<h3>5.3 Critical Mitigation Strategies: The Small Files &amp; Manifest Explosion Problem</h3>
+<p>Streaming into a Lakehouse can generate thousands of sub-optimal, fragmented files if commit rates are misconfigured:</p>
+<ol>
+<li><strong>Target File Sizing vs. Checkpoint Interval:</strong> </li>
+<li>An Iceberg commit <strong>must occur on every Flink checkpoint</strong>. If your checkpoint interval is 10 seconds, you trigger an Iceberg table commit every 10 seconds.</li>
+<li>If ingestion volume averages 10 MB/sec across 16 parallel tasks, a 10-second checkpoint interval generates 16 files of $\approx 6.25 \text{ MB}$ each, producing roughly 138,000 small files every 24 hours.</li>
+<li>
+<p><em>Rule of Thumb:</em> Set checkpoint intervals to at least <strong>60 to 180 seconds</strong> for streaming writes, and configure write distribution based on partition keys to minimize concurrent open files across TaskManagers.</p>
+</li>
+<li>
+<p><strong>Run Maintenance Pipelines Concurrently:</strong>
+   Never rely exclusively on Flink's committer for file layouts. Run scheduled Apache Iceberg maintenance jobs (via Spark, Trino, or Flink Actions) alongside your write pipelines:</p>
+</li>
+</ol>
+<p>```sql
+   -- Spark SQL Maintenance Script (Executes Hourly</p>
+</body>
+</html>
