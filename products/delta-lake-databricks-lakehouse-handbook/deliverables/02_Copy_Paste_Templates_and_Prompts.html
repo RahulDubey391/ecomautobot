@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Delta Lake & Databricks Architecture Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production PySpark, SQL &amp; Delta Live Tables (DLT) Templates</h1>
+<p>This module delivers 26 production-grade, copy-paste recipes, patterns, and configurations for Databricks and Delta Lake 3.x/4.x on Unity Catalog. Every script contains explicit schemas, configs, and error boundaries.</p>
+<hr />
+<h2>1. Enterprise SparkSession &amp; Unity Catalog Foundation</h2>
+<h3>Recipe 1: Production Engine SparkSession Bootstrap</h3>
+<p>Instantiate an enterprise-grade <code>SparkSession</code> configured for Unity Catalog, Adaptive Query Execution (AQE), RocksDB state storage, and aggressive shuffle management.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+def get_production_spark_session(app_name: str = &quot;Lakehouse-Production-Pipeline&quot;) -&gt; SparkSession:
+    return (
+        SparkSession.builder
+        .appName(app_name)
+        # Unity Catalog Catalog Plugin Configuration
+        .config(&quot;spark.sql.extensions&quot;, &quot;io.delta.sql.DeltaSparkSessionExtension&quot;)
+        .config(&quot;spark.sql.catalog.spark_catalog&quot;, &quot;org.apache.spark.sql.delta.catalog.DeltaCatalog&quot;)
+        # Adaptive Query Execution (AQE) Optimization
+        .config(&quot;spark.sql.adaptive.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.adaptive.coalescePartitions.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.adaptive.coalescePartitions.initialPartitionNum&quot;, &quot;2048&quot;)
+        .config(&quot;spark.sql.adaptive.coalescePartitions.minPartitionNum&quot;, &quot;32&quot;)
+        .config(&quot;spark.sql.adaptive.advisoryPartitionSizeInBytes&quot;, &quot;134217728&quot;)  # 128 MB
+        .config(&quot;spark.sql.adaptive.skewJoin.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.adaptive.skewJoin.skewedPartitionFactor&quot;, &quot;5&quot;)
+        .config(&quot;spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes&quot;, &quot;268435456&quot;)  # 256 MB
+        # Dynamic Partition Pruning &amp; Broadcast Control
+        .config(&quot;spark.sql.optimizer.dynamicPartitionPruning.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.sql.autoBroadcastJoinThreshold&quot;, &quot;67108864&quot;)  # 64 MB
+        # RocksDB State Store for Stateful Streaming &amp; Large Windows
+        .config(&quot;spark.sql.streaming.stateStore.providerClass&quot;, 
+                &quot;org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider&quot;)
+        # Optimized Writes and Auto Compaction Defaults
+        .config(&quot;spark.databricks.delta.optimizeWrite.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.databricks.delta.autoCompact.enabled&quot;, &quot;true&quot;)
+        # Schema and Parquet Serialization Standards
+        .config(&quot;spark.sql.parquet.datetimeRebaseModeInWrite&quot;, &quot;CORRECTED&quot;)
+        .config(&quot;spark.sql.parquet.int96RebaseModeInWrite&quot;, &quot;CORRECTED&quot;)
+        .config(&quot;spark.sql.session.timeZone&quot;, &quot;UTC&quot;)
+        .getOrCreate()
+    )
+
+spark = get_production_spark_session()
+</code></pre>
+<h3>Recipe 2: Unity Catalog Namespace &amp; Table Asserter</h3>
+<p>Enforces catalog, schema, and volume boundaries prior to executing ingestion jobs.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+from pyspark.sql.utils import AnalysisException
+
+def assert_uc_governance_hierarchy(
+    spark: SparkSession, 
+    catalog: str, 
+    schema: str, 
+    tables: list[str], 
+    volumes: list[str]
+) -&gt; None:
+    &quot;&quot;&quot;
+    Validates the existence of Unity Catalog components. 
+    Halts execution with precise systemic errors if dependencies fail.
+    &quot;&quot;&quot;
+    # 1. Assert Catalog
+    catalogs = [row.catalog for row in spark.sql(&quot;SHOW CATALOGS&quot;).collect()]
+    if catalog not in catalogs:
+        raise ValueError(f&quot;CRITICAL: Catalog '{catalog}' is missing or unauthorized.&quot;)
+
+    # 2. Assert Schema
+    spark.sql(f&quot;USE CATALOG {catalog}&quot;)
+    schemas = [row.databaseName for row in spark.sql(&quot;SHOW SCHEMAS&quot;).collect()]
+    if schema not in schemas:
+        raise ValueError(f&quot;CRITICAL: Schema '{catalog}.{schema}' does not exist.&quot;)
+
+    # 3. Assert Tables
+    spark.sql(f&quot;USE SCHEMA {schema}&quot;)
+    existing_tables = [row.tableName for row in spark.sql(&quot;SHOW TABLES&quot;).collect()]
+    for tbl in tables:
+        if tbl not in existing_tables:
+            raise AnalysisException(f&quot;CRITICAL: Required table '{catalog}.{schema}.{tbl}' is missing.&quot;)
+
+    # 4. Assert Volumes
+    existing_volumes = [row.volume_name for row in spark.sql(&quot;SHOW VOLUMES&quot;).collect()]
+    for vol in volumes:
+        if vol not in existing_volumes:
+            raise AnalysisException(f&quot;CRITICAL: Required Volume '{catalog}.{schema}.{vol}' is missing.&quot;)
+
+    print(f&quot;SUCCESS: Namespace {catalog}.{schema} verified with {len(tables)} tables and {len(volumes)} volumes.&quot;)
+
+assert_uc_governance_hierarchy(
+    spark=spark,
+    catalog=&quot;prod_enterprise&quot;,
+    schema=&quot;supply_chain&quot;,
+    tables=[&quot;dim_facilities&quot;, &quot;fct_inventory_snapshots&quot;],
+    volumes=[&quot;raw_landing_zone&quot;]
+)
+</code></pre>
+<h3>Recipe 3: Dynamic Idempotent Partition Overwrite</h3>
+<p>Overwrites only matching partitions dynamically without dropping or unlinking non-targeted partitions.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+
+def write_dynamic_partition_overwrite(
+    df: DataFrame, 
+    target_catalog: str, 
+    target_schema: str, 
+    target_table: str, 
+    partition_keys: list[str]
+) -&gt; None:
+    full_table_name = f&quot;{target_catalog}.{target_schema}.{target_table}&quot;
+
+    (
+        df.write
+        .format(&quot;delta&quot;)
+        .mode(&quot;overwrite&quot;)
+        .option(&quot;partitionOverwriteMode&quot;, &quot;dynamic&quot;)
+        .partitionBy(*partition_keys)
+        .saveAsTable(full_table_name)
+    )
+
+# Invocation: Re-process single day dynamically
+source_data = spark.table(&quot;prod_enterprise.supply_chain.stg_facility_metrics&quot;) \
+    .filter(F.col(&quot;metric_date&quot;) == &quot;2024-10-25&quot;)
+
+write_dynamic_partition_overwrite(
+    df=source_data,
+    target_catalog=&quot;prod_enterprise&quot;,
+    target_schema=&quot;supply_chain&quot;,
+    target_table=&quot;fct_daily_facility_metrics&quot;,
+    partition_keys=[&quot;metric_date&quot;]
+)
+</code></pre>
+<h3>Recipe 4: Schema Enforcement Guard with Strict Casting Engine</h3>
+<p>Forces incoming bronze data frames to strictly match a validated Silver StructType schema, routing malformed records to an isolation array.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+from pyspark.sql.types import StructType, StructField, StringType, TimestampType, DoubleType, LongType
+
+SILVER_SCHEMA = StructType([
+    StructField(&quot;transaction_id&quot;, StringType(), False),
+    StructField(&quot;customer_id&quot;, StringType(), False),
+    StructField(&quot;amount&quot;, DoubleType(), True),
+    StructField(&quot;retry_count&quot;, LongType(), True),
+    StructField(&quot;event_timestamp&quot;, TimestampType(), False)
+])
+
+def enforce_schema_with_corrupt_quarantine(df_raw: DataFrame, target_schema: StructType) -&gt; tuple[DataFrame, DataFrame]:
+    &quot;&quot;&quot;
+    Splits an incoming untyped/string-based DataFrame into valid and corrupted DataFrames.
+    &quot;&quot;&quot;
+    expressions = []
+    corruption_conditions = []
+
+    for field in target_schema.fields:
+        col_name = field.name
+        target_type = field.dataType
+
+        # Cast expression
+        cast_expr = F.col(col_name).cast(target_type).alias(col_name)
+        expressions.append(cast_expr)
+
+        # Nullability validation (if field cannot be null, catch null conversions)
+        if not field.nullable:
+            corruption_conditions.append(F.col(col_name).cast(target_type).isNull())
+
+    processed_df = df_raw.select(*expressions)
+
+    # Combined corruption condition
+    combined_corrupt_filter = corruption_conditions[0]
+    for cond in corruption_conditions[1:]:
+        combined_corrupt_filter = combined_corrupt_filter | cond
+
+    corrupt_df = processed_df.filter(combined_corrupt_filter)
+    valid_df = processed_df.filter(~combined_corrupt_filter)
+
+    return valid_df, corrupt_df
+
+# Usage
+raw_landing = spark.read.table(&quot;prod_enterprise.supply_chain.raw_partner_orders&quot;)
+valid_orders, invalid_orders = enforce_schema_with_corrupt_quarantine(raw_landing, SILVER_SCHEMA)
+
+invalid_orders.write.format(&quot;delta&quot;).mode(&quot;append&quot;).saveAsTable(&quot;prod_enterprise.supply_chain.quarantine_orders&quot;)
+valid_orders.write.format(&quot;delta&quot;).mode(&quot;append&quot;).saveAsTable(&quot;prod_enterprise.supply_chain.clean_orders&quot;)
+</code></pre>
+<hr />
+<h2>2. Production PySpark Read/Write Engine &amp; Liquid Clustering</h2>
+<h3>Recipe 5: Liquid Clustering Table Definition (DDL &amp; DataFrameWriterV2)</h3>
+<p>Liquid clustering replaces fixed Hive partitioning and legacy Z-Ordering with flexible clustering keys.</p>
+<pre><code class="language-sql">-- Production DDL with Liquid Clustering
+CREATE TABLE IF NOT EXISTS prod_enterprise.finance.fct_settlement_transactions (
+    transaction_id STRING NOT NULL,
+    account_id STRING NOT NULL,
+    counterparty_id STRING NOT NULL,
+    transaction_date DATE NOT NULL,
+    booking_timestamp TIMESTAMP NOT NULL,
+    currency_code STRING NOT NULL,
+    settlement_amount DECIMAL(18, 4) NOT NULL,
+    payload_hash STRING
+)
+USING DELTA
+CLUSTER BY (transaction_date, account_id, currency_code)
+TBLPROPERTIES (
+    'delta.tuneFileSizesForRewrites' = 'true',
+    'delta.enableDeletionVectors' = 'true',
+    'delta.minReaderVersion' = '3',
+    'delta.minWriterVersion' = '7'
+);
+</code></pre>
+<pre><code class="language-python"># Programmatic DataFrameWriterV2 creation with Liquid Clustering
+from pyspark.sql import DataFrame
+
+def create_liquid_clustered_table(df: DataFrame, full_table_name: str, cluster_keys: list[str]) -&gt; None:
+    (
+        df.writeTo(full_table_name)
+        .tableProperty(&quot;delta.enableDeletionVectors&quot;, &quot;true&quot;)
+        .tableProperty(&quot;delta.autoCompact&quot;, &quot;true&quot;)
+        .tableProperty(&quot;delta.optimizeWrite&quot;, &quot;true&quot;)
+        .clusterBy(*cluster_keys)
+        .createOrReplace()
+    )
+
+sample_df = spark.table(&quot;prod_enterprise.finance.stg_settlement_seed&quot;)
+create_liquid_clustered_table(
+    df=sample_df,
+    full_table_name=&quot;prod_enterprise.finance.fct_settlement_transactions_v2&quot;,
+    cluster_keys=[&quot;transaction_date&quot;, &quot;account_id&quot;]
+)
+</code></pre>
+<h3>Recipe 6: De-duplication on Append (Latest-Record Resolution Window)</h3>
+<p>Deduplicates incoming batches using window functions over non-deterministic payload inputs before writing to Gold.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
+
+def append_deduplicated_records(
+    df_batch: DataFrame, 
+    target_table: str, 
+    primary_keys: list[str], 
+    ordering_key: str
+) -&gt; None:
+    &quot;&quot;&quot;
+    Filters batch rows to retain only the latest record per primary key, 
+    preventing state-corruption duplicates on concurrent appends.
+    &quot;&quot;&quot;
+    window_spec = Window.partitionBy(*[F.col(k) for k in primary_keys]).orderBy(F.col(ordering_key).desc())
+
+    deduped_batch = (
+        df_batch
+        .withColumn(&quot;_dense_rank&quot;, F.row_number().over(window_spec))
+        .filter(F.col(&quot;_dense_rank&quot;) == 1)
+        .drop(&quot;_dense_rank&quot;)
+    )
+
+    (
+        deduped_batch.write
+        .format(&quot;delta&quot;)
+        .mode(&quot;append&quot;)
+        .saveAsTable(target_table)
+    )
+
+batch_input = spark.read.table(&quot;prod_enterprise.raw.iot_sensor_telemetry&quot;)
+append_deduplicated_records(
+    df_batch=batch_input,
+    target_table=&quot;prod_enterprise.silver.sensor_telemetry_deduped&quot;,
+    primary_keys=[&quot;sensor_id&quot;, &quot;telemetry_metric&quot;],
+    ordering_key=&quot;reading_timestamp&quot;
+)
+</code></pre>
+<h3>Recipe 7: Delta Column Mapping with Safe Drop and Rename</h3>
+<p>Applies column mapping metadata to eliminate full-table data rewrites during column name changes and drops.</p>
+<pre><code class="language-sql">-- Step 1: Upgrade existing table properties to support Column Mapping
+ALTER TABLE prod_enterprise.crm.dim_customers 
+SET TBLPROPERTIES (
+    'delta.columnMapping.mode' = 'name',
+    'delta.minReaderVersion' = '2',
+    'delta.minWriterVersion' = '5'
+);
+
+-- Step 2: Instantaneous non-blocking column rename (Metadata-only modification)
+ALTER TABLE prod_enterprise.crm.dim_customers 
+RENAME COLUMN legacy_phone_num TO mobile_number_e164;
+
+-- Step 3: Instantaneous structural column drop (Metadata-only modification)
+ALTER TABLE prod_enterprise.crm.dim_customers 
+DROP COLUMN internal_obsolete_notes;
+</code></pre>
+<h3>Recipe 8: Deterministic Hash Diffing for High-Volume Checksums</h3>
+<p>Generates predictable SHA-256 binary hash profiles across variable column sequences, isolating changed rows before executing expensive merge steps.</p>
+<pre><code class="language-python">from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
+
+def append_hash_diff_signature(
+    df: DataFrame, 
+    excluded_columns: list[str], 
+    hash_column_name: str = &quot;row_hash_sha256&quot;
+) -&gt; DataFrame:
+    &quot;&quot;&quot;
+    Sorts non-key columns, converts them to null-safe strings, and applies SHA-256 hashing.
+    &quot;&quot;&quot;
+    hashing_cols = sorted([col for col in df.columns if col not in excluded_columns])
+
+    # Coalesce null values to avoid hash collisions
+    coalesced_cols = [
+        F.coalesce(F.col(c).cast(&quot;string&quot;), F.lit(&quot;__NULL_SENTINEL__&quot;)) 
+        for c in hashing_cols
+    ]
+
+    return df.withColumn(
+        hash_column_name, 
+        F.sha2(F.concat_ws(&quot;||&quot;, *coalesced_cols), 256)
+    )
+
+# Execution
+source_df = spark.table(&quot;prod_enterprise.silver.crm_contacts&quot;)
+hashed_df = append_hash_diff_signature(
+    df=source_df,
+    excluded_columns=[&quot;contact_id&quot;, &quot;created_timestamp&quot;, &quot;updated_timestamp&quot;]
+)
+hashed_df.write.format(&quot;delta&quot;).mode(&quot;append&quot;).saveAsTable(&quot;prod_enterprise.silver.crm_contacts_hashed&quot;)
+</code></pre>
+<h3>Recipe 9: Predicate Pushdown and Parquet Column Pruning Validation</h3>
+<p>Verifies whether a critical query leverages partition skipping, liquid data skipping, or vector scanning via execution plan introspection.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+def validate_data_skipping(spark: SparkSession, query: str) -&gt; dict:
+    &quot;&quot;&quot;
+    Parses Spark Physical Query Plan to assert predicate pushdown status.
+    &quot;&quot;&quot;
+    df = spark.sql(query)
+    plan = df._jdf.queryExecution().executedPlan().toString()
+
+    results = {
+        &quot;is_partition_filters_pushed&quot;: &quot;PartitionFilters:&quot; in plan and &quot;PartitionFilters: []&quot; not in plan,
+        &quot;is_data_filters_pushed&quot;: &quot;PushedFilters:&quot; in plan and &quot;PushedFilters: []&quot; not in plan,
+        &quot;is_liquid_skipping_active&quot;: &quot;DeltaTableV2&quot; in plan and &quot;DataFilters&quot; in plan
+    }
+
+    if not (results[&quot;is_partition_filters_pushed&quot;] or results[&quot;is_data_filters_pushed&quot;]):
+        print(&quot;PERFORMANCE WARNING: Full scan detected. No filters were pushed to storage layer.&quot;)
+    else:
+        print(&quot;OPTIMAL: Query filters pushed directly to Delta Storage Layer.&quot;)
+
+    return results
+
+# Validate pushdown on large fact table
+validation = validate_data_skipping(
+    spark, 
+    &quot;SELECT * FROM prod_enterprise.finance.fct_settlement_transactions WHERE transaction_date = '2024-10-01' AND account_id = 'ACC-88392'&quot;
+)
+print(validation)
+</code></pre>
+<hr />
+<h2>3. Declarative Delta Live Tables (DLT) Framework</h2>
+<p>The following complete DLT pipeline demonstrates raw data ingestion, cleansing expectations, Change Data Capture (CDC), and dynamic aggregation.</p>
+<pre><code class="language-python">import dlt
+from pyspark.sql import functions as F
+
+# =========================================================================
+# RECIPE 10: BRONZE STREAMING INGESTION (Auto Loader + Schema Rescue)
+# =========================================================================
+@dlt.table(
+    name=&quot;dlt_bronze_orders&quot;,
+    comment=&quot;Raw streaming orders ingested via Auto Loader with rescue data schema tracking.&quot;,
+    table_properties={
+        &quot;quality&quot;: &quot;bronze&quot;,
+        &quot;pipelines.autoOptimize.managed&quot;: &quot;true&quot;,
+        &quot;delta.enableDeletionVectors&quot;: &quot;true&quot;
+    }
+)
+def dlt_bronze_orders():
+    return (
+        spark.readStream
+        .format(&quot;cloudFiles&quot;)
+        .option(&quot;cloudFiles.format&quot;, &quot;json&quot;)
+        .option(&quot;cloudFiles.schemaLocation&quot;, &quot;/Volumes/prod_enterprise/logistics/checkpoints/orders_schema&quot;)
+        .option(&quot;cloudFiles.schemaEvolutionMode&quot;, &quot;addNewColumns&quot;)
+        .option(&quot;cloudFiles.inferColumnTypes&quot;, &quot;true&quot;)
+        .option(&quot;cloudFiles.schemaHints&quot;, &quot;order_id STRING, customer_id STRING, order_amt DOUBLE, order_timestamp STRING&quot;)
+        .load(&quot;/Volumes/prod_enterprise/logistics/raw_landing_zone/orders/&quot;)
+        .withColumn(&quot;_ingestion_timestamp&quot;, F.current_timestamp())
+        .withColumn(&quot;_source_file&quot;, F.input_file_name())
+    )
+
+# =========================================================================
+# RECIPE 11: SILVER ENFORCEMENT WITH MULTI-TIER DATA QUALITY EXPECTATIONS
+# =========================================================================
+@dlt.table(
+    name=&quot;dlt_silver_orders_clean&quot;,
+    comment=&quot;Enriched Silver orders verified with rigorous quarantine and fail expectations.&quot;
+)
+@dlt.expect_or_drop(&quot;valid_order_id&quot;, &quot;order_id IS NOT NULL&quot;)
+@dlt.expect_or_fail(&quot;non_negative_amount&quot;, &quot;order_amt &gt;= 0.0&quot;)
+@dlt.expect(&quot;reasonable_timestamp&quot;, &quot;order_timestamp &gt;= '2020-01-01'&quot;)
+def dlt_silver_orders_clean():
+    return (
+        dlt.read_stream(&quot;dlt_bronze_orders&quot;)
+        .select(
+            F.col(&quot;order_id&quot;).cast(&quot;string&quot;),
+            F.col(&quot;customer_id&quot;).cast(&quot;string&quot;),
+            F.col(&quot;order_amt&quot;).cast(&quot;decimal(12, 2)&quot;),
+            F.to_timestamp(&quot;order_timestamp&quot;).alias(&quot;order_datetime&quot;),
+            F.col(&quot;_ingestion_timestamp&quot;)
+        )
+    )
+
+# =========================================================================
+# RECIPE 12: SILVER CDC SCD TYPE 1 MERGE (APPLY CHANGES INTO)
+# =========================================================================
+dlt.create_streaming_table(
+    name=&quot;dlt_silver_orders_active&quot;,
+    comment=&quot;Latest state of active orders tracking mutating status events.&quot;,
+    table_properties={&quot;delta.enableDeletionVectors&quot;: &quot;true&quot;}
+)
+
+dlt.apply_changes(
+    target=&quot;dlt_silver_orders_active&quot;,
+    source=&quot;dlt_silver_orders_clean&quot;,
+    keys=[&quot;order_id&quot;],
+    sequence_by=&quot;order_datetime&quot;,
+    ignore_null_updates=False,
+    stored_as_scd_type=1
+)
+
+# =========================================================================
+# RECIPE 13: GOLD REAL-TIME AGGREGATIONS (Materialized View)
+# =========================================================================
+@dlt.table(
+    name=&quot;dlt_gold_daily_customer_metrics&quot;,
+    comment=&quot;Aggregated Gold table tracking daily sales velocity per customer.&quot;,
+    table_properties={
+        &quot;quality&quot;: &quot;gold&quot;,
+        &quot;delta.enableDeletionVectors&quot;: &quot;true&quot;
+    }
+)
+def dlt_gold_daily_customer_metrics():
+    return (
+        dlt.read(&quot;dlt_silver_orders_active&quot;)
+        .groupBy(
+            F.window(F.col(&quot;order_datetime&quot;), &quot;1 day&quot;).alias(&quot;time_window&quot;),
+            F.col(&quot;customer_id&quot;)
+        )
+        .agg(
+            F.sum(&quot;order_amt&quot;).alias(&quot;total_spend&quot;),
+            F.count(&quot;order_id&quot;).alias(&quot;total_order_count&quot;),
+            F.max(&quot;order_amt&quot;).alias(&quot;peak_single_order_amt&quot;)
+        )
+        .select(
+            F.col(&quot;time_window.start&quot;).alias(&quot;metric_date&quot;),
+            F.col(&quot;customer_id&quot;),
+            F.col(&quot;total_spend&quot;),
+            F.col(&quot;total_order_count&quot;),
+            F.col(&quot;peak_single_order_amt&quot;)
+        )
+    )
+</code></pre>
+<h3>Recipe 14: DLT Pipeline Spec (JSON Definition for Automation API / Bundles)</h3>
+<p>JSON asset specification for deploying this DLT pipeline using the Databricks CLI or REST API.</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;Production_Logistics_DLT_Engine&quot;,
+  &quot;storage&quot;: &quot;dbfs:/pipelines/production_logistics&quot;,
+  &quot;target&quot;: &quot;prod_enterprise_logistics&quot;,
+  &quot;continuous&quot;: false,
+  &quot;development&quot;: false,
+  &quot;channel&quot;: &quot;CURRENT&quot;,
+  &quot;photon&quot;: true,
+  &quot;libraries&quot;: [
+    {
+      &quot;notebook&quot;: {
+        &quot;path&quot;: &quot;/Repos/Production/DataPipelines/dlt_pipeline_orders_core&quot;
+      }
+    }
+  ],
+  &quot;clusters&quot;: [
+    {
+      &quot;label&quot;: &quot;default&quot;,
+      &quot;autoscale&quot;: {
+        &quot;min_workers&quot;: 2,
+        &quot;max_workers&quot;: 10,
+        &quot;mode&quot;: &quot;ENHANCED&quot;
+      },
+      &quot;custom_tags&quot;: {
+        &quot;CostCenter&quot;: &quot;Finance-Logistics-7741&quot;,
+        &quot;Environment&quot;: &quot;Production&quot;
+      },
+      &quot;spark_conf&quot;: {
+        &quot;spark.sql.streaming.stateStore.providerClass&quot;: &quot;org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider&quot;
+      }
+    }
+  ],
+  &quot;notifications&quot;: [
+    {
+      &quot;email_recipients&quot;: [&quot;dataops_pager@company.com&quot;],
+      &quot;alerts&quot;: [&quot;on-update-fatal-failure&quot;, &quot;on-update-failure&quot;]
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>4. Advanced Merge Patterns &amp; SCD Type 2</h2>
+<h3>Recipe 15: ANSI SQL Native SCD Type 2 MERGE Pattern</h3>
+<p>Tracks changing entity attributes over time using standard SQL. It identifies changes, closes out old records, and inserts new versions within an atomic transaction.</p>
+<pre><code class="language-sql">-- Target table definition
+CREATE TABLE IF NOT EXISTS prod_enterprise.crm.dim_customers_scd2 (
+    customer_pk BIGINT GENERATED ALWAYS AS IDENTITY,
+    customer_id STRING NOT NULL,
+    email_address STRING,
+    credit_tier STRING,
+    country_code STRING,
+    effective_start_timestamp TIMESTAMP NOT NULL,
+    effective_end_timestamp TIMESTAMP,
+    is_current BOOLEAN NOT NULL
+)
+USING DELTA
+CLUSTER BY (customer_id, is_current);
+
+-- Staging merge query executing SCD Type 2
+MERGE INTO prod_enterprise.crm.dim_customers_scd2 AS target
+USING (
+    -- Subquery identifying new rows and records requiring closure
+    SELECT 
+        source.customer_id AS merge_key, 
+        source.*
+    FROM prod_enterprise.crm.stg_customer_updates AS source
+
+    UNION ALL
+
+    SELECT 
+        NULL AS merge_key, 
+        source.*
+    FROM prod_enterprise.crm.stg_customer_updates AS source
+    JOIN prod_enterprise.crm.dim_customers_scd2 AS target
+      ON source.customer_id = target.customer_id
+     AND target.is_current = true
+    WHERE (
+        target.email_address &lt;&gt; source.email_address 
+        OR target.credit_tier &lt;&gt; source.credit_tier 
+        OR target.country_code &lt;&gt; source.country_code
+    )
+) AS staged_changes
+ON target.customer_id = staged_changes.merge_key
+WHEN MATCHED AND target.is_current = true AND (
+    target.email_address &lt;&gt; staged_changes.email_address 
+    OR target.credit_tier &lt;&gt; staged_changes.credit_tier 
+    OR target.country_code &lt;&gt; staged_changes.country_code
+) THEN
+  UPDATE SET 
+    target.effective_end_timestamp = staged_changes.updated_timestamp,
+    target.is_current = false
+WHEN NOT MATCHED THEN
+  INSERT (
+    customer_id,
+    email_address,
+    credit_tier,
+    country_code,
+    effective_start_timestamp,
+    effective_end_timestamp,
+    is_current
+  )
+  VALUES (
+    staged_changes.customer_id,
+    staged_changes.email_address,
+    staged_changes.credit_tier,
+    staged_changes.country_code,
+    staged_changes.updated_timestamp,
+    NULL,
+    true
+  );
+</code></pre>
+<h3>Recipe 16: PySpark DeltaTable SCD Type 2 Framework</h3>
+<p>High-performance programmatic SCD Type 2 implementation using the <code>DeltaTable</code> API.</p>
+<p>```python
+from delta.tables import DeltaTable
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F</p>
+<p>def execute_scd_type2_merge(
+    spark: SparkSession,
+    target_table_name: str,
+    updates_df: DataFrame,
+    primary_key: str,
+    track_columns: list[str],
+    effective_timestamp_col: str
+) -&gt; None:
+    target_delta = DeltaTable.forName(spark, target_table_name)
+    target_df = target_delta.toDF()</p>
+<pre><code># Isolate modified rows
+current_target = target_df.filter(F.col("is_current") == True)
+
+joined_stg = (
+    updates_df.alias("src")
+    .join(current_target.alias("tgt"), on=primary_key, how="inner")
+)
+
+# Construct change detector predicate
+change_conditions = [
+    F.col(f"src.{col}") != F.col(f"tgt.{col}") 
+    for col in track_columns
+]
+combined_change_condition = change_conditions[0]
+for cond in change_conditions[1:]:
+    combined_change_condition = combined_change_condition | cond
+
+changed_records = joined_stg.filter(combined_change_condition).select(f"src.{primary_key}")
+
+# Prep staging dataset: Stage 1 = records that expire current row; Stage 2 = new row inserts
+updates_with_null_key = (
+    updates_df.join(changed_records, on=primary_key, how="inner
+</code></pre>
+</body>
+</html>

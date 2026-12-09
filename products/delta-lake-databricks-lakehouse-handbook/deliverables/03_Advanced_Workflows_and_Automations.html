@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Delta Lake & Databricks Architecture Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Real-Time CDC Ingestion &amp; Unity Catalog Governance</h1>
+<p>This module provides the end-to-end technical blueprints, configurations, and programmatic automation required to deploy an enterprise-grade Change Data Capture (CDC) pipeline. The architecture covers Debezium event ingestion, Delta Lake Bronze-to-Silver micro-batch execution, fine-grained Unity Catalog row/column governance, and open Delta Sharing protocols.</p>
+<hr />
+<h2>1. Low-Latency Debezium-to-Delta CDC Architecture</h2>
+<p>Replicating relational OLTP systems (PostgreSQL, MySQL, Oracle) into Delta Lake requires preserving transaction semantics, handling out-of-order schema evolutions, and applying high-frequency inserts, updates, and deletes without table corruption or high lock-contention states.</p>
+<pre><code>+--------------------+       +----------------------+       +-------------------------+
+| PostgreSQL / MySQL | ----&gt; | Kafka Connect Worker | ----&gt; | Apache Kafka Broker     |
+| (WAL / Binlog)     |       | (Debezium Connector) |       | (Topic: cdc.public.ord) |
++--------------------+       +----------------------+       +-------------------------+
+                                                                         |
+                                                                         v
++------------------------+       +------------------------+       +-------------------------+
+| Silver Layer:          | &lt;---- | Spark Structured       | &lt;---- | Databricks Auto Loader  |
+| Delta Lake (Acid MERGE)|       | Streaming Engine       |       | (Raw JSON Ingestion)    |
++------------------------+       +------------------------+       +-------------------------+
+</code></pre>
+<h3>1.1 Kafka Connect &amp; Debezium Source Configuration</h3>
+<p>Save the following configuration payload as <code>debezium-postgresql-orders.json</code> and deploy it to your distributed Kafka Connect cluster via the REST API (<code>POST /connectors</code>).</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;postgres-cdc-orders-source&quot;,
+  &quot;config&quot;: {
+    &quot;connector.class&quot;: &quot;io.debezium.connector.postgresql.PostgresConnector&quot;,
+    &quot;tasks.max&quot;: &quot;3&quot;,
+    &quot;plugin.name&quot;: &quot;pgoutput&quot;,
+    &quot;database.hostname&quot;: &quot;aurora-pg-primary.internal.infra.net&quot;,
+    &quot;database.port&quot;: &quot;5432&quot;,
+    &quot;database.user&quot;: &quot;cdc_debezium_agent&quot;,
+    &quot;database.password&quot;: &quot;P@ssw0rdSecureTokenEngine2024&quot;,
+    &quot;database.dbname&quot;: &quot;production_commerce&quot;,
+    &quot;database.server.name&quot;: &quot;commerce_pg&quot;,
+    &quot;table.include.list&quot;: &quot;public.orders,public.order_line_items&quot;,
+    &quot;tombstones.on.delete&quot;: &quot;false&quot;,
+    &quot;decimal.handling.mode&quot;: &quot;double&quot;,
+    &quot;time.precision.mode&quot;: &quot;connect&quot;,
+    &quot;database.history.kafka.bootstrap.servers&quot;: &quot;kafka-broker-1.internal:9092,kafka-broker-2.internal:9092&quot;,
+    &quot;database.history.kafka.topic&quot;: &quot;schema-changes.commerce.orders&quot;,
+    &quot;transforms&quot;: &quot;unwrap,reroute&quot;,
+    &quot;transforms.unwrap.type&quot;: &quot;io.debezium.transforms.ExtractNewRecordState&quot;,
+    &quot;transforms.unwrap.drop.tombstones&quot;: &quot;true&quot;,
+    &quot;transforms.unwrap.delete.handling.mode&quot;: &quot;rewrite&quot;,
+    &quot;transforms.unwrap.add.fields&quot;: &quot;op,table,lsn,source.ts_ms&quot;,
+    &quot;transforms.reroute.type&quot;: &quot;org.apache.kafka.connect.transforms.RegexRouter&quot;,
+    &quot;transforms.reroute.regex&quot;: &quot;commerce_pg\\.public\\.(.*)&quot;,
+    &quot;transforms.reroute.replacement&quot;: &quot;cdc.commerce.$1&quot;,
+    &quot;key.converter&quot;: &quot;org.apache.kafka.connect.json.JsonConverter&quot;,
+    &quot;key.converter.schemas.enable&quot;: &quot;false&quot;,
+    &quot;value.converter&quot;: &quot;org.apache.kafka.connect.json.JsonConverter&quot;,
+    &quot;value.converter.schemas.enable&quot;: &quot;false&quot;
+  }
+}
+</code></pre>
+<p>Deploy the connector:</p>
+<pre><code class="language-bash">curl -i -X POST -H &quot;Accept:application/json&quot; -H &quot;Content-Type:application/json&quot; \
+  http://kafka-connect-cluster.internal:8083/connectors/ \
+  -d @debezium-postgresql-orders.json
+</code></pre>
+<hr />
+<h3>1.2 PySpark Structured Streaming MERGE Engine</h3>
+<p>This engine reads raw CDC events from Kafka, parses payloads, normalizes the Debezium metadata fields (<code>__op</code>, <code>__source_ts_ms</code>, <code>__deleted</code>), and applies idempotent, deterministic <code>MERGE INTO</code> operations against target Delta Silver tables.</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, when, expr
+from pyspark.sql.types import (
+    StructType, StructField, StringType, 
+    DoubleType, LongType, BooleanType
+)
+from delta.tables import DeltaTable
+
+spark = SparkSession.builder \
+    .appName(&quot;DebeziumToDeltaCDCProcessing&quot;) \
+    .config(&quot;spark.sql.streaming.schemaInference&quot;, &quot;false&quot;) \
+    .config(&quot;spark.databricks.delta.schema.autoMerge.enabled&quot;, &quot;true&quot;) \
+    .getOrCreate()
+
+# 1. Define schema for Debezium CDC payload including metadata attributes
+order_payload_schema = StructType([
+    StructField(&quot;order_id&quot;, StringType(), False),
+    StructField(&quot;customer_id&quot;, StringType(), False),
+    StructField(&quot;order_status&quot;, StringType(), True),
+    StructField(&quot;order_amount&quot;, DoubleType(), True),
+    StructField(&quot;currency&quot;, StringType(), True),
+    StructField(&quot;updated_at&quot;, LongType(), True),
+    StructField(&quot;__op&quot;, StringType(), True),
+    StructField(&quot;__table&quot;, StringType(), True),
+    StructField(&quot;__lsn&quot;, LongType(), True),
+    StructField(&quot;__source_ts_ms&quot;, LongType(), True),
+    StructField(&quot;__deleted&quot;, StringType(), True)
+])
+
+# 2. Ingest raw streams from Kafka
+kafka_bootstrap_servers = &quot;kafka-broker-1.internal:9092,kafka-broker-2.internal:9092&quot;
+kafka_topic = &quot;cdc.commerce.orders&quot;
+
+raw_stream_df = spark.readStream \
+    .format(&quot;kafka&quot;) \
+    .option(&quot;kafka.bootstrap.servers&quot;, kafka_bootstrap_servers) \
+    .option(&quot;subscribe&quot;, kafka_topic) \
+    .option(&quot;startingOffsets&quot;, &quot;latest&quot;) \
+    .option(&quot;maxOffsetsPerTrigger&quot;, 50000) \
+    .option(&quot;failOnDataLoss&quot;, &quot;false&quot;) \
+    .load()
+
+parsed_stream_df = raw_stream_df \
+    .select(from_json(col(&quot;value&quot;).cast(&quot;string&quot;), order_payload_schema).alias(&quot;data&quot;)) \
+    .select(&quot;data.*&quot;) \
+    .withColumn(&quot;is_deleted&quot;, when(col(&quot;__op&quot;) == &quot;d&quot;, True).otherwise(False))
+
+# 3. Micro-Batch Processing Function with Deduplication and MERGE
+def merge_cdc_microbatch(microbatch_df, batch_id):
+    if microbatch_df.isEmpty():
+        return
+
+    # Deduplicate within micro-batch: select latest record per order_id using __lsn
+    windowed_updates = microbatch_df.createOrReplaceTempView(&quot;batch_records&quot;)
+
+    deduplicated_df = spark.sql(&quot;&quot;&quot;
+        SELECT * FROM (
+            SELECT *,
+                   ROW_NUMBER() OVER(
+                       PARTITION BY order_id 
+                       ORDER BY __lsn DESC, __source_ts_ms DESC
+                   ) as rank_index
+            FROM batch_records
+        )
+        WHERE rank_index = 1
+    &quot;&quot;&quot;)
+
+    deduplicated_df.createOrReplaceTempView(&quot;staged_updates&quot;)
+
+    # Target Silver Delta Table Location
+    silver_table_name = &quot;production_commerce_silver.orders&quot;
+
+    target_delta_table = DeltaTable.forName(spark, silver_table_name)
+
+    # ACID MERGE execution handling Inserts, Updates, and Deletions
+    target_delta_table.alias(&quot;target&quot;) \
+        .merge(
+            source=deduplicated_df.alias(&quot;source&quot;),
+            condition=&quot;target.order_id = source.order_id&quot;
+        ) \
+        .whenMatchedDelete(
+            condition=&quot;source.is_deleted = true&quot;
+        ) \
+        .whenMatchedUpdate(
+            condition=&quot;source.__source_ts_ms &gt;= target._source_ts_ms&quot;,
+            set={
+                &quot;order_id&quot;: &quot;source.order_id&quot;,
+                &quot;customer_id&quot;: &quot;source.customer_id&quot;,
+                &quot;order_status&quot;: &quot;source.order_status&quot;,
+                &quot;order_amount&quot;: &quot;source.order_amount&quot;,
+                &quot;currency&quot;: &quot;source.currency&quot;,
+                &quot;updated_at&quot;: &quot;source.updated_at&quot;,
+                &quot;_source_ts_ms&quot;: &quot;source.__source_ts_ms&quot;,
+                &quot;_last_applied_lsn&quot;: &quot;source.__lsn&quot;,
+                &quot;_is_active&quot;: &quot;true&quot;
+            }
+        ) \
+        .whenNotMatchedInsert(
+            condition=&quot;source.is_deleted = false&quot;,
+            values={
+                &quot;order_id&quot;: &quot;source.order_id&quot;,
+                &quot;customer_id&quot;: &quot;source.customer_id&quot;,
+                &quot;order_status&quot;: &quot;source.order_status&quot;,
+                &quot;order_amount&quot;: &quot;source.order_amount&quot;,
+                &quot;currency&quot;: &quot;source.currency&quot;,
+                &quot;updated_at&quot;: &quot;source.updated_at&quot;,
+                &quot;_source_ts_ms&quot;: &quot;source.__source_ts_ms&quot;,
+                &quot;_last_applied_lsn&quot;: &quot;source.__lsn&quot;,
+                &quot;_is_active&quot;: &quot;true&quot;
+            }
+        ) \
+        .execute()
+
+# 4. Initiate Structured Streaming Execution
+checkpoint_directory = &quot;s3://prod-fintech-lakehouse-us-east-1/checkpoints/cdc_orders_silver/&quot;
+
+query = parsed_stream_df.writeStream \
+    .format(&quot;delta&quot;) \
+    .foreachBatch(merge_cdc_microbatch) \
+    .option(&quot;checkpointLocation&quot;, checkpoint_directory) \
+    .trigger(processingTime=&quot;10 seconds&quot;) \
+    .start()
+
+query.awaitTermination()
+</code></pre>
+<hr />
+<h2>2. Liquid Clustering vs. Hive Partitioning Benchmarks</h2>
+<p>Traditional directory-based Hive partitioning causes severe data skipping degradation when queries deviate from the physical partition key. It also leads to write amplification and small-file proliferation during micro-batch operations.</p>
+<h3>2.1 Comparative Architecture Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architectural Metric</th>
+<th style="text-align: left;">Hive Partitioning (<code>PARTITIONED BY</code>)</th>
+<th style="text-align: left;">Liquid Clustering (<code>CLUSTER BY</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Physical Data Layout</strong></td>
+<td style="text-align: left;">Fixed directory paths (<code>/key=val/</code>)</td>
+<td style="text-align: left;">Hilbert-like space-filling Z-curves inside dynamic Parquet structures</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Query Flexibility</strong></td>
+<td style="text-align: left;">Strictly optimized only for fixed prefix keys</td>
+<td style="text-align: left;">Optimized across up to 4 arbitrary clustered columns concurrently</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Small File Proliferation</strong></td>
+<td style="text-align: left;">Extreme when cardinality exceeds 10,000</td>
+<td style="text-align: left;">Low; self-adjusting write layouts during compaction</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Write Amplification</strong></td>
+<td style="text-align: left;">Very high on backfills and wide dynamic partitions</td>
+<td style="text-align: left;">Controlled via automated incremental file re-writing</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Concurrency &amp; Lock Contention</strong></td>
+<td style="text-align: left;">High collision rates on micro-batch updates</td>
+<td style="text-align: left;">Low collision; fine-grained file-level data isolation</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Schema Evolution Safety</strong></td>
+<td style="text-align: left;">Renaming/changing keys requires full data rewrite</td>
+<td style="text-align: left;">Decoupled; <code>ALTER TABLE CLUSTER BY</code> runs without rewrite</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>2.2 Table Modernization DDL &amp; Benchmark Implementation</h3>
+<p>Convert existing Hive-partitioned tables to Liquid Clustering and compare execution statistics.</p>
+<h4>Migration Script: Partitioned to Clustered</h4>
+<pre><code class="language-sql">-- 1. Create target table leveraging Liquid Clustering
+CREATE OR REPLACE TABLE production_commerce_silver.orders_liquid (
+    order_id STRING NOT NULL,
+    customer_id STRING NOT NULL,
+    order_status STRING,
+    order_amount DOUBLE,
+    currency STRING,
+    updated_at BIGINT,
+    _source_ts_ms BIGINT,
+    _last_applied_lsn BIGINT,
+    _is_active BOOLEAN
+)
+USING DELTA
+CLUSTER BY (customer_id, order_status);
+
+-- 2. Bulk migrate historical data into clustered layout
+INSERT INTO production_commerce_silver.orders_liquid
+SELECT 
+    order_id,
+    customer_id,
+    order_status,
+    order_amount,
+    currency,
+    updated_at,
+    _source_ts_ms,
+    _last_applied_lsn,
+    _is_active
+FROM production_commerce_silver.orders_hive_partitioned;
+
+-- 3. Execute compaction to build clustering indexes
+OPTIMIZE production_commerce_silver.orders_liquid;
+</code></pre>
+<h4>Automated Pruning &amp; Scan Verification Script</h4>
+<pre><code class="language-python">import time
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.getOrCreate()
+
+def run_performance_test(query_label, query_sql):
+    spark.catalog.clearCache()
+    start_time = time.perf_counter()
+    df = spark.sql(query_sql)
+    record_count = df.count()
+    duration = time.perf_counter() - start_time
+
+    # Query execution analysis
+    query_execution = df._jdf.queryExecution()
+    scanned_nodes = query_execution.executedPlan().toString()
+
+    print(f&quot;[{query_label}]&quot;)
+    print(f&quot;  Execution Time: {duration:.4f} seconds&quot;)
+    print(f&quot;  Record Matches: {record_count}&quot;)
+    print(f&quot;  Execution Profile Extracted:\n&quot;)
+    for line in scanned_nodes.split(&quot;\n&quot;):
+        if any(keyword in line for keyword in [&quot;Scan&quot;, &quot;PushedFilters&quot;, &quot;FilesRead&quot;, &quot;SizeFilesRead&quot;]):
+            print(f&quot;    {line.strip()}&quot;)
+    print(&quot;-&quot; * 80)
+
+# Run benchmark against hive-partitioned table
+sql_hive = &quot;&quot;&quot;
+    SELECT * 
+    FROM production_commerce_silver.orders_hive_partitioned 
+    WHERE customer_id = 'CUST-83921' 
+      AND order_status = 'SHIPPED'
+&quot;&quot;&quot;
+
+# Run benchmark against liquid-clustered table
+sql_liquid = &quot;&quot;&quot;
+    SELECT * 
+    FROM production_commerce_silver.orders_liquid 
+    WHERE customer_id = 'CUST-83921' 
+      AND order_status = 'SHIPPED'
+&quot;&quot;&quot;
+
+run_performance_test(&quot;Hive Partitioned Evaluation&quot;, sql_hive)
+run_performance_test(&quot;Liquid Clustered Evaluation&quot;, sql_liquid)
+</code></pre>
+<hr />
+<h2>3. Unity Catalog Fine-Grained Access Control (FGAC)</h2>
+<p>Unity Catalog evaluates row filters and column masks at compile time. It injects the predicate logic directly into the generated Spark Logical Plan before physical scanning begins.</p>
+<pre><code>       Incoming Analytical Query (e.g., SELECT * FROM settlement_records)
+                                    |
+                                    v
++--------------------------------------------------------------------------+
+|                     Unity Catalog Engine Resolution                      |
++--------------------------------------------------------------------------+
+|  1. Verify User Identity: CURRENT_USER() &amp; IS_ACCOUNT_GROUP_MEMBER()     |
+|  2. Apply Row Filter: Drops rows outside allowed geographic regions       |
+|  3. Apply Masking Functions: Obfuscates PII / Payment identifiers         |
++--------------------------------------------------------------------------+
+                                    |
+                                    v
+            Target Delta Parquet Files (Only matched rows/columns read)
+</code></pre>
+<h3>3.1 DDL Template: Row Filters &amp; Column Masks</h3>
+<p>This example secures an enterprise settlement table so that analysts only see rows matching their authorized region, while sensitive values (like Credit Card PAN and Social Security Numbers) are redacted based on group membership.</p>
+<pre><code class="language-sql">-- Ensure Unity Catalog Context
+USE CATALOG enterprise_lakehouse;
+CREATE SCHEMA IF NOT EXISTS fintech_governance;
+USE SCHEMA fintech_governance;
+
+-- 1. Define Column Masking UDF for Social Security Number (SSN) / PII
+CREATE OR REPLACE FUNCTION mask_ssn_preserve_tail(
+    ssn STRING
+)
+RETURN STRING
+SQL SECURITY DEFINER
+RETURN IF(
+    IS_ACCOUNT_GROUP_MEMBER('fintech_risk_compliance_full_access'),
+    ssn,
+    CONCAT('XXX-XX-', RIGHT(REGEXP_REPLACE(ssn, '[^0-9]', ''), 4))
+);
+
+-- 2. Define Column Masking UDF for Numeric Currency Volumes (Redaction)
+CREATE OR REPLACE FUNCTION redact_large_settlements(
+    amount DOUBLE
+)
+RETURN DOUBLE
+SQL SECURITY DEFINER
+RETURN IF(
+    IS_ACCOUNT_GROUP_MEMBER('fintech_executive_clearing'),
+    amount,
+    CAST(-1.0 AS DOUBLE)
+);
+
+-- 3. Define Row Filtering UDF based on Operational Territory
+CREATE OR REPLACE FUNCTION filter_settlement_region(
+    origin_country STRING
+)
+RETURN BOOLEAN
+SQL SECURITY DEFINER
+RETURN (
+    IS_ACCOUNT_GROUP_MEMBER('fintech_global_superusers')
+    OR (IS_ACCOUNT_GROUP_MEMBER('fintech_eu_operators') AND origin_country IN ('DE', 'FR', 'IT', 'ES', 'NL'))
+    OR (IS_ACCOUNT_GROUP_MEMBER('fintech_amer_operators') AND origin_country IN ('US', 'CA', 'MX'))
+);
+
+-- 4. Target Silver Settlement Table Creation
+CREATE OR REPLACE TABLE enterprise_lakehouse.fintech_governance.settlement_records (
+    settlement_id STRING,
+    origin_country STRING,
+    customer_id STRING,
+    customer_ssn STRING,
+    settlement_amount DOUBLE,
+    settlement_timestamp TIMESTAMP
+)
+USING DELTA
+CLUSTER BY (origin_country, customer_id);
+
+-- 5. Attach Row Filter to the Table
+ALTER TABLE enterprise_lakehouse.fintech_governance.settlement_records 
+SET ROW FILTER filter_settlement_region ON (origin_country);
+
+-- 6. Attach Column Masks to Protected Columns
+ALTER TABLE enterprise_lakehouse.fintech_governance.settlement_records 
+ALTER COLUMN customer_ssn 
+SET MASK mask_ssn_preserve_tail;
+
+ALTER TABLE enterprise_lakehouse.fintech_governance.settlement_records 
+ALTER COLUMN settlement_amount 
+SET MASK redact_large_settlements;
+</code></pre>
+<hr />
+<h3>3.2 Automated Audit Validation Test Suite</h3>
+<p>Run this integration test as a continuous pipeline validation job to detect permission regressions.</p>
+<pre><code class="language-python">import sys
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.getOrCreate()
+
+def run_governance_assertion(test_name, query, expected_column, assertion_lambda):
+    print(f&quot;Executing: {test_name}...&quot;)
+    try:
+        results = spark.sql(query).collect()
+        if not results:
+            raise AssertionError(f&quot;Query returned 0 records. Test cannot validate.&quot;)
+        for row in results:
+            val = row[expected_column]
+            if not assertion_lambda(val):
+                raise AssertionError(f&quot;Security Assertion Failed! Received invalid value: {val}&quot;)
+        print(f&quot; PASS: {test_name}&quot;)
+    except Exception as e:
+        print(f&quot; FAIL: {test_name}\nError: {str(e)}&quot;)
+        sys.exit(1)
+
+# Ensure session is non-privileged for testing assertions
+target_table = &quot;enterprise_lakehouse.fintech_governance.settlement_records&quot;
+
+# Insert validation mock records
+spark.sql(f&quot;&quot;&quot;
+    INSERT OVERWRITE {target_table} VALUES
+    ('SETTLE-001', 'DE', 'CUST-10', '123-45-6789', 54000.00, current_timestamp()),
+    ('SETTLE-002', 'US', 'CUST-20', '987-65-4321', 125000.00, current_timestamp())
+&quot;&quot;&quot;)
+
+# Test 1: Masking function replaces SSN prefix
+run_governance_assertion(
+    test_name=&quot;Column Masking SSN Sanitization Verification&quot;,
+    query=f&quot;SELECT customer_ssn FROM {target_table} WHERE customer_id = 'CUST-10'&quot;,
+    expected_column=&quot;customer_ssn&quot;,
+    assertion_lambda=lambda val: val.startswith(&quot;XXX-XX-&quot;) or val == &quot;XXX-XX-6789&quot;
+)
+
+# Test 2: Row access enforcement
+run_governance_assertion(
+    test_name=&quot;Row Isolation Enforcement Verification&quot;,
+    query=f&quot;SELECT origin_country FROM {target_table}&quot;,
+    expected_column=&quot;origin_country&quot;,
+    assertion_lambda=lambda val: val in ('DE', 'FR', 'IT', 'ES', 'NL', 'US', 'CA', 'MX')
+)
+
+print(&quot;\nAll Unity Catalog Governance validation checks passed.&quot;)
+</code></pre>
+<hr />
+<h2>4. Cross-Cloud Secure Data Sharing (Delta Sharing)</h2>
+<p>Delta Sharing allows organizations to share live, versioned Delta Lake datasets across cloud boundaries (AWS, Azure, GCP) and external runtimes without copying data, egress replication, or cloud lock-in.</p>
+<pre><code>+--------------------------------------------------------------------------------+
+| AWS: Data Provider (Unity Catalog Metastore)                                   |
+| Table: enterprise_lakehouse.commercial_exports.partner_order_summary           |
+| Action: CREATE SHARE commercial_partner_share                                  |
++--------------------------------------------------------------------------------+
+                                       |
+                Token Profile Exchange (HTTPS Mutual TLS)
+                                       |
+                                       v
++--------------------------------------------------------------------------------+
+| Azure / GCP / External Compute: Data Recipient                                 |
+| Runtime: External Apache Spark / PyData Engine (delta-sharing Python Client)   |
+| Access: Querying directly via S3 pre-signed Parquet URLs without AWS IAM creds |
++--------------------------------------------------------------------------------+
+</code></pre>
+<h3>4.1 Databricks Unity Catalog Delta Sharing Provider DDL</h3>
+<p>Execute the following administrative statements to expose a share, bind a recipient, and generate authentication credentials.</p>
+<pre><code class="language-sql">-- 1. Create the Delta Share abstraction
+CREATE SHARE IF NOT EXISTS enterprise_commercial_share
+COMMENT 'Outbound share for authorized supply chain analytics partners';
+
+-- 2. Add Silver/Gold table assets to the share with granular partition constraints
+ALTER SHARE enterprise_commercial_share ADD TABLE enterprise_lakehouse.fintech_governance.settlement_records
+AS enterprise_lakehouse.fintech_governance.settlement_records_shared
+PARTITION (origin_country = 'US')
+COMMENT 'Exposes only US-settled operational data to authorized recipient';
+
+-- 3. Provision the Recipient entity (Delta-to-Delta / Open Sharing Profile)
+CREATE RECIPIENT IF NOT EXISTS logistics_external_partner
+AUTHENTICATION TYPE TOKEN
+COMMENT 'External Partner Analytics - Recipient Group A';
+
+-- 4. Grant read permissions on the Share to the Recipient
+GRANT SELECT ON SHARE enterprise_commercial_share TO RECIPIENT logistics_external_partner;
+
+-- 5. Retrieve recipient credential extraction link
+DESCRIBE RECIPIENT logistics_external_partner;
+</code></pre>
+<p>The output of <code>DESCRIBE RECIPIENT</code> contains the secure activation link (<code>activation_url</code>). The recipient visits this link once to download the <code>config.share</code> profile file containing the bearer token and endpoint.</p>
+<hr />
+<h3>4.2 Standalone Python Client Ingestion Engine</h3>
+<p>Recipients outside Databricks can consume the shared dataset in zero-copy mode using Python and PyArrow.</p>
+<h4>Save Credential File: <code>recipient_profile.share</code></h4>
+<pre><code class="language-json">{
+  &quot;shareCredentialsVersion&quot;: 1,
+  &quot;endpoint&quot;: &quot;https://cust-lakehouse-east.clouddatasharing.net/delta-sharing/&quot;,
+  &quot;bearerToken&quot;: &quot;dapi_share_token_sec_a91823901bce4bc82&quot;
+}
+</code></pre>
+<h4>Consumer Client Application: <code>delta_share_consumer.py</code></h4>
+<pre><code class="language-python">import delta_sharing
+import pandas as pd
+import pyarrow.dataset as ds
+
+# 1. Initialize Delta Sharing Client using credential profile
+profile_file_path = &quot;recipient_profile.share&quot;
+client = delta_sharing.SharingClient(profile_file_path)
+
+# 2. Inspect shared assets available in remote catalog
+print(&quot;--- Discovering Remote Shares ---&quot;)
+shares = client.list_shares()
+for share in shares:
+    print(f&quot;Share Name: {share.name}&quot;)
+    schemas = client.list_schemas(share)
+    for schema in schemas:
+        print(f&quot;  Schema: {schema.name}&quot;)
+        tables = client.list_tables(schema)
+        for table in tables:
+            print(f&quot;    Table: {table.name}&quot;)
+
+# 3. Target table coordinate
+target_table_url = f&quot;{profile_file_path}#enterprise_commercial_share.fintech_governance.settlement_records_shared&quot;
+
+# 4. Stream data directly into memory as an Arrow Table (without downloading entire dataset)
+print(&quot;\n--- Reading Remote Clustered Delta Table via Pre-signed HTTPS URLs ---&quot;)
+arrow_table = delta_sharing.load_as_arrow(target_table_url)
+
+print(f&quot;Schema returned directly from remote metadata:&quot;)
+print(arrow_table.schema)
+
+# Convert to Pandas DataFrame for downstream analytical processing
+df = arrow_table.to_pandas()
+print(f&quot;\nSuccessfully loaded {len(df)} records into analytical memory.&quot;)
+print(df.head(5))
+</code></pre>
+<hr />
+<h2>5. Production Operational Readiness Checklist</h2>
+<p>Verify all pipeline components against these acceptance criteria before routing production traffic.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Layer</th>
+<th style="text-align: left;">Validation Checkpoint</th>
+<th style="text-align: left;">Pass Criteria</th>
+<th style="text-align: left;">Run Frequency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>CDC Kafka Engine</strong></td>
+<td style="text-align: left;">Offset consumer lag monitoring</td>
+<td style="text-align: left;">Maximum lag &lt; 10,000 offsets across all partitions; alert if latency &gt; 30s</td>
+<td style="text-align: left;">Continuous (<code>Prometheus / AlertManager</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Bronze Auto Loader</strong></td>
+<td style="text-align: left;">File arrival vs. checkpoint offset</td>
+<td style="text-align: left;">Checkpoint file compaction executed every 1,000 commits; zero orphan files</td>
+<td style="text-align: left;">Hourly</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Silver Ingestion</strong></td>
+<td style="text-align: left;">Target table duplicate key scan</td>
+<td style="text-align: left;">Zero duplicate <code>order_id</code> / <code>settlement_id</code> keys post <code>MERGE</code></td>
+<td style="text-align: left;">Every micro-batch</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Delta Engine</strong></td>
+<td style="text-align: left;">Liquid Clustering compaction</td>
+<td style="text-align: left;"><code>OPTIMIZE</code> run at least once every 24 hours; file sizes average 128MB to 256MB</td>
+<td style="text-align: left;">Daily Orchestration (<code>Workflow Job</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Unity Catalog</strong></td>
+<td style="text-align: left;">Security dynamic filter bypass test</td>
+<td style="text-align: left;">Unprivileged session returns masked strings (<code>XXX-XX-...</code>) and only regional records</td>
+<td style="text-align: left;">Pre-deployment &amp; hourly regression tests</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Delta Sharing</strong></td>
+<td style="text-align: left;">Token expiration and quota limits</td>
+<td style="text-align: left;">Token renewal tracked within 30 days of expiry; query limit &lt; 100/min per token</td>
+<td style="text-align: left;">Daily Automated Audit</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

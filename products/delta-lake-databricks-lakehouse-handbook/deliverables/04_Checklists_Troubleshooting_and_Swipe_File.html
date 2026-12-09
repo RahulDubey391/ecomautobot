@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Delta Lake & Databricks Architecture Handbook</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Lakehouse Performance Audits, Cost Optimization &amp; Runbooks</h1>
+<p>This module provides production-grade runbooks, automated audit scripts, cluster configurations, and diagnostic heuristics for running Delta Lake and Databricks at scale. Every configuration, script, and policy in this document is designed for immediate enterprise deployment to eliminate small-file degradation, stabilize spot instance evictions, recover from catastrophic data pipeline failures, and eliminate Spark shuffle bottlenecks.</p>
+<hr />
+<h2>1. Databricks Spot Instance &amp; Cluster Rightsizing Framework</h2>
+<p>Running 100% On-Demand compute inflates Databricks DBUs and cloud infrastructure costs by 60–80%. Conversely, naive spot usage introduces pipeline failures through unhandled worker evictions during shuffle phases. Use the following architecture matrix to match workloads to instance topologies.</p>
+<h3>1.1 Compute Rightsizing Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Workload Profile</th>
+<th style="text-align: left;">Driver Node (AWS / Azure)</th>
+<th style="text-align: left;">Worker Node (AWS / Azure)</th>
+<th style="text-align: left;">Spot / On-Demand Split</th>
+<th style="text-align: left;">Photon Enabled</th>
+<th style="text-align: left;">Target File &amp; Shuffle Profile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Streaming Ingestion (DLT / Structured Streaming)</strong></td>
+<td style="text-align: left;"><code>m6i.xlarge</code> / <code>Standard_D4s_v5</code> (On-Demand)</td>
+<td style="text-align: left;"><code>c6i.2xlarge</code> / <code>Standard_F8s_v2</code></td>
+<td style="text-align: left;">100% On-Demand (Workers)</td>
+<td style="text-align: left;">No (I/O bound)</td>
+<td style="text-align: left;">Micro-batch writes; target 128 MB file sizes to reduce commit latency.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Heavy ETL / Transformations (Shuffle Heavy)</strong></td>
+<td style="text-align: left;"><code>m6i.2xlarge</code> / <code>Standard_D8s_v5</code> (On-Demand)</td>
+<td style="text-align: left;"><code>r6id.4xlarge</code> / <code>Standard_E16ds_v5</code> (NVMe local SSD)</td>
+<td style="text-align: left;">20% On-Demand / 80% Spot</td>
+<td style="text-align: left;">Yes</td>
+<td style="text-align: left;">Disk spill prevention; SSD-backed local storage for shuffle intermediates.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Ad-Hoc SQL &amp; BI (Databricks SQL / Serverless)</strong></td>
+<td style="text-align: left;">Serverless SQL Warehouse / Large</td>
+<td style="text-align: left;">Serverless SQL Warehouse / Large</td>
+<td style="text-align: left;">Fully managed by Databricks control plane</td>
+<td style="text-align: left;">Yes</td>
+<td style="text-align: left;">Auto-scaling enabled; 10-minute auto-stop; cached result sets in local NVMe.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Model Training / Batch Inference</strong></td>
+<td style="text-align: left;"><code>g5.2xlarge</code> / <code>Standard_NV36ads_A10_v5</code> (On-Demand)</td>
+<td style="text-align: left;"><code>g5.4xlarge</code> / <code>Standard_NV36ads_A10_v5</code></td>
+<td style="text-align: left;">100% Spot (with MLflow checkpointing)</td>
+<td style="text-align: left;">No</td>
+<td style="text-align: left;">High-memory GPU buffers; read-heavy via Delta caching.</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Enterprise Cluster Policy: Cost-Controlled Spot Autoscaling</h3>
+<p>Deploy this Unity Catalog-compliant Cluster Policy JSON via the Databricks Clusters API (<code>POST /api/2.0/policies/clusters/create</code>). It enforces:
+1. Strict auto-termination after 20 minutes of inactivity.
+2. Mandatory Spot instances for all worker nodes, with an On-Demand driver to protect Spark driver state.
+3. Node type whitelisting to prevent accidental deployment of unoptimized or unbudgeted instances.
+4. Auto-tagging for cloud FinOps chargeback.</p>
+<pre><code class="language-json">{
+  &quot;autotermination_minutes&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: 20,
+    &quot;hidden&quot;: false
+  },
+  &quot;spark_conf.spark.databricks.cluster.profile&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;singleNode&quot;,
+    &quot;hidden&quot;: true
+  },
+  &quot;azure_attributes.availability&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;SPOT_WITH_FALLBACK_AZURE&quot;,
+    &quot;hidden&quot;: false
+  },
+  &quot;aws_attributes.availability&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;SPOT_WITH_FALLBACK&quot;,
+    &quot;hidden&quot;: false
+  },
+  &quot;aws_attributes.first_on_demand&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: 1,
+    &quot;hidden&quot;: false
+  },
+  &quot;aws_attributes.spot_bid_price_percent&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: 100,
+    &quot;hidden&quot;: true
+  },
+  &quot;node_type_id&quot;: {
+    &quot;type&quot;: &quot;allowlist&quot;,
+    &quot;values&quot;: [
+      &quot;r6id.xlarge&quot;,
+      &quot;r6id.2xlarge&quot;,
+      &quot;r6id.4xlarge&quot;,
+      &quot;m6i.xlarge&quot;,
+      &quot;m6i.2xlarge&quot;
+    ],
+    &quot;defaultValue&quot;: &quot;r6id.2xlarge&quot;
+  },
+  &quot;driver_node_type_id&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;m6i.xlarge&quot;,
+    &quot;hidden&quot;: false
+  },
+  &quot;autoscale.min_workers&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: 2
+  },
+  &quot;autoscale.max_workers&quot;: {
+    &quot;type&quot;: &quot;range&quot;,
+    &quot;maxValue&quot;: 16,
+    &quot;defaultValue&quot;: 4
+  },
+  &quot;custom_tags.CostCenter&quot;: {
+    &quot;type&quot;: &quot;pattern&quot;,
+    &quot;pattern&quot;: &quot;CC-[0-9]{4}-[A-Z]{3}&quot;,
+    &quot;hidden&quot;: false
+  },
+  &quot;custom_tags.Environment&quot;: {
+    &quot;type&quot;: &quot;allowlist&quot;,
+    &quot;values&quot;: [&quot;Production&quot;, &quot;Staging&quot;, &quot;Dev&quot;],
+    &quot;defaultValue&quot;: &quot;Production&quot;
+  },
+  &quot;spark_conf.spark.decommission.enabled&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;true&quot;
+  },
+  &quot;spark_conf.spark.storage.decommission.enabled&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;true&quot;
+  },
+  &quot;spark_conf.spark.storage.decommission.shuffleBlocks.enabled&quot;: {
+    &quot;type&quot;: &quot;fixed&quot;,
+    &quot;value&quot;: &quot;true&quot;
+  }
+}
+</code></pre>
+<h3>1.3 Spot Instance Eviction Mitigation Runbook</h3>
+<p>When a cloud provider signals spot instance termination (2-minute warning on AWS EC2, 30-second warning on Azure), an unoptimized Spark cluster drops shuffle files stored on the evicting worker's local disk, triggering <code>FetchFailedException</code>, stage retries, and eventual job failure.</p>
+<p>Execute this 3-step mitigation protocol:</p>
+<ol>
+<li><strong>Activate Node Decommissioning:</strong> Set these Spark runtime flags in the cluster init script or cluster configuration to migrate shuffle blocks and cached RDDs off the evicting node before termination completes:
+   <code>properties
+   spark.decommission.enabled true
+   spark.storage.decommission.enabled true
+   spark.storage.decommission.shuffleBlocks.enabled true
+   spark.storage.decommission.rddBlocks.enabled true</code></li>
+<li><strong>Isolate Driver from Eviction:</strong> Never allow the driver to run on a Spot instance. A lost worker forces task rescheduling; a lost driver aborts the entire Spark application, resets streaming checkpoints, and corrupts transactional locks.</li>
+<li><strong>Configure DLT Fallback Pipelines:</strong> For critical Delta Live Tables pipelines, set pipeline execution settings to use maintenance clusters with on-demand fallback:
+   <code>json
+   {
+     "clusters": [
+       {
+         "label": "default",
+         "aws_attributes": {
+           "availability": "SPOT_WITH_FALLBACK"
+         },
+         "autoscale": {
+           "min_workers": 2,
+           "max_workers": 10,
+           "mode": "ENHANCED"
+         }
+       }
+     ]
+   }</code></li>
+</ol>
+<hr />
+<h2>2. Small File &amp; Storage Layout Optimization Audit</h2>
+<p>File fragmentation destroys read performance through metadata bloat in the Delta log and high object store latency (<code>GET</code> requests on millions of sub-megabyte files).</p>
+<h3>2.1 Delta Auto-Optimization Configuration Swipe File</h3>
+<p>Apply these parameters at the Spark session level, or write them directly into table properties to enforce optimization continuously during ingestion.</p>
+<pre><code class="language-sql">-- Apply to an existing high-throughput Delta table
+ALTER TABLE corporate_lakehouse.gold.fact_orders SET TBLPROPERTIES (
+  -- Automatically compact small files during writes
+  'delta.autoOptimize.autoCompact' = 'true',
+  -- Optimize layout before writing to disk
+  'delta.autoOptimize.optimizeWrite' = 'true',
+  -- Target file size: 134217728 (128 MB) for fast point lookups, or 1073741824 (1 GB) for cold analytics
+  'delta.targetFileSize' = '134217728',
+  -- Retain historical logs for audit; balance metadata size
+  'delta.logRetentionDuration' = 'interval 30 days',
+  -- Configure tombstone purge interval for VACUUM operations
+  'delta.deletedFileRetentionDuration' = 'interval 7 days'
+);
+</code></pre>
+<h3>2.2 Table Health &amp; Storage Bloat Audit Script (PySpark)</h3>
+<p>Run this diagnostic job across catalogs to flag tables suffering from small file disease, high tombstone ratios (purged rows still occupying space in historical files), and stale statistics.</p>
+<pre><code class="language-python">import json
+from pyspark.sql import functions as F
+from pyspark.sql.types import DoubleType
+
+def audit_delta_table_health(fully_qualified_table_name: str) -&gt; dict:
+    &quot;&quot;&quot;
+    Analyzes physical file metrics, compaction efficiency, and tombstone bloat.
+    &quot;&quot;&quot;
+    # 1. Fetch metadata detail
+    detail_df = spark.sql(f&quot;DESCRIBE DETAIL {fully_qualified_table_name}&quot;)
+    detail_row = detail_df.select(
+        &quot;format&quot;,
+        &quot;numFiles&quot;,
+        &quot;sizeInBytes&quot;,
+        &quot;minReaderVersion&quot;,
+        &quot;minWriterVersion&quot;
+    ).collect()[0]
+
+    if detail_row[&quot;format&quot;] != &quot;delta&quot;:
+        raise ValueError(f&quot;Table {fully_qualified_table_name} is not a Delta table.&quot;)
+
+    num_files = detail_row[&quot;numFiles&quot;]
+    size_in_bytes = detail_row[&quot;sizeInBytes&quot;]
+
+    # Prevent division by zero on empty tables
+    if num_files == 0:
+        return {&quot;status&quot;: &quot;EMPTY&quot;, &quot;table&quot;: fully_qualified_table_name}
+
+    avg_file_size_mb = (size_in_bytes / num_files) / (1024 * 1024)
+
+    # 2. Extract transaction history metrics
+    history_df = spark.sql(f&quot;DESCRIBE HISTORY {fully_qualified_table_name} LIMIT 10&quot;)
+
+    # Calculate operation churn: count writes/updates since last OPTIMIZE
+    operations = [row[&quot;operation&quot;] for row in history_df.select(&quot;operation&quot;).collect()]
+    last_optimize_index = operations.index(&quot;OPTIMIZE&quot;) if &quot;OPTIMIZE&quot; in operations else -1
+
+    needs_compaction = False
+    needs_vacuum = False
+
+    # Heuristic rules for optimization requirements
+    if avg_file_size_mb &lt; 64.0 and num_files &gt; 50:
+        needs_compaction = True
+
+    if last_optimize_index &gt; 3 or last_optimize_index == -1:
+        needs_compaction = True
+
+    audit_payload = {
+        &quot;table&quot;: fully_qualified_table_name,
+        &quot;total_files&quot;: num_files,
+        &quot;total_size_gb&quot;: round(size_in_bytes / (1024 * 1024 * 1024), 2),
+        &quot;avg_file_size_mb&quot;: round(avg_file_size_mb, 2),
+        &quot;operations_since_last_optimize&quot;: last_optimize_index,
+        &quot;recommendation_compact&quot;: needs_compaction,
+        &quot;health_score&quot;: &quot;HEALTHY&quot; if not needs_compaction and avg_file_size_mb &gt;= 128.0 else &quot;DEGRADED&quot;
+    }
+
+    return audit_payload
+
+# Execute audit across gold layer
+target_table = &quot;corporate_lakehouse.gold.fact_orders&quot;
+health_metrics = audit_delta_table_health(target_table)
+print(json.dumps(health_metrics, indent=2))
+</code></pre>
+<h3>2.3 Partitioning to Liquid Clustering Migration Script</h3>
+<p>Hive-style partitioning (<code>PARTITIONED BY (region, date)</code>) causes catastrophic data skew and small file proliferation when high-cardinality columns are selected. Databricks Liquid Clustering replaces static partitioning with dynamic Z-order-like Hilbert curve clustering that adapts over time.</p>
+<p>Execute this non-blocking migration script to convert a legacy partitioned table to Liquid Clustering.</p>
+<pre><code class="language-sql">-- Step 1: Create a feature flag validation check
+-- Liquid Clustering requires Databricks Runtime 13.3 LTS or higher
+-- Min Delta writer version 7, reader version 3
+
+-- Step 2: Convert existing partitioned Delta table to support Liquid Clustering
+-- Note: Existing files are NOT rewritten instantly, avoiding multi-hour write locks
+ALTER TABLE corporate_lakehouse.gold.fact_orders
+CLUSTER BY (customer_id, order_date);
+
+-- Step 3: Trigger physical data reorganization incrementally
+-- Run in off-peak hours or batch by batch
+OPTIMIZE corporate_lakehouse.gold.fact_orders
+FULL;
+
+-- Step 4: Verify the clustering keys are active in the Delta transaction log
+DESCRIBE DETAIL corporate_lakehouse.gold.fact_orders;
+-- Column 'clusteringColumns' will now return array: [&quot;customer_id&quot;, &quot;order_date&quot;]
+</code></pre>
+<hr />
+<h2>3. Delta Time Travel &amp; Disaster Recovery Runbook</h2>
+<p>This runbook addresses pipeline failures caused by malformed batch overwrites, logic bugs that delete records, or unvalidated upstream source schema changes.</p>
+<pre><code>                     INCIDENT DETECTED (Data Corrupted/Missing)
+                                        │
+                                        ▼
+                   Identify Table &amp; Target Timestamp/Version
+                    (Run DESCRIBE HISTORY corporate.gold.orders)
+                                        │
+                    ┌───────────────────┴───────────────────┐
+                    ▼                                       ▼
+          [SCENARIO A: Full Recovery]              [SCENARIO B: Granular Fix]
+        Entire Table State Rollback            Surgical Data Restore (Join)
+                    │                                       │
+                    ▼                                       ▼
+         Execute RESTORE TABLE                  Identify Deleted Records via
+        To Target Version/Timestamp             Time Travel &amp; Re-Insert
+                    │                                       │
+                    └───────────────────┬───────────────────┘
+                                        │
+                                        ▼
+                         Validate Row Counts &amp; Integrity
+                                        │
+                                        ▼
+                          VACUUM Safety Audit (DO NOT RUN
+                          VACUUM until incident is closed)
+</code></pre>
+<h3>3.1 Incident Rollback Procedures</h3>
+<h4>Scenario A: The Table Was Overwritten or Corrupted Entirely</h4>
+<p>If an ingestion script executed an incorrect <code>mode("overwrite")</code> instead of <code>mode("append")</code>, utilize zero-copy in-place snapshot restoration.</p>
+<pre><code class="language-sql">-- 1. Identify the point-in-time prior to the corrupting event
+DESCRIBE HISTORY corporate_lakehouse.gold.fact_orders;
+
+-- 2. Validate row counts and state at target snapshot using Time Travel Read
+SELECT count(1) AS historic_row_count 
+FROM corporate_lakehouse.gold.fact_orders VERSION AS OF 14;
+
+-- 3. In-place instant atomic restoration
+-- This produces a single new forward Delta commit pointing back to historical file manifests
+RESTORE TABLE corporate_lakehouse.gold.fact_orders TO VERSION AS OF 14;
+
+-- 4. Verify table is functional
+DESCRIBE HISTORY corporate_lakehouse.gold.fact_orders LIMIT 1;
+-- Operation will display: RESTORE
+</code></pre>
+<h4>Scenario B: Accidental Row-Level Deletion / Corruption</h4>
+<p>When a subset of data was deleted via an unchecked <code>MERGE</code> or <code>DELETE</code> statement, surgically restore only the impacted records without reverting valid interleaved updates.</p>
+<pre><code class="language-python">from delta.tables import DeltaTable
+
+delta_target = DeltaTable.forName(spark, &quot;corporate_lakehouse.gold.fact_orders&quot;)
+
+# Isolate the corrupt commit timestamp/version
+target_recovery_version = 42
+
+# Read snapshot containing deleted data
+df_historical_slice = spark.read \
+    .option(&quot;versionAsOf&quot;, target_recovery_version) \
+    .table(&quot;corporate_lakehouse.gold.fact_orders&quot;) \
+    .filter(&quot;order_date &gt;= '2026-03-01' AND order_date &lt;= '2026-03-31'&quot;)
+
+# Read current snapshot to isolate missing rows
+df_current_slice = spark.read \
+    .table(&quot;corporate_lakehouse.gold.fact_orders&quot;) \
+    .filter(&quot;order_date &gt;= '2026-03-01' AND order_date &lt;= '2026-03-31'&quot;)
+
+# Anti-join to identify exact deleted primary keys
+df_missing_records = df_historical_slice.join(
+    df_current_slice,
+    on=&quot;order_id&quot;,
+    how=&quot;left_anti&quot;
+)
+
+# Re-insert records using Delta MERGE
+(delta_target.alias(&quot;target&quot;)
+    .merge(
+        df_missing_records.alias(&quot;source&quot;),
+        &quot;target.order_id = source.order_id&quot;
+    )
+    .whenNotMatchedInsertAll()
+    .execute()
+)
+</code></pre>
+<h3>3.2 The VACUUM Safety Checklist</h3>
+<p>Running <code>VACUUM</code> permanently removes physical files marked as obsolete by the transaction log older than the retention threshold.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Action Item</th>
+<th style="text-align: left;">Risk Level</th>
+<th style="text-align: left;">Validation Rule</th>
+<th style="text-align: left;">Command / Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>1. Verify Retention Duration</strong></td>
+<td style="text-align: left;">Critical</td>
+<td style="text-align: left;">NEVER bypass the 168-hour (7 days) safety limit in production.</td>
+<td style="text-align: left;">Ensure <code>spark.databricks.delta.vacuum.parallelDelete.enabled</code> is <code>true</code> for performance, but <code>spark.databricks.delta.retentionDurationCheck.enabled</code> is NEVER set to <code>false</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>2. Active Reader Verification</strong></td>
+<td style="text-align: left;">High</td>
+<td style="text-align: left;">Long-running queries reading historical snapshots will fail with <code>FileNotFoundException</code> if files are unlinked mid-query.</td>
+<td style="text-align: left;">Check active running Spark queries via Databricks Jobs API or SQL Warehouses console before executing cleanups.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>3. Dry-Run Verification</strong></td>
+<td style="text-align: left;">Medium</td>
+<td style="text-align: left;">Always confirm file count and bytes marked for physical deletion before permanent purge.</td>
+<td style="text-align: left;"><code>VACUUM corporate_lakehouse.gold.fact_orders DRY RUN;</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>4. Disaster Recovery Freeze</strong></td>
+<td style="text-align: left;">Critical</td>
+<td style="text-align: left;">If a data corruption incident is detected or suspected, immediately FREEZE all scheduled maintenance/vacuum tasks.</td>
+<td style="text-align: left;">Suspend all automated workflow jobs executing <code>VACUUM</code> across schemas until incident post-mortem resolves.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Spark Query Plan Optimization &amp; Anti-Pattern Diagnostic</h2>
+<h3>4.1 Physical Query Plan Diagnostic Heuristics</h3>
+<p>Inspect physical plans via <code>EXPLAIN FORMATTED &lt;query&gt;</code> or the Spark UI SQL DAG tab. Identify these critical red flags:</p>
+<pre><code>[QUERY PERFORMANCE BOTTLENECKS]
+├── 1. BroadcastNestedLoopJoin (BNLJ)
+│    └── DIAGNOSTIC: Cartesian product detected. Missing or non-equi join predicate.
+│    └── RESOLUTION: Enforce explicit join keys; enable crossJoin only if mathematically mandatory.
+│
+├── 2. Exchange hashpartitioning (Excessive Shuffling)
+│    └── DIAGNOSTIC: Shuffle partitions mismatching cluster cores or high cardinality skew.
+│    └── RESOLUTION: Turn on AQE; balance partitions using coalesce or adaptive target sizes.
+│
+├── 3. Spilled to Disk (Spill (Memory) / Spill (Disk))
+│    └── DIAGNOSTIC: Executor memory insufficient during Sort/Aggregation.
+│    └── RESOLUTION: Up-size worker memory tier (e.g., from compute-optimized to memory-optimized).
+│
+└── 4. Scan Scan filter (Missing Pushdown)
+     └── DIAGNOSTIC: Functions wrapped around partition/clustering keys (e.g., `WHERE year(order_date) = 2026`).
+     └── RESOLUTION: Rewrite to deterministic bounds: `WHERE order_date &gt;= '2026-01-01' AND order_date &lt; '2027-01-01'`.
+</code></pre>
+<h3>4.2 Skew Join Remediation: AQE Configuration vs Dynamic Salting</h3>
+<p>Data skew occurs when one partition contains millions of records while others contain thousands, leaving one Spark task stuck at 99% while other executors sit idle.</p>
+<h4>Approach A: Native Adaptive Query Execution (AQE) Optimization</h4>
+<p>Set these session configurations prior to running heavy joins:</p>
+<pre><code class="language-sql">-- Enable AQE
+SET spark.sql.adaptive.enabled = true;
+
+-- Enable AQE Skew Join handling
+SET spark.sql.adaptive.skewJoin.enabled = true;
+
+-- A partition is considered skewed when its size is larger than this factor times the median partition size
+SET spark.sql.adaptive.skewJoin.skewedPartitionFactor = 5;
+
+-- Minimum size threshold (in bytes) for a partition to be considered skewed (Default: 64MB)
+SET spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes = 67108864;
+
+-- Target size for post-shuffle partitions split by AQE
+SET spark.sql.adaptive.advisoryPartitionSizeInBytes = 134217728;
+</code></pre>
+<h4>Approach B: Deterministic Join Salting (For Non-AQE or Severe Skew)</h4>
+<p>When a primary key distribution (e.g., Nulls or default placeholder <code>customer_id = -1</code>) breaks AQE thresholds, salt the join key explicitly:</p>
+<pre><code class="language-python">from pyspark.sql import functions as F
+
+# Configuration: Salt split factor based on standard executor distribution
+SALT_FACTOR = 8
+
+# Left Table: Skewed data (Fact Table)
+df_skewed_fact = spark.table(&quot;corporate_lakehouse.bronze.raw_transactions&quot;)
+
+# Right Table: Uniform Dimension (Dim Customer)
+df_uniform_dim = spark.table(&quot;corporate_lakehouse.gold.dim_customers&quot;)
+
+# 1. Add random salt to the skewed table
+df_salted_fact = df_skewed_fact.withColumn(
+    &quot;salt_key&quot;, 
+    F.concat(F.col(&quot;customer_id&quot;), F.lit(&quot;_&quot;), F.floor(F.rand() * SALT_FACTOR))
+)
+
+# 2. Replicate (explode) the dimension table across all potential salt values
+df_replicated_dim = df_uniform_dim.withColumn(
+    &quot;salt_array&quot;, 
+    F.array([F.lit(i) for i in range(SALT_FACTOR)])
+).withColumn(
+    &quot;exploded_salt&quot;, 
+    F.explode(&quot;salt_array&quot;)
+).withColumn(
+    &quot;salt_key&quot;, 
+    F.concat(F.col(&quot;customer_id&quot;), F.lit(&quot;_&quot;), F.col(&quot;exploded_salt&quot;))
+).drop(&quot;salt_array&quot;, &quot;exploded_salt&quot;)
+
+# 3. Execute the Join on the salted key instead of the raw customer_id
+df_joined = df_salted_fact.join(
+    df_replicated_dim,
+    on=&quot;salt_key&quot;,
+    how=&quot;inner&quot;
+).drop(&quot;salt_key&quot;)
+
+# Result: Tasks are distributed uniformly across 8x more partitions, eliminating single-thread hang.
+</code></pre>
+<hr />
+<h2>5. Senior Architect's Swipe File &amp; Production Runbooks</h2>
+<h3>5.1 LLM Diagnostic Prompt: Spark UI &amp; Query Plan Analyzer</h3>
+<p>Use this system prompt when feeding raw Spark <code>EXPLAIN</code> outputs or Spark UI event logs into an LLM for rapid diagnosis.</p>
+<pre><code class="language-text">You are an elite Databricks Core and Apache Spark Performance Optimization Engineer. 
+Analyze the provided Spark Physical Execution Plan, Stage Metrics, and Configuration parameters.
+
+Identify and diagnose performance anti-patterns systematically using this protocol:
+1. Identify scan patterns: Determine if FileScan uses partition pruning or DataFilters. Flag missing filter pushdowns or dynamic partition pruning (DPP) failures.
+2. Join Strategy Audit: Flag BroadcastNestedLoopJoin, SortMergeJoin running without clustering keys, or Cartesians. Check if BroadcastHashJoin was ignored due to invalid threshold configurations.
+3. Shuffle and Skew Inspection: Pinpoint Exchange operators. Search for data skew (disproportionate task completion times, excessive memory spills to disk vs storage memory).
+4. Delta Storage Characteristics: Identify if small files or heavy tombstone metadata are causing Spark Driver serialization overhead.
+
+Format your output exactly as follows:
+- CRITICAL PATH BOTTLENECKS: Explicit list of physical operators generating delays.
+- SPARK CONFIGURATION FIXES: Exact Key-Value pairs with justification.
+- REWRITTEN QUERY / PYSPARK CODE: Refactored logic removing join skews, Cartesian matches, or missing pushdowns.
+- EXPECTED RUNTIME SHIFT: Explanation of physical plan change (e.g., elimination of Exchange Sort via Liquid Clustering).
+
+Query Context:
+[ATTACH EXPLAIN FORMATTED OR SPARK UI METRICS HERE]
+</code></pre>
+<h3>5.2 Nightly Unity Catalog Automated Lakehouse Maintenance Pipeline</h3>
+<p>Deploy this production-ready Python orchestration script as a Databricks Job running on a single-node driver cluster (<code>m6i.xlarge</code>). It dynamically iterates across the catalog, detects Delta tables, computes missing column-level statistics, executes Liquid Clustering or Compaction, and vacuums historical dead files safely.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Databricks Lakehouse Automated Nightly Maintenance Engine
+Runtime Requirements: DBR 13.3 LTS+ / Single-Node Driver Cluster / Unity Catalog
+&quot;&quot;&quot;
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pyspark.sql import SparkSession
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;LakehouseMaintenance&quot;)
+
+spark = SparkSession.builder.getOrCreate()
+
+# CATALOG SCOPING DEFINITION
+TARGET_CATALOG = &quot;corporate_lakehouse&quot;
+TARGET_SCHEMAS = [&quot;silver&quot;, &quot;gold&quot;]
+VACUUM_RETENTION_HOURS = 168  # 7 Days standard enterprise safety duration
+MAX_CONCURRENT_TABLES = 4
+
+def get_tables_in_schema(catalog: str, schema: str) -&gt; list:
+    &quot;&quot;&quot;Returns all Delta tables located within the specified catalog and schema.&quot;&quot;&quot;
+    try:
+        tables_df = spark.sql(f&quot;SHOW TABLES IN {catalog}.{schema}&quot;)
+        # Exclude temporary views
+        table_names = [
+            f&quot;{catalog}.{schema}.{row['tableName']}&quot; 
+            for row in tables_df.filter(&quot;isTemporary = false&quot;).collect()
+        ]
+        return table_names
+    except Exception as e:
+        logger.error(f&quot;Failed to scan schema {catalog}.{schema}: {str(e)}&quot;)
+        return []
+
+def maintain_table(table_name: str):
+    &quot;&quot;&quot;Executes OPTIMIZE, ANALYZE, and VACUUM across an isolated Delta table.&quot;&quot;&quot;
+    start_time = datetime.now()
+    logger.info(f&quot;Starting maintenance on: {table_name}&quot;)
+
+    try:
+        # 1. Compact small files and update Liquid Clustering indexes
+        logger.info(f&quot;Running OPTIMIZE on {table_name}...&quot;)
+        spark.sql(f&quot;OPTIMIZE {table_name}&quot;)
+
+        # 2. Gather accurate column statistics for Spark Adaptive Query Execution engine
+        logger.info(f&quot;Computing statistics on {table_name}...&quot;)
+        spark.sql(f&quot;ANALYZE TABLE {table_name} COMPUTE STATISTICS FOR ALL COLUMNS&quot;)
+
+        # 3. Purge tombstoned files past retention threshold
+        logger.info(f&quot;Executing VACUUM on {table_name} (Retention: {VACUUM_RETENTION_HOURS} hours)...&quot;)
+        spark.sql(f&quot;VACUUM {table_name} RETAIN {VACUUM_RETENTION_HOURS} HOURS&quot;)
+
+        duration = (datetime.now() - start_time).total_seconds()
+        logger.info(f&quot;Completed maintenance on {table_name} in {duration:.2f} seconds.&quot;)
+        return {&quot;table&quot;: table_name, &quot;status&quot;: &quot;SUCCESS&quot;, &quot;duration_seconds&quot;: duration}
+
+    except Exception as e:
+        logger.error(f&quot;Maintenance failed on {table_name}: {str(e)}&quot;)
+        return {&quot;table&quot;: table_name, &quot;status&quot;: &quot;FAILED&quot;, &quot;error&quot;: str(e)}
+
+def run_lakehouse_maintenance():
+    all_target_tables = []
+    for schema in TARGET_SCHEMAS:
+        tables = get_tables_in_schema(TARGET_CATALOG, schema)
+        all_target_tables.extend(tables)
+
+    logger.info(f&quot;Discovered {len(all_target_tables)} tables for maintenance pipeline.&quot;)
+
+    results = []
+    # Execute maintenance concurrently up to thread pool bounds to optimize cluster resources
+    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_TABLES) as executor:
+        futures = [executor.submit(maintain_table, table) for table in all_target_tables]
+        for future in futures:
+            results.append(future.result())
+
+    # Format Summary Report
+    successful_runs = [r for r in results if r[&quot;status&quot;] == &quot;SUCCESS&quot;]
+    failed_runs = [r for r in results if r[&quot;status&quot;] == &quot;FAILED&quot;]
+
+    logger.info(&quot;================ MAINTENANCE RUN COMPLETED ================&quot;)
+    logger.info(f&quot;Total Tables Processed: {len(results)}&quot;)
+    logger.info(f&quot;Successful: {len(successful_runs)}&quot;)
+    logger.info(f&quot;Failed: {len(failed_runs)}&quot;)
+
+    if failed_runs:
+        logger.error(f&quot;Tables requiring remediation: {failed_runs}&quot;)
+        raise RuntimeError(f&quot;Lakehouse maintenance completed with {len(failed_runs)} failures.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    run_lakehouse_maintenance()
+</code></pre>
+<hr />
+<h2>6. Production Troubleshooting Playbooks</h2>
+<h3>Playbook 1: Resolving Concurrent Append &amp; Commit Conflicts</h3>
+<ul>
+<li><strong>Symptom:</strong> <code>ConcurrentAppendException</code> or <code>ConcurrentTransactionException</code> during high-frequency micro-batch writes.</li>
+<li><strong>Root Cause:</strong> Two jobs are attempting to add files to the same Delta table partition or clustering index concurrently without conflict resolution protocol.</li>
+<li><strong>Remediation Steps:</strong></li>
+<li>If concurrent writes are isolated to distinct partitions, set the table property:
+     <code>sql
+     ALTER TABLE corporate_lakehouse.silver.events SET TBLPROPERTIES (
+       'delta.isolationLevel' = 'WriteSerializable'
+     );</code></li>
+<li>For streaming workloads appending data without updating historical records, replace standard writes with deterministic append transactions:
+     <code>python
+     df.write.format("delta").mode("append").option("txnVersion", batch_id).saveAsTable("corporate_lakehouse.silver.events")</code></li>
+<li>Where concurrent readers and writers collide on file compaction operations, ensure <code>OPTIMIZE</code> tasks run with low-priority locks or during operational maintenance windows.</li>
+</ul>
+<h3>Playbook 2: Diagnosing <code>OutOfMemory (OOM): Java heap space</code> on Spark Driver</h3>
+<ul>
+<li><strong>Symptom:</strong> Driver termination; UI shows <code>Driver is not responding</code>, terminating the active job.</li>
+<li><strong>Root Cause:</strong> Excessive metadata collection via <code>.collect()</code>, gigantic broadcast joins overwhelming driver memory allocation, or processing millions of partition files simultaneously during query compilation.</li>
+<li><strong>Remediation Steps:</strong></li>
+<li>Inspect</li>
+</ul>
+</body>
+</html>
