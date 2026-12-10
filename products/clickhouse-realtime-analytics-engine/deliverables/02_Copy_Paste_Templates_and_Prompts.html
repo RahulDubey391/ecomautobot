@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production ClickHouse Real-Time Analytics Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Configurations &amp; DDL</h1>
+<p>This module contains copy-pasteable, production-validated templates for the ClickHouse analytical engine: server security configurations, table engines, materialized view aggregation patterns, Kafka integration pipelines, Python streaming bulk loaders, and tuning configurations.</p>
+<hr />
+<h2>1. Security-Hardened XML Server Configurations</h2>
+<h3>1.1 <code>config.d/security.xml</code></h3>
+<p>Place this configuration in <code>/etc/clickhouse-server/config.d/security.xml</code>. It enforces explicit network interfaces, disables cleartext protocols where required, sets strict memory constraints, and configures production-grade logging.</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;!-- Network &amp; Port Bindings --&gt;
+    &lt;listen_host&gt;0.0.0.0&lt;/listen_host&gt;
+    &lt;http_port&gt;8123&lt;/http_port&gt;
+    &lt;tcp_port&gt;9000&lt;/tcp_port&gt;
+    &lt;mysql_port remove=&quot;1&quot;/&gt;
+    &lt;postgresql_port remove=&quot;1&quot;/&gt;
+    &lt;interserver_http_port&gt;9009&lt;/interserver_http_port&gt;
+
+    &lt;!-- Maximum Connection Constraints --&gt;
+    &lt;max_connections&gt;4096&lt;/max_connections&gt;
+    &lt;keep_alive_timeout&gt;10&lt;/keep_alive_timeout&gt;
+    &lt;max_concurrent_queries&gt;200&lt;/max_concurrent_queries&gt;
+
+    &lt;!-- Global Resource Allocations --&gt;
+    &lt;!-- Max memory usage is set at 80% of host capacity (64GB reference host: ~51.2GB) --&gt;
+    &lt;max_server_memory_usage&gt;54975581388&lt;/max_server_memory_usage&gt;
+    &lt;max_table_size_to_drop&gt;107374182400&lt;/max_table_size_to_drop&gt; &lt;!-- 100 GB Safety Floor --&gt;
+    &lt;max_partition_size_to_drop&gt;53687091200&lt;/max_partition_size_to_drop&gt; &lt;!-- 50 GB Floor --&gt;
+
+    &lt;!-- Core Engine Engine Parameters --&gt;
+    &lt;mark_cache_size&gt;5368709120&lt;/mark_cache_size&gt; &lt;!-- 5 GB Mark Cache --&gt;
+    &lt;uncompressed_cache_size&gt;0&lt;/uncompressed_cache_size&gt; &lt;!-- Avoid OS page cache pollution --&gt;
+
+    &lt;!-- Structured JSON Logging to Local Storage --&gt;
+    &lt;logger&gt;
+        &lt;level&gt;information&lt;/level&gt;
+        &lt;log&gt;/var/log/clickhouse-server/clickhouse-server.json.log&lt;/log&gt;
+        &lt;errorlog&gt;/var/log/clickhouse-server/clickhouse-server.err.json.log&lt;/errorlog&gt;
+        &lt;size&gt;1000M&lt;/size&gt;
+        &lt;count&gt;10&lt;/count&gt;
+        &lt;formatter&gt;
+            &lt;type&gt;JSON&lt;/type&gt;
+        &lt;/formatter&gt;
+    &lt;/logger&gt;
+
+    &lt;!-- Enforce ZooKeeper Session Stability --&gt;
+    &lt;zookeeper&gt;
+        &lt;node index=&quot;1&quot;&gt;
+            &lt;host&gt;zk-node-01.internal.net&lt;/host&gt;
+            &lt;port&gt;2181&lt;/port&gt;
+        &lt;/node&gt;
+        &lt;node index=&quot;2&quot;&gt;
+            &lt;host&gt;zk-node-02.internal.net&lt;/host&gt;
+            &lt;port&gt;2181&lt;/port&gt;
+        &lt;/node&gt;
+        &lt;node index=&quot;3&quot;&gt;
+            &lt;host&gt;zk-node-03.internal.net&lt;/host&gt;
+            &lt;port&gt;2181&lt;/port&gt;
+        &lt;/node&gt;
+        &lt;session_timeout_ms&gt;30000&lt;/session_timeout_ms&gt;
+        &lt;operation_timeout_ms&gt;10000&lt;/operation_timeout_ms&gt;
+        &lt;root&gt;/clickhouse/production_cluster&lt;/root&gt;
+    &lt;/zookeeper&gt;
+
+    &lt;macros&gt;
+        &lt;cluster&gt;production_analytics_cluster&lt;/cluster&gt;
+        &lt;shard&gt;01&lt;/shard&gt;
+        &lt;replica&gt;replica_01&lt;/replica&gt;
+    &lt;/macros&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<h3>1.2 <code>users.d/profiles.xml</code></h3>
+<p>Place this configuration in <code>/etc/clickhouse-server/users.d/profiles.xml</code>. It defines granular profiles: <code>production_etl</code>, <code>bi_readonly</code>, and <code>system_admin</code>, applying resource isolation and memory tracking controls.</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;profiles&gt;
+        &lt;!-- Ingestion / ETL Engine Profile --&gt;
+        &lt;production_etl&gt;
+            &lt;max_memory_usage&gt;17179869184&lt;/max_memory_usage&gt; &lt;!-- 16GB Limit --&gt;
+            &lt;use_uncompressed_cache&gt;0&lt;/use_uncompressed_cache&gt;
+            &lt;load_balancing&gt;in_order&lt;/load_balancing&gt;
+            &lt;max_execution_time&gt;600&lt;/max_execution_time&gt;
+            &lt;throw_if_no_data_to_insert&gt;1&lt;/throw_if_no_data_to_insert&gt;
+            &lt;distributed_deadlock_detection&gt;1&lt;/distributed_deadlock_detection&gt;
+            &lt;async_insert&gt;0&lt;/async_insert&gt; &lt;!-- Rely on batch generation on caller end --&gt;
+            &lt;wait_for_async_insert&gt;1&lt;/wait_for_async_insert&gt;
+            &lt;optimize_on_insert&gt;0&lt;/optimize_on_insert&gt; &lt;!-- Prevent manual partition compaction --&gt;
+        &lt;/production_etl&gt;
+
+        &lt;!-- Fast BI / Dashboard Profile --&gt;
+        &lt;bi_readonly&gt;
+            &lt;readonly&gt;2&lt;/readonly&gt;
+            &lt;max_memory_usage&gt;8589934592&lt;/max_memory_usage&gt; &lt;!-- 8GB Limit --&gt;
+            &lt;max_execution_time&gt;30&lt;/max_execution_time&gt; &lt;!-- Sub-minute timeout --&gt;
+            &lt;priority&gt;1&lt;/priority&gt;
+            &lt;max_threads&gt;8&lt;/max_threads&gt;
+            &lt;max_network_bandwidth&gt;104857600&lt;/max_network_bandwidth&gt; &lt;!-- 100 MB/s --&gt;
+            &lt;overflow_mode&gt;throw&lt;/overflow_mode&gt;
+            &lt;log_queries&gt;1&lt;/log_queries&gt;
+            &lt;log_query_threads&gt;1&lt;/log_query_threads&gt;
+        &lt;/bi_readonly&gt;
+    &lt;/profiles&gt;
+
+    &lt;users&gt;
+        &lt;!-- Service Account for Bulk Streaming (ETL) --&gt;
+        &lt;etl_service_user&gt;
+            &lt;password_sha256_hex&gt;8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918&lt;/password_sha256_hex&gt; &lt;!-- admin --&gt;
+            &lt;networks&gt;
+                &lt;ip&gt;10.0.0.0/8&lt;/ip&gt;
+                &lt;ip&gt;172.16.0.0/12&lt;/ip&gt;
+            &lt;/networks&gt;
+            &lt;profile&gt;production_etl&lt;/profile&gt;
+            &lt;quota&gt;default&lt;/quota&gt;
+            &lt;allow_databases&gt;
+                &lt;database&gt;analytics_raw&lt;/database&gt;
+                &lt;database&gt;analytics_mvs&lt;/database&gt;
+            &lt;/allow_databases&gt;
+        &lt;/etl_service_user&gt;
+
+        &lt;!-- Read-Only Account for Grafana / Looker / Superset --&gt;
+        &lt;bi_read_user&gt;
+            &lt;password_sha256_hex&gt;2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824&lt;/password_sha256_hex&gt; &lt;!-- hello --&gt;
+            &lt;networks&gt;
+                &lt;ip&gt;10.0.0.0/8&lt;/ip&gt;
+            &lt;/networks&gt;
+            &lt;profile&gt;bi_readonly&lt;/profile&gt;
+            &lt;quota&gt;default&lt;/quota&gt;
+            &lt;allow_databases&gt;
+                &lt;database&gt;analytics_mvs&lt;/database&gt;
+            &lt;/allow_databases&gt;
+        &lt;/bi_read_user&gt;
+    &lt;/users&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<hr />
+<h2>2. DDL Templates: Core Analytical Table Engines</h2>
+<h3>2.1 Low-Level Raw Event Log Engine (<code>ReplacingMergeTree</code> with Deduplication Version)</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS analytics_raw;
+
+CREATE TABLE analytics_raw.user_interactions_local ON CLUSTER production_analytics_cluster
+(
+    event_time      DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1)),
+    event_date      Date MATERIALIZED toDate(event_time),
+    user_id         UInt64 CODEC(DoubleDelta, LZ4),
+    session_id      UUID CODEC(T64, ZSTD(1)),
+    action_type     LowCardinality(String) CODEC(ZSTD(1)),
+    platform        LowCardinality(String) CODEC(ZSTD(1)),
+    environment     LowCardinality(String) CODEC(ZSTD(1)),
+    app_version     LowCardinality(String) CODEC(ZSTD(1)),
+    payload_json    String CODEC(ZSTD(6)),
+    client_ip       IPv4 CODEC(LZ4),
+    mutation_ver    UInt64 CODEC(DoubleDelta, LZ4)
+)
+ENGINE = ReplicatedReplacingMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/user_interactions_local',
+    '{replica}',
+    mutation_ver
+)
+PARTITION BY toYYYYMM(event_date)
+PRIMARY KEY (platform, action_type, user_id)
+ORDER BY (platform, action_type, user_id, session_id, event_time)
+SAMPLE BY user_id
+SETTINGS 
+    index_granularity = 8192,
+    clean_deleted_rows = 'Always',
+    ttl_only_drop_parts = 1;
+
+-- Distributed Table Proxy for Cluster Wide Ingestion
+CREATE TABLE analytics_raw.user_interactions_distributed ON CLUSTER production_analytics_cluster
+AS analytics_raw.user_interactions_local
+ENGINE = Distributed(
+    production_analytics_cluster,
+    analytics_raw,
+    user_interactions_local,
+    jumpConsistentHash(user_id, 64)
+);
+</code></pre>
+<h3>2.2 Financial Transactions Ledger Engine (<code>CollapsingMergeTree</code>)</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS analytics_ledger;
+
+CREATE TABLE analytics_ledger.wallet_balance_events_local ON CLUSTER production_analytics_cluster
+(
+    transaction_id    UUID,
+    wallet_id         UInt64,
+    currency          LowCardinality(String),
+    amount_cents      Int64,
+    event_timestamp   DateTime64(6, 'UTC'),
+    sign              Int8 -- 1 for initial state/increase, -1 for canceling row
+)
+ENGINE = ReplicatedCollapsingMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/wallet_balance_events_local',
+    '{replica}',
+    sign
+)
+PARTITION BY toYYYYMM(event_timestamp)
+ORDER BY (wallet_id, currency, transaction_id)
+SETTINGS index_granularity = 8192;
+
+CREATE TABLE analytics_ledger.wallet_balance_events_distributed ON CLUSTER production_analytics_cluster
+AS analytics_ledger.wallet_balance_events_local
+ENGINE = Distributed(
+    production_analytics_cluster,
+    analytics_ledger,
+    wallet_balance_events_local,
+    cityHash64(wallet_id)
+);
+</code></pre>
+<hr />
+<h2>3. High-Throughput Aggregation: Real-Time Materialized View Pipelines</h2>
+<p>Materialized views run on the local target tables during block insertion. They extract and compress aggregations before physical commit to disk.</p>
+<pre><code>                      INCOMING RAW BATCH
+                              │
+                              ▼
+               ┌──────────────────────────────┐
+               │  analytics_raw.events_local  │
+               └──────────────┬───────────────┘
+                              │
+           ┌──────────────────┴──────────────────┐
+           │ (Internal Implicit Trigger on Part) │
+           ▼                                     ▼
+ ┌──────────────────────┐             ┌──────────────────────┐
+ │ mv_session_duration  │             │   mv_hourly_metrics  │
+ └──────────┬───────────┘             └──────────┬───────────┘
+            │                                    │
+            ▼                                    ▼
+┌───────────────────────────┐        ┌───────────────────────────┐
+│ agg_session_duration_local│        │  agg_hourly_metrics_local │
+│  (AggregatingMergeTree)   │        │   (SummingMergeTree)      │
+└───────────────────────────┘        └───────────────────────────┘
+</code></pre>
+<h3>3.1 Target Pre-Aggregated Tables</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS analytics_mvs;
+
+-- Hourly Aggregation Engine (SummingMergeTree)
+CREATE TABLE analytics_mvs.events_hourly_summary_local ON CLUSTER production_analytics_cluster
+(
+    metric_hour    DateTime CODEC(DoubleDelta, LZ4),
+    platform       LowCardinality(String),
+    action_type    LowCardinality(String),
+    total_events   UInt64,
+    distinct_users UInt64,
+    latency_sum    Float64
+)
+ENGINE = ReplicatedSummingMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/events_hourly_summary_local',
+    '{replica}',
+    (total_events, latency_sum)
+)
+PARTITION BY toYYYYMM(metric_hour)
+ORDER BY (metric_hour, platform, action_type)
+SETTINGS index_granularity = 8192;
+
+-- Precise Mathematical State Engine (AggregatingMergeTree)
+CREATE TABLE analytics_mvs.session_retention_aggregates_local ON CLUSTER production_analytics_cluster
+(
+    window_date      Date CODEC(DoubleDelta, LZ4),
+    platform         LowCardinality(String),
+    unique_visitors  AggregateFunction(uniqExact, UInt64),
+    hll_approximated AggregateFunction(uniqHLL12, UInt64),
+    duration_quant   AggregateFunction(quantilesExactWeighted(0.50, 0.95, 0.99), UInt32, UInt32)
+)
+ENGINE = ReplicatedAggregatingMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/session_retention_aggregates_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(window_date)
+ORDER BY (window_date, platform)
+SETTINGS index_granularity = 8192;
+</code></pre>
+<h3>3.2 Materialized View Injection Logic</h3>
+<pre><code class="language-sql">-- Pipeline 1: SummingMergeTree Pipeline
+CREATE MATERIALIZED VIEW analytics_mvs.mv_events_hourly_summary ON CLUSTER production_analytics_cluster
+TO analytics_mvs.events_hourly_summary_local
+AS SELECT
+    toStartOfHour(event_time) AS metric_hour,
+    platform,
+    action_type,
+    count() AS total_events,
+    0 AS distinct_users, -- Leave complex metrics to AggregateFunction tables
+    sum(JSONExtractFloat(payload_json, 'duration_ms')) AS latency_sum
+FROM analytics_raw.user_interactions_local
+GROUP BY
+    metric_hour,
+    platform,
+    action_type;
+
+-- Pipeline 2: AggregatingMergeTree Pipeline with Aggregation States
+CREATE MATERIALIZED VIEW analytics_mvs.mv_session_retention ON CLUSTER production_analytics_cluster
+TO analytics_mvs.session_retention_aggregates_local
+AS SELECT
+    toDate(event_time) AS window_date,
+    platform,
+    uniqExactState(user_id) AS unique_visitors,
+    uniqHLL12State(user_id) AS hll_approximated,
+    quantilesExactWeightedState(0.50, 0.95, 0.99)(
+        CAST(JSONExtractInt(payload_json, 'session_duration_s') AS UInt32),
+        CAST(1 AS UInt32)
+    ) AS duration_quant
+FROM analytics_raw.user_interactions_local
+GROUP BY
+    window_date,
+    platform;
+</code></pre>
+<h3>3.3 Consuming Data From State Pipelines</h3>
+<pre><code class="language-sql">-- Querying exact quantiles and distinct user structures
+SELECT
+    window_date,
+    platform,
+    uniqExactMerge(unique_visitors) AS real_distinct_users,
+    uniqHLL12Merge(hll_approximated) AS fast_estimate_users,
+    quantilesExactWeightedMerge(0.50, 0.95, 0.99)(duration_quant) AS latencies
+FROM analytics_mvs.session_retention_aggregates_local
+WHERE window_date &gt;= today() - 7
+GROUP BY window_date, platform
+ORDER BY window_date DESC, platform ASC;
+</code></pre>
+<hr />
+<h2>4. End-to-End Kafka Engine Consumer Pipeline</h2>
+<p>This ingestion pattern routes Apache Kafka streams straight to a local buffer table through internal queues.</p>
+<pre><code>┌────────────────────────────────┐
+│      Apache Kafka Topic        │
+└──────────────┬─────────────────┘
+               │
+               ▼
+┌────────────────────────────────┐
+│   Engine = Kafka (Stateless)   │
+└──────────────┬─────────────────┘
+               │
+               ▼
+┌────────────────────────────────┐
+│   Materialized View Pipeline   │
+└──────────────┬─────────────────┘
+               │
+               ▼
+┌────────────────────────────────┐
+│  Target Storage (MergeTree)   │
+└────────────────────────────────┘
+</code></pre>
+<h3>4.1 Step 1: Ingestion Target Storage Table</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS analytics_streaming;
+
+CREATE TABLE analytics_streaming.orders_target_local ON CLUSTER production_analytics_cluster
+(
+    order_id         UUID,
+    buyer_id         UInt64,
+    order_status     LowCardinality(String),
+    total_amount     Decimal64(4),
+    item_count       UInt16,
+    ordered_at       DateTime64(3, 'UTC')
+)
+ENGINE = ReplicatedReplacingMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/orders_target_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(ordered_at)
+ORDER BY (ordered_at, buyer_id, order_id)
+SETTINGS index_granularity = 8192;
+</code></pre>
+<h3>4.2 Step 2: Kafka Engine Connector Configuration</h3>
+<pre><code class="language-sql">CREATE TABLE analytics_streaming.orders_kafka_source ON CLUSTER production_analytics_cluster
+(
+    order_id     UUID,
+    buyer_id     UInt64,
+    order_status String,
+    total_amount Decimal64(4),
+    item_count   UInt16,
+    ordered_at   String
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka-broker-01.internal.net:9092,kafka-broker-02.internal.net:9092',
+    kafka_topic_list = 'ecom.transactions.order-events',
+    kafka_group_name = 'clickhouse_orders_consumer_group',
+    kafka_format = 'JSONEachRow',
+    kafka_num_consumers = 2,
+    kafka_max_block_size = 65536,
+    kafka_skip_broken_messages = 100,
+    kafka_auto_offset_reset = 'latest';
+</code></pre>
+<h3>4.3 Step 3: Materialized View Engine Consumer</h3>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW analytics_streaming.mv_orders_dispatcher ON CLUSTER production_analytics_cluster
+TO analytics_streaming.orders_target_local
+AS SELECT
+    order_id,
+    buyer_id,
+    order_status,
+    total_amount,
+    item_count,
+    parseDateTimeBestEffort(ordered_at) AS ordered_at
+FROM analytics_streaming.orders_kafka_source;
+</code></pre>
+<hr />
+<h2>5. High-Performance Bulk Streaming Loader (Python 3)</h2>
+<p>This script loads data into ClickHouse via its Native TCP client using <code>clickhouse-connect</code>. It includes streaming chunk generation, automatic retries with exponential backoff, and optimal micro-batch sizes.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import time
+import random
+import uuid
+from datetime import datetime, timezone
+import clickhouse_connect
+from clickhouse_connect.driver.client import Client
+from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
+
+# Cluster Connectivity Constants
+CLICKHOUSE_HOST = &quot;clickhouse-lb.internal.net&quot;
+CLICKHOUSE_PORT = 8123  # HTTP Interface for clickhouse-connect
+CLICKHOUSE_USER = &quot;etl_service_user&quot;
+CLICKHOUSE_PASS = &quot;admin&quot;
+CLICKHOUSE_DATABASE = &quot;analytics_raw&quot;
+CLICKHOUSE_TARGET_TABLE = &quot;user_interactions_local&quot;
+
+BATCH_SIZE = 100_000
+MAX_RETRIES = 5
+BASE_RETRY_INTERVAL_SECONDS = 1.0
+
+def build_client() -&gt; Client:
+    &quot;&quot;&quot;Instantiates the ClickHouse optimized connection pool.&quot;&quot;&quot;
+    return clickhouse_connect.get_client(
+        host=CLICKHOUSE_HOST,
+        port=CLICKHOUSE_PORT,
+        username=CLICKHOUSE_USER,
+        password=CLICKHOUSE_PASS,
+        database=CLICKHOUSE_DATABASE,
+        compress=&quot;lz4&quot;,
+        connect_timeout=15,
+        send_receive_timeout=300,
+        settings={
+            &quot;insert_quorum&quot;: &quot;auto&quot;,
+            &quot;insert_quorum_timeout_ms&quot;: &quot;60000&quot;,
+            &quot;async_insert&quot;: 0,  # Explicit client-side batching
+        }
+    )
+
+def generate_synthetic_event_block(row_count: int) -&gt; list:
+    &quot;&quot;&quot;Generates a structured multi-record payload block matching the destination DDL.&quot;&quot;&quot;
+    platforms = [&quot;web&quot;, &quot;ios&quot;, &quot;android&quot;, &quot;smart_tv&quot;]
+    actions = [&quot;click&quot;, &quot;view&quot;, &quot;add_to_cart&quot;, &quot;checkout&quot;, &quot;search&quot;]
+    environments = [&quot;production&quot;, &quot;staging&quot;]
+    app_versions = [&quot;1.0.0&quot;, &quot;1.0.4&quot;, &quot;1.1.2&quot;, &quot;2.0.0&quot;]
+
+    now = datetime.now(timezone.utc)
+    records = []
+
+    for _ in range(row_count):
+        records.append([
+            now,                                      # event_time
+            random.randint(1_000_000, 999_999_999),   # user_id
+            uuid.uuid4(),                             # session_id
+            random.choice(actions),                   # action_type
+            random.choice(platforms),                 # platform
+            random.choice(environments),              # environment
+            random.choice(app_versions),              # app_version
+            '{&quot;event_source&quot;: &quot;synthetic_client&quot;, &quot;duration_ms&quot;: ' + str(random.randint(1, 12000)) + '}',
+            f&quot;10.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}&quot;,
+            1                                         # mutation_ver
+        ])
+    return records
+
+def stream_insert_with_retry(client: Client, column_names: list, rows: list) -&gt; None:
+    &quot;&quot;&quot;Inserts a batch into ClickHouse with exponential backoff on transient errors.&quot;&quot;&quot;
+    delay = BASE_RETRY_INTERVAL_SECONDS
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            start_time = time.perf_counter()
+            client.insert(
+                table=CLICKHOUSE_TARGET_TABLE,
+                data=rows,
+                column_names=column_names
+            )
+            elapsed = time.perf_counter() - start_time
+            rate = len(rows) / elapsed
+            print(f&quot;Committed {len(rows):,} rows in {elapsed:.3f}s ({rate:,.0f} rows/s)&quot;)
+            return
+        except (OperationalError, DatabaseError) as transient_error:
+            print(f&quot;[Attempt {attempt}/{MAX_RETRIES}] Network or Server Exception: {str(transient_error)}&quot;)
+            if attempt == MAX_RETRIES:
+                print(&quot;Final retry exhausted. Elevating exception to caller.&quot;)
+                raise transient_error
+            time.sleep(delay)
+            delay *= 2.0  # Exponential Backoff
+
+def main():
+    print(&quot;Initiating streaming ETL loader pipeline...&quot;)
+    client = build_client()
+    columns = [
+        &quot;event_time&quot;, &quot;user_id&quot;, &quot;session_id&quot;, &quot;action_type&quot;, 
+        &quot;platform&quot;, &quot;environment&quot;, &quot;app_version&quot;, &quot;payload_json&quot;, 
+        &quot;client_ip&quot;, &quot;mutation_ver&quot;
+    ]
+
+    total_streamed = 0
+    try:
+        while True:
+            chunk = generate_synthetic_event_block(BATCH_SIZE)
+            stream_insert_with_retry(client, columns, chunk)
+            total_streamed += len(chunk)
+            print(f&quot;Total rows committed to ClickHouse storage: {total_streamed:,}&quot;)
+    except KeyboardInterrupt:
+        print(&quot;\nShutdown signal caught. Ingestion terminated cleanly.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>6. S3 Cold Data Tiering (Volume Policy DDL)</h2>
+<p>To automatically move older, read-rare parts to cheaper object stores (such as AWS S3, MinIO, or Google Cloud Storage), add this storage configuration:</p>
+<h3>6.1 <code>config.d/storage_tiered.xml</code></h3>
+<p>Place this configuration in <code>/etc/clickhouse-server/config.d/storage_tiered.xml</code>.</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;storage_configuration&gt;
+        &lt;disks&gt;
+            &lt;!-- Hot local NVMe SSD Tier --&gt;
+            &lt;nvme_hot&gt;
+                &lt;type&gt;local&lt;/type&gt;
+                &lt;path&gt;/var/lib/clickhouse/disks/nvme_hot/&lt;/path&gt;
+            &lt;/nvme_hot&gt;
+
+            &lt;!-- Warm Cold Object Storage Tier --&gt;
+            &lt;s3_cold&gt;
+                &lt;type&gt;s3&lt;/type&gt;
+                &lt;endpoint&gt;https://s3.us-east-1.amazonaws.com/company-analytics-tier-cold/data/&lt;/endpoint&gt;
+                &lt;access_key_id&gt;MINIO_OR_AWS_KEY_ID_PRODUCTION&lt;/access_key_id&gt;
+                &lt;secret_access_key&gt;MINIO_OR_AWS_SECRET_KEY_PRODUCTION&lt;/secret_access_key&gt;
+                &lt;metadata_path&gt;/var/lib/clickhouse/disks/s3_cold_metadata/&lt;/metadata_path&gt;
+                &lt;cache_enabled&gt;1&lt;/cache_enabled&gt;
+                &lt;cache_path&gt;/var/lib/clickhouse/disks/s3_cold_cache/&lt;/cache_path&gt;
+                &lt;cache_size&gt;21474836480&lt;/cache_size&gt; &lt;!-- 20GB local disk read cache --&gt;
+            &lt;/s3_cold&gt;
+        &lt;/disks&gt;
+
+        &lt;policies&gt;
+            &lt;tiered_hot_cold_policy&gt;
+                &lt;volumes&gt;
+                    &lt;hot_nvme_volume&gt;
+                        &lt;disk&gt;nvme_hot&lt;/disk&gt;
+                        &lt;max_data_part_size_bytes&gt;10737418240&lt;/max_data_part_size_bytes&gt;
+                    &lt;/hot_nvme_volume&gt;
+                    &lt;cold_s3_volume&gt;
+                        &lt;disk&gt;s3_cold&lt;/disk&gt;
+                    &lt;/cold_s3_volume&gt;
+                &lt;/volumes&gt;
+                &lt;move_factor&gt;0.10&lt;/move_factor&gt; &lt;!-- Offload to S3 when hot disk drops below 10% space free --&gt;
+            &lt;/tiered_hot_cold_policy&gt;
+        &lt;/policies&gt;
+    &lt;/storage_configuration&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<h3>6.2 Table DDL with Explicit TTL Tiering Rules</h3>
+<p>Apply the storage policy directly using the table settings. The TTL policy moves older parts automatically.</p>
+<pre><code class="language-sql">CREATE TABLE analytics_raw.hardware_telemetry_local ON CLUSTER production_analytics_cluster
+(
+    timestamp        DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1)),
+    device_id        UUID CODEC(T64, ZSTD(1)),
+    cpu_utilization  Float32 CODEC(Gorilla, ZSTD(1)),
+    mem_utilization  Float32 CODEC(Gorilla, ZSTD(1)),
+    thermal_celsius  Int8 CODEC(T64, ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/production_cluster/tables/{shard}/hardware_telemetry_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY (device_id, timestamp)
+TTL 
+    timestamp + INTERVAL 14 DAY TO VOLUME 'cold_s3_volume',
+    timestamp + INTERVAL 365 DAY DELETE
+SETTINGS 
+    storage_policy = 'tiered_hot_cold_policy',
+    index_granularity = 8192;
+</code></pre>
+<hr />
+<h2>7. Performance Diagnostics &amp; Sizing Reference</h2>
+<p>Keep these diagnostic queries and best-practice rules handy during operational maintenance.</p>
+<h3>7.1 Real-Time System Health and Performance Queries</h3>
+<pre><code class="language-sql">-- Track Real-time Ingestion Compression Efficiency across Engines
+SELECT
+    table,
+    formatReadableSize(sum(data_compressed_bytes)) AS compressed_size,
+    formatReadableSize(sum(data_uncompressed_bytes)) AS raw_size,
+    round(sum(data_uncompressed_bytes) / sum(data_compressed_bytes), 2) AS compress_ratio,
+    sum(rows) AS total_rows
+FROM system.parts
+WHERE active AND (database = 'analytics_raw' OR database = 'analytics_mvs')
+GROUP BY table
+ORDER BY sum(data_compressed_bytes) DESC;
+
+-- Pinpoint Partition Merging Load &amp; Read/Write Amplification
+SELECT
+    table,
+    elapsed,
+    progress,
+    num_parts_to_merge,
+    formatReadableSize(total_size_bytes_compressed) AS size_merging,
+    result_part_name
+FROM system.merges;
+
+-- Identify Long-Running, Memory-Heavy Analytical Workloads
+SELECT
+    query_id,
+    user,
+    elapsed,
+    formatReadableSize(memory_usage) AS current_ram,
+    query
+FROM system.processes
+WHERE is_cancelled = 0
+ORDER BY memory_usage DESC
+LIMIT 10;
+</code></pre>
+<h3>7.2 Production Verification Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architectural Parameter</th>
+<th style="text-align: left;">Validation Rule</th>
+<th style="text-align: left;">Impact If Misconfigured</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Batch Size (Ingest)</strong></td>
+<td style="text-align: left;">Minimum 50,000 to 100,000 records per block, or flush every 1–2 seconds.</td>
+<td style="text-align: left;">"Too many parts" error (<code>DB::Exception: Too many parts in all data parts in table</code>), leading to degraded merge engine performance.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>PRIMARY KEY</code> vs <code>ORDER BY</code></strong></td>
+<td style="text-align: left;">Keep <code>PRIMARY KEY</code> minimal (3–5 fields) to fit marks in RAM; specify larger sort keys in <code>ORDER BY</code>.</td>
+<td style="text-align: left;">Excessive RAM usage by mark caches (<code>*.mrk2</code>), leading to unexpected query crashes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Codec Strategy</strong></td>
+<td style="text-align: left;">Use <code>DoubleDelta</code> / <code>T64</code> / <code>Gorilla</code> before general compression like <code>ZSTD</code>.</td>
+<td style="text-align: left;">3× to 5× increase in disk I/O bottlenecks during broad scans.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>LowCardinality Usage</strong></td>
+<td style="text-align: left;">Only use for columns with <strong>under 100,000 unique values</strong>.</td>
+<td style="text-align: left;">Large string dictionary allocations that degrade insertion throughput and memory safety.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>S3 Volume Move Factor</strong></td>
+<td style="text-align: left;">Set <code>move_factor</code> to <code>0.10</code> or higher to preserve disk headroom.</td>
+<td style="text-align: left;">Read-only filesystem errors caused by sudden ingestion spikes that fill up hot NVMe storage before background merges can run.</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

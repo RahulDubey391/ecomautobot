@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production ClickHouse Real-Time Analytics Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<p>This module is an exhaustive technical reference containing production-tested audit matrices, real-time diagnostic queries, emergency incident runbooks, and query optimization transformations. It is engineered for ClickHouse operators, data infrastructure engineers, and site reliability teams managing mission-critical analytical clusters.</p>
+<hr />
+<h2>1. Production Readiness &amp; Architectural Health Audit Rubric</h2>
+<p>Use this objective rubric to evaluate clusters before deploying to production or after executing infrastructure migrations. Grade each item from 0 to 3:
+* <strong>0 (Deficient):</strong> Absent or violates minimum operating baseline; guaranteed production instability.
+* <strong>1 (Sub-standard):</strong> Ad-hoc configuration; functions under low load but lacks resilience or scaling guarantees.
+* <strong>2 (Acceptable):</strong> Meets standard production criteria; minor operational overhead under peak burst loads.
+* <strong>3 (Engineered):</strong> Fully automated, optimized for maximum hardware efficiency, deterministic failure modes.</p>
+<h3>1.1 The Comprehensive Scoring Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Domain</th>
+<th style="text-align: left;">Audit Vector</th>
+<th style="text-align: left;">Scoring Criteria (0–3)</th>
+<th style="text-align: left;">Target Baseline (Score 3)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>OS / Kernel</strong></td>
+<td style="text-align: left;">Transparent Huge Pages (THP)</td>
+<td style="text-align: left;"><strong>0:</strong> Enabled (<code>always</code>)<br><strong>1:</strong> Set to <code>madvise</code><br><strong>3:</strong> Completely disabled via sysfs/systemd</td>
+<td style="text-align: left;"><code>never</code> in <code>/sys/kernel/mm/transparent_hugepage/enabled</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>OS / Kernel</strong></td>
+<td style="text-align: left;">Disk Scheduler &amp; IO Queue</td>
+<td style="text-align: left;"><strong>0:</strong> Default <code>mq-deadline</code>/<code>bfq</code> on NVMe<br><strong>1:</strong> Unset IO depth<br><strong>3:</strong> <code>none</code> (NVMe) or <code>kyber</code>, <code>read_ahead_kb=0</code></td>
+<td style="text-align: left;"><code>none</code> for local NVMe; zero readahead overhead</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>OS / Kernel</strong></td>
+<td style="text-align: left;">Memory Overcommit &amp; Swappiness</td>
+<td style="text-align: left;"><strong>0:</strong> <code>vm.swappiness=60</code>, overcommit default<br><strong>2:</strong> <code>vm.swappiness=1</code><br><strong>3:</strong> <code>vm.swappiness=0</code>, <code>vm.overcommit_memory=0</code></td>
+<td style="text-align: left;">Swapping fully suppressed; predictable OOM behavior</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Engine</strong></td>
+<td style="text-align: left;">Storage Disks &amp; Volume Hierarchy</td>
+<td style="text-align: left;"><strong>0:</strong> Single mount without JBOD/tiered policies<br><strong>2:</strong> S3 backed cold tier with hardcoded creds<br><strong>3:</strong> Tiered JBOD fast NVMe + IAM-based Object Storage</td>
+<td style="text-align: left;">Automated TTL offloading; <code>move_factor &gt; 0.1</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Engine</strong></td>
+<td style="text-align: left;">Partition Sizing Strategy</td>
+<td style="text-align: left;"><strong>0:</strong> Partitioned by hour or low-cardinality enum<br><strong>1:</strong> &gt; 10,000 total parts per node<br><strong>3:</strong> Partitioned by month/week; &lt; 1,000 parts per node</td>
+<td style="text-align: left;">Monthly/Weekly key yielding 100MB–10GB compressed parts</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Data Ingestion</strong></td>
+<td style="text-align: left;">Batch Dimensions &amp; Micro-batching</td>
+<td style="text-align: left;"><strong>0:</strong> Individual <code>INSERT</code> statements per event<br><strong>1:</strong> Buffer table without memory caps<br><strong>3:</strong> Client-side micro-batches $\ge$ 10,000 rows or Kafka Engine</td>
+<td style="text-align: left;">Native batches of 50k–100k rows; Kafka batch timeouts $\ge 500\text{ms}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Replication</strong></td>
+<td style="text-align: left;">Keeper Topology &amp; Coordination</td>
+<td style="text-align: left;"><strong>0:</strong> Single ZooKeeper instance<br><strong>1:</strong> Shared external ZK cluster under heavy write load<br><strong>3:</strong> Dedicated 3-node ClickHouse Keeper quorum</td>
+<td style="text-align: left;">Dedicated RAFT quorum; SSD/NVMe backed keeper logs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Resource Limits</strong></td>
+<td style="text-align: left;">Query &amp; Memory Governance</td>
+<td style="text-align: left;"><strong>0:</strong> Default global profiles (unbounded memory)<br><strong>1:</strong> <code>max_memory_usage</code> set without disk spilling<br><strong>3:</strong> Tiered user profiles + spilling to disk configured</td>
+<td style="text-align: left;"><code>max_bytes_before_external_group_by</code> active; soft limits</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>1.2 Automated Linux OS &amp; Hardware Validation Script</h3>
+<p>Save this script as <code>/usr/local/bin/ch-preflight-audit.sh</code>, make it executable (<code>chmod +x</code>), and run it across all candidate ClickHouse nodes:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+NC='\033[0m'
+
+echo &quot;=====================================================================&quot;
+echo &quot;       ClickHouse Production Readiness Host Audit Script             &quot;
+echo &quot;=====================================================================&quot;
+
+# 1. THP Status
+THP_FILE=&quot;/sys/kernel/mm/transparent_hugepage/enabled&quot;
+if [ -f &quot;$THP_FILE&quot; ]; then
+    if grep -q &quot;\[never\]&quot; &quot;$THP_FILE&quot;; then
+        echo -e &quot;[${GREEN}PASS${NC}] THP is completely disabled.&quot;
+    else
+        echo -e &quot;[${RED}FAIL${NC}] THP is active: $(cat $THP_FILE). Set to 'never'.&quot;
+    fi
+else
+    echo -e &quot;[${YELLOW}WARN${NC}] Unable to locate $THP_FILE.&quot;
+fi
+
+# 2. Virtual Memory Swappiness
+SWAPPINESS=$(sysctl -n vm.swappiness)
+if [ &quot;$SWAPPINESS&quot; -le 1 ]; then
+    echo -e &quot;[${GREEN}PASS${NC}] vm.swappiness is set to $SWAPPINESS.&quot;
+else
+    echo -e &quot;[${RED}FAIL${NC}] vm.swappiness is $SWAPPINESS. Must be 0 or 1.&quot;
+fi
+
+# 3. Network Connection Tracking &amp; Somaxconn
+SOMAXCONN=$(sysctl -n net.core.somaxconn)
+if [ &quot;$SOMAXCONN&quot; -ge 4096 ]; then
+    echo -e &quot;[${GREEN}PASS${NC}] net.core.somaxconn is adequate ($SOMAXCONN).&quot;
+else
+    echo -e &quot;[${RED}FAIL${NC}] net.core.somaxconn is $SOMAXCONN. Elevate to 4096 or 65535.&quot;
+fi
+
+# 4. Storage Disk Schedulers
+for nvme in $(ls -d /sys/block/nvme* 2&gt;/dev/null || true); do
+    SCHEDULER=$(cat &quot;${nvme}/queue/scheduler&quot;)
+    DEV=$(basename &quot;$nvme&quot;)
+    if echo &quot;$SCHEDULER&quot; | grep -q &quot;\[none\]&quot;; then
+        echo -e &quot;[${GREEN}PASS${NC}] Device $DEV uses 'none' I/O scheduler.&quot;
+    else
+        echo -e &quot;[${YELLOW}WARN${NC}] Device $DEV uses: $SCHEDULER. Set to 'none' for NVMe.&quot;
+    fi
+done
+
+# 5. File Descriptor Limits
+MAX_FDS=$(ulimit -n)
+if [ &quot;$MAX_FDS&quot; -ge 262144 ]; then
+    echo -e &quot;[${GREEN}PASS${NC}] Max open files ($MAX_FDS) is adequate.&quot;
+else
+    echo -e &quot;[${RED}FAIL${NC}] Max open files ($MAX_FDS) is unsafe. Configure nofile &gt;= 262144.&quot;
+fi
+
+# 6. Disk Space Check on ClickHouse Data Path
+CH_DATA_DIR=&quot;/var/lib/clickhouse&quot;
+if [ -d &quot;$CH_DATA_DIR&quot; ]; then
+    AVAIL_PCT=$(df &quot;$CH_DATA_DIR&quot; | awk 'NR==2 {print 100 - $5}' | tr -d '%')
+    if [ &quot;$AVAIL_PCT&quot; -gt 20 ]; then
+        echo -e &quot;[${GREEN}PASS${NC}] $CH_DATA_DIR has sufficient headroom (${AVAIL_PCT}% free).&quot;
+    else
+        echo -e &quot;[${RED}FAIL${NC}] $CH_DATA_DIR disk space critically low (${AVAIL_PCT}% free).&quot;
+    fi
+fi
+echo &quot;=====================================================================&quot;
+</code></pre>
+<hr />
+<h2>2. Parts-Per-Partition &amp; Merge Lifecycle Diagnostics</h2>
+<p>ClickHouse scales write throughput by deferring sorting and deduplication to background merge processes. A breakdown in merge concurrency directly results in the critical error: <code>DB::Exception: Too many parts in all data parts in table (N &gt; 300)</code>.</p>
+<pre><code>Write Batch ---&gt; Staged Memory Buffer ---&gt; Immutable Part Written to Disk
+                                                    │
+                                                    ▼
+ [Part: 202401_1_1_0]   [Part: 202401_2_2_0]   [Part: 202401_3_3_0]
+         │                       │                       │
+         └───────────────────────┼───────────────────────┘
+                                 ▼
+                     Background Merge Process
+                                 │
+                                 ▼
+             Optimized Consolidated Part: [202401_1_3_1]
+</code></pre>
+<h3>2.1 The Master Parts Health Monitor</h3>
+<p>Execute this query to identify tables that are dangerously close to hitting the part threshold. Any partition exceeding <strong>150 parts</strong> requires immediate intervention.</p>
+<pre><code class="language-sql">SELECT
+    database,
+    table,
+    partition_id,
+    count() AS active_parts_count,
+    sum(rows) AS total_rows,
+    formatReadableSize(sum(bytes_on_disk)) AS total_size_disk,
+    round(sum(bytes_on_disk) / sum(rows), 2) AS avg_bytes_per_row,
+    min(modification_time) AS oldest_part_time,
+    max(modification_time) AS newest_part_time,
+    max(level) AS max_tree_level
+FROM system.parts
+WHERE active = 1
+GROUP BY database, table, partition_id
+HAVING count() &gt; 50
+ORDER BY active_parts_count DESC
+FORMAT PrettyCompact;
+</code></pre>
+<hr />
+<h3>2.2 Active Merge Velocity and Progress</h3>
+<p>Inspect merge resource consumption and estimate time to merge completion when debugging slow storage tiers or throttled CPU threads.</p>
+<pre><code class="language-sql">SELECT
+    database,
+    table,
+    elapsed,
+    round(progress, 4) * 100 AS progress_pct,
+    num_parts AS source_parts,
+    formatReadableSize(total_size_bytes_compressed) AS unmerged_size,
+    formatReadableSize(bytes_written_uncompressed) AS written_uncompressed,
+    round(bytes_read_uncompressed / elapsed / 1024 / 1024, 2) AS read_mb_per_sec,
+    round(bytes_written_uncompressed / elapsed / 1024 / 1024, 2) AS write_mb_per_sec,
+    memory_usage,
+    thread_id
+FROM system.merges
+ORDER BY elapsed DESC
+FORMAT PrettyCompact;
+</code></pre>
+<hr />
+<h3>2.3 Mutation Backlog and Stalled Alter Detection</h3>
+<p>Mutations rewrite complete data parts. A buildup of mutations directly starves regular compaction merges, causing parts counts to explode.</p>
+<pre><code class="language-sql">SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    create_time,
+    parts_to_do,
+    is_done,
+    latest_fail_reason,
+    latest_fail_time
+FROM system.mutations
+WHERE is_done = 0
+ORDER BY create_time ASC
+FORMAT Vertical;
+</code></pre>
+<hr />
+<h3>2.4 Diagnostic Runbook: Resolving "Too many parts in all data parts in table"</h3>
+<p>When mutations or client micro-batching trigger <code>Code: 252, DB::Exception: Too many parts in all data parts in table</code>:</p>
+<h4>Step 1: Pinpoint the Offending Partition</h4>
+<pre><code class="language-sql">SELECT
+    table,
+    partition_id,
+    count() AS parts
+FROM system.parts
+WHERE active AND database = 'analytics'
+GROUP BY table, partition_id
+ORDER BY parts DESC
+LIMIT 5;
+</code></pre>
+<h4>Step 2: Temporarily Lift the Part Cap</h4>
+<p>If emergency ingestion must continue while you merge down existing parts, raise the merge engine thresholds via dynamic runtime changes (or via <code>/etc/clickhouse-server/config.d/merge_tuning.xml</code>):</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;merge_tree&gt;
+        &lt;parts_to_throw_insert&gt;600&lt;/parts_to_throw_insert&gt;
+        &lt;parts_to_delay_insert&gt;300&lt;/parts_to_delay_insert&gt;
+        &lt;max_delay_to_insert&gt;2&lt;/max_delay_to_insert&gt;
+    &lt;/merge_tree&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<h4>Step 3: Force Targeted Partition Compaction</h4>
+<p>Force an optimization pass <em>specifically</em> on the saturated partition. <strong>Never</strong> execute an unbounded <code>OPTIMIZE TABLE xyz FINAL</code> on a large table, as it forces a global multi-way merge that will saturate your disk I/O.</p>
+<pre><code class="language-sql">-- Force merge only the problematic partition identified in Step 1
+OPTIMIZE TABLE analytics.events_stream PARTITION ID '202403' FINAL;
+</code></pre>
+<h4>Step 4: Validate Ingestion Stream Batch Sizes</h4>
+<p>Ensure client micro-batching matches ClickHouse's structural design:
+* Minimum: 10,000 rows per insert block.
+* Preferred: 50,000 to 100,000 rows per insert block.
+* Ingestion Interval: No faster than once every 1 to 2 seconds per table per thread.</p>
+<hr />
+<h2>3. Memory Limit (<code>max_memory_usage</code>) Troubleshooting Runbook</h2>
+<p>Analytical queries frequently process tens of millions of wide records. ClickHouse defaults to terminating queries when memory allocation violates configured ceilings (<code>Code: 241. DB::Exception: Memory limit (for query) exceeded</code>).</p>
+<pre><code>                    Query Allocation Request
+                              │
+                              ▼
+                 Is Memory &gt; max_memory_usage?
+                              │
+             ┌────────────────┴────────────────┐
+             │ YES                             │ NO
+             ▼                                 ▼
+ Is Spill-to-Disk Enabled?                Allocate RAM
+             │
+      ┌──────┴──────┐
+      │ YES         │ NO
+      ▼             ▼
+Spill to Disk   THROW Code 241: DB::Exception
+ (External Ops) (Memory Limit Exceeded)
+</code></pre>
+<h3>3.1 Post-Mortem: Trace Memory Culprits from <code>system.query_log</code></h3>
+<p>When a query is killed by the memory tracker, inspect its exact allocation trajectory, thread count, and peak memory usage:</p>
+<pre><code class="language-sql">SELECT
+    event_time,
+    user,
+    query_id,
+    elapsed,
+    formatReadableSize(memory_usage) AS peak_memory,
+    formatReadableSize(read_bytes) AS input_data_read,
+    read_rows,
+    result_rows,
+    exception_code,
+    substring(query, 1, 300) AS truncated_query
+FROM system.query_log
+WHERE event_time &gt;= now() - INTERVAL 6 HOUR
+  AND type = 'ExceptionWhileProcessing'
+  AND exception_code = 241
+ORDER BY event_time DESC
+LIMIT 10
+FORMAT Vertical;
+</code></pre>
+<hr />
+<h3>3.2 Isolate Query Memory Allocations in Real-Time</h3>
+<p>Run this query when system alerts report high resident memory (<code>RES</code>) on a ClickHouse node:</p>
+<pre><code class="language-sql">SELECT
+    query_id,
+    user,
+    elapsed,
+    formatReadableSize(memory_usage) AS current_memory_allocated,
+    formatReadableSize(peak_memory_usage) AS historical_peak,
+    thread_ids,
+    query
+FROM system.processes
+ORDER BY memory_usage DESC
+LIMIT 5
+FORMAT Vertical;
+</code></pre>
+<hr />
+<h3>3.3 Dynamic Production Mitigation Strategy</h3>
+<p>To execute aggregation and sorting queries that exceed available physical RAM, apply these dynamic session settings to spill temporary buffers to disk.</p>
+<h4>Session Profile for High-Cardinality Aggregations &amp; Sorts:</h4>
+<pre><code class="language-sql">SET max_memory_usage = 64424509440; -- 60 GiB hard limit per query
+
+-- Enable external aggregation when state exceeds 32 GiB
+SET max_bytes_before_external_group_by = 34359738368;
+
+-- Enable external sorting when sort buffer exceeds 16 GiB
+SET max_bytes_before_external_sort = 17179869184;
+
+-- Throttle read threads to reduce concurrent state allocations
+SET max_threads = 16;
+
+-- Constrain memory tracking to physical memory, bypassing synthetic caps
+SET memory_overcommit_ratio_denominator = 1073741824;
+</code></pre>
+<h4>Production Configuration Template (<code>/etc/clickhouse-server/users.d/heavy_queries.xml</code>):</h4>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;profiles&gt;
+        &lt;heavy_analytics&gt;
+            &lt;max_memory_usage&gt;68719476736&lt;/max_memory_usage&gt;
+            &lt;max_bytes_before_external_group_by&gt;34359738368&lt;/max_bytes_before_external_group_by&gt;
+            &lt;max_bytes_before_external_sort&gt;17179869184&lt;/max_bytes_before_external_sort&gt;
+            &lt;spill_mode&gt;parallel&lt;/spill_mode&gt;
+            &lt;tmp_path&gt;/var/lib/clickhouse/tmp/&lt;/tmp_path&gt;
+            &lt;max_threads&gt;16&lt;/max_threads&gt;
+        &lt;/heavy_analytics&gt;
+    &lt;/profiles&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<hr />
+<h3>3.4 OS-Level Linux OOM-Killer Triage Matrix</h3>
+<p>If the ClickHouse process (<code>clickhouse-server</code>) is terminated abruptly without logging an exception to <code>system.query_log</code>, the Linux Out-Of-Memory (OOM) killer likely intervened.</p>
+<pre><code class="language-bash"># Verify OS OOM-Killer activity
+dmesg -T | grep -E -i -C 3 'killed process.*clickhouse-serv'
+</code></pre>
+<h4>Remediation Procedures:</h4>
+<ol>
+<li><strong>Calculate Safe Process Ceilings:</strong> Set ClickHouse server limits to 90% of total system RAM in <code>/etc/clickhouse-server/config.d/memory_limits.xml</code>:</li>
+</ol>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;!-- On a 128GB RAM dedicated instance, cap at 115GB --&gt;
+    &lt;max_server_memory_usage&gt;123480309760&lt;/max_server_memory_usage&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<ol>
+<li><strong>Adjust Linux Out-Of-Memory Priority:</strong> Ensure the host prioritizes background processes over <code>clickhouse-server</code> in the event of memory starvation:</li>
+</ol>
+<pre><code class="language-bash">pgrep -f clickhouse-server | while read pid; do
+    echo -1000 &gt; /proc/${pid}/oom_score_adj
+done
+</code></pre>
+<hr />
+<h2>4. Query Optimization Swipe File &amp; Anti-Pattern Catalog</h2>
+<p>Transform resource-heavy queries into sub-second vector sweeps using these battle-tested schema and query rewrite templates.</p>
+<hr />
+<h3>4.1 Anti-Pattern 1: Unbounded Primary Key Scan vs. Prefix Alignment</h3>
+<ul>
+<li><strong>The Trap:</strong> Querying unindexed dimensions triggers a full-table disk scan, bypassing the sparse primary index entirely.</li>
+<li><strong>Root Cause:</strong> ClickHouse organizes physical marks based purely on the defined <code>ORDER BY (tenant_id, event_type, created_at)</code>. Querying <code>WHERE event_type = 'LOGIN'</code> without passing <code>tenant_id</code> prevents index skipping.</li>
+</ul>
+<pre><code>Table Index Tuple: (tenant_id, event_type, created_at)
+
+[Query 1]: WHERE event_type = 'LOGIN'
+           ───► Cannot skip marks! Full Scan required.
+
+[Query 2]: WHERE tenant_id = 42 AND event_type = 'LOGIN'
+           ───► Granules identified via primary index prefix. Only relevant marks read.
+</code></pre>
+<h4>Inefficient Query:</h4>
+<pre><code class="language-sql">-- Scans every part completely because tenant_id is omitted
+SELECT
+    count(),
+    uniqExact(user_id)
+FROM analytics.cluster_events
+WHERE event_type = 'CHECKOUT_COMPLETED'
+  AND created_at &gt;= '2024-03-01 00:00:00';
+</code></pre>
+<h4>Production-Optimized Transformation:</h4>
+<pre><code class="language-sql">-- Option A: Explicit tenant scanning via index hint
+SELECT
+    count(),
+    uniqExact(user_id)
+FROM analytics.cluster_events
+WHERE tenant_id IN (SELECT DISTINCT tenant_id FROM analytics.cluster_events)
+  AND event_type = 'CHECKOUT_COMPLETED'
+  AND created_at &gt;= '2024-03-01 00:00:00'
+SETTINGS force_primary_key = 1;
+
+-- Option B: Materialized Inverted Index Projection
+ALTER TABLE analytics.cluster_events
+ADD PROJECTION prj_event_type_lookup (
+    SELECT *
+    ORDER BY event_type, created_at
+);
+
+ALTER TABLE analytics.cluster_events
+MATERIALIZE PROJECTION prj_event_type_lookup;
+</code></pre>
+<hr />
+<h3>4.2 Anti-Pattern 2: The <code>FINAL</code> Deduplication Bottleneck</h3>
+<ul>
+<li><strong>The Trap:</strong> Issuing <code>SELECT ... FROM table FINAL</code> across billions of records to merge rows on the fly.</li>
+<li><strong>Root Cause:</strong> <code>FINAL</code> forces an inline single-threaded merge sort across multiple parts within each granule, which spikes read latencies from milliseconds to tens of seconds.</li>
+</ul>
+<h4>Inefficient Query:</h4>
+<pre><code class="language-sql">SELECT
+    user_id,
+    status,
+    updated_at
+FROM analytics.user_states FINAL
+WHERE tenant_id = 902
+  AND status = 'SUSPENDED';
+</code></pre>
+<h4>Production-Optimized Transformation:</h4>
+<p>Replace expensive on-the-fly row merges with state aggregation primitives using the <code>argMax</code> state tracking engine:</p>
+<pre><code class="language-sql">SELECT
+    user_id,
+    argMax(status, updated_at) AS current_status,
+    max(updated_at) AS last_updated
+FROM analytics.user_states
+WHERE tenant_id = 902
+GROUP BY user_id
+HAVING current_status = 'SUSPENDED';
+</code></pre>
+<hr />
+<h3>4.3 Anti-Pattern 3: Distributed Cross-Join Amplification</h3>
+<ul>
+<li><strong>The Trap:</strong> Joining two large distributed tables using standard ANSI SQL <code>JOIN</code> semantics.</li>
+<li><strong>Root Cause:</strong> Standard distributed joins trigger an $N \times N$ network cartesian product where every node broadcasts its right-hand table across the entire cluster.</li>
+</ul>
+<h4>Inefficient Query:</h4>
+<pre><code class="language-sql">-- Fires an N x N network broadcast storm across every shard
+SELECT
+    ev.event_id,
+    ev.user_id,
+    usr.email,
+    usr.tier
+FROM distributed_events AS ev
+LEFT JOIN distributed_users AS usr
+  ON ev.user_id = usr.user_id
+WHERE ev.event_date = today();
+</code></pre>
+<h4>Production-Optimized Transformation:</h4>
+<p>Convert the right-hand dimension to a local dictionary or use ClickHouse's internal network orchestration with <code>GLOBAL JOIN</code>:</p>
+<pre><code class="language-sql">-- Solution A: Use GLOBAL JOIN to serialize the right-hand table only once to orchestrator
+SELECT
+    ev.event_id,
+    ev.user_id,
+    usr.email,
+    usr.tier
+FROM distributed_events AS ev
+GLOBAL LEFT JOIN (
+    SELECT user_id, email, tier 
+    FROM distributed_users 
+    WHERE active = 1
+) AS usr ON ev.user_id = usr.user_id
+WHERE ev.event_date = today();
+
+-- Solution B: Use High-Performance In-Memory Dictionary (Sub-microsecond local lookups)
+SELECT
+    event_id,
+    user_id,
+    dictGet('analytics.dict_users', 'email', tuple(user_id)) AS email,
+    dictGet('analytics.dict_users', 'tier', tuple(user_id)) AS tier
+FROM distributed_events
+WHERE event_date = today();
+</code></pre>
+<hr />
+<h3>4.4 Anti-Pattern 4: High-Cardinality <code>uniqExact</code> Memory Explosions</h3>
+<ul>
+<li><strong>The Trap:</strong> Running <code>uniqExact()</code> (equivalent to <code>COUNT(DISTINCT)</code>) across high-cardinality values like UUIDs, IP addresses, or tracking tokens.</li>
+<li><strong>Root Cause:</strong> <code>uniqExact</code> builds full in-memory hash sets using deterministic row allocation, which quickly triggers <code>max_memory_usage</code> exceptions.</li>
+</ul>
+<h4>Inefficient Query:</h4>
+<pre><code class="language-sql">SELECT
+    account_id,
+    uniqExact(session_tracking_uuid) AS unique_visitors
+FROM analytics.web_traffic
+WHERE event_date &gt;= today() - 7
+GROUP BY account_id;
+</code></pre>
+<h4>Production-Optimized Transformation:</h4>
+<p>Use HyperLogLog approximations via <code>uniqCombined64</code> (producing $\le 0.5\%$ error while using a fraction of the RAM) or run state pre-aggregation pipelines:</p>
+<pre><code class="language-sql">-- Direct query substitution: 98% reduction in peak RAM, sub-second execution
+SELECT
+    account_id,
+    uniqCombined64(session_tracking_uuid) AS unique_visitors
+FROM analytics.web_traffic
+WHERE event_date &gt;= today() - 7
+GROUP BY account_id;
+
+-- Architecture Substitution: Pre-aggregate HyperLogLog States in a Materialized View
+-- Base definition:
+-- uniqCombined64State(session_tracking_uuid) AS hll_state
+-- Query:
+SELECT
+    account_id,
+    uniqCombined64Merge(hll_state) AS unique_visitors
+FROM analytics.mv_daily_unique_visitors
+WHERE event_date &gt;= today() - 7
+GROUP BY account_id;
+</code></pre>
+<hr />
+<h2>5. Emergency Production Incident Playbooks</h2>
+<p>Detailed, step-by-step technical playbooks for high-severity production incidents.</p>
+<hr />
+<h3>Playbook A: Read-Only Replicas &amp; ZooKeeper / Keeper Session Expiry</h3>
+<h4>Incident Symptoms</h4>
+<ul>
+<li>Write queries fail with: <code>DB::Exception: Table is in readonly mode (Code: 242)</code>.</li>
+<li>Server logs display: <code>ZooKeeper session has expired</code> or <code>Coordination::Exception: Session expired</code>.</li>
+</ul>
+<h4>Immediate Diagnostic Checklist</h4>
+<pre><code class="language-bash"># 1. Inspect keeper cluster status
+echo &quot;mntr&quot; | nc 127.0.0.1 9181 | grep -E &quot;(zk_version|zk_avg_latency|zk_outstanding_requests)&quot;
+
+# 2. Check ClickHouse server error log for sync drops
+tail -n 100 /var/log/clickhouse-server/clickhouse-server.err.log | grep -E -i &quot;(Coordination|ZooKeeper)&quot;
+</code></pre>
+<h4>Step-by-Step Restoration Procedure</h4>
+<h5>Step 1: Query the Internal Replica State</h5>
+<p>Identify whether the failure is global or isolated to local data nodes:</p>
+<pre><code class="language-sql">SELECT
+    database,
+    table,
+    is_readonly,
+    is_session_expired,
+    absolute_delay,
+    zookeeper_path
+FROM system.replicas
+WHERE is_readonly = 1
+FORMAT Vertical;
+</code></pre>
+<h5>Step 2: Systemically Reload Communication Pipes</h5>
+<p>Force ClickHouse to drop stale socket descriptors and re-negotiate coordination sessions without restarting the database daemon:</p>
+<pre><code class="language-sql">-- Execute globally across every node reporting read-only status
+SYSTEM RESTART REPLICAS;
+</code></pre>
+<h5>Step 3: Inspect for Zombie Sessions on Dedicated Keepers</h5>
+<p>If the replicas remain locked in read-only mode, check the Keeper node logs for connection leaks or continuous snapshot serialization failures:</p>
+<pre><code class="language-bash"># Verify connection counts per ClickHouse node
+netstat -anp | grep :9181 | grep ESTABLISHED | awk '{print $5}' | cut -d: -f1 | sort | uniq -c | sort -nr
+</code></pre>
+<h5>Step 4: Fallback Emergency Table Restart</h5>
+<p>If an individual table is wedged in an un-synced state, detach and re-attach it to reload its local sync state:</p>
+<pre><code class="language-sql">DETACH TABLE analytics.events_stream_shard_01;
+ATTACH TABLE analytics.events_stream_shard_01;
+</code></pre>
+<hr />
+<h3>Playbook B: Disk Full on Hot Tier (<code>jbod</code>/<code>default</code>)</h3>
+<h4>Incident Symptoms</h4>
+<ul>
+<li>Server logs display: <code>DB::Exception: No free space on disk 'default' (Code: 243)</code>.</li>
+<li>Disk storage alerts trigger at $&gt; 95\%$ capacity on the root partition or NVMe mount point.</li>
+<li>Merge engines fail, halting parts consolidation.</li>
+</ul>
+<h4>Step-by-Step Restoration Procedure</h4>
+<h5>Step 1: Identify the Heaviest Data Parts on the Exhausted Disk</h5>
+<p>Locate which tables and individual partitions are driving the capacity spike:</p>
+<pre><code class="language-sql">SELECT
+    database,
+    table,
+    partition,
+    formatReadableSize(sum(bytes_on_disk)) AS size_consumed,
+    count() AS parts
+FROM system.parts
+WHERE active = 1 AND disk_name = 'default'
+GROUP BY database, table, partition
+ORDER BY sum(bytes_on_disk) DESC
+LIMIT 10;
+</code></pre>
+<h5>Step 2: Force Immediate Partition Eviction to Cold/S3 Tier</h5>
+<p>If a multi-volume tiered storage lifecycle policy is defined (e.g., NVMe moving to Object Storage), force partition offloading immediately:</p>
+<pre><code class="language-sql">-- Move a high-volume partition directly to cold storage
+ALTER TABLE analytics.events_stream 
+MOVE PARTITION ID '202401' TO DISK 's3_cold';
+</code></pre>
+<h5>Step 3: Execute Emergency Partition Detachment</h5>
+<p>If an offload disk is not configured and the partition must be cleared to keep the instance operational, <strong>detach</strong> the oldest partition. This unlinks the files from the active parts lifecycle without dropping the underlying data.</p>
+<pre><code class="language-sql">-- Move data parts out of the live engine view into /detached/ folder
+ALTER TABLE analytics.events_stream 
+DETACH PARTITION ID '202310';
+</code></pre>
+<h5>Step 4: Drop Non-Critical Partitions Permanently</h5>
+<p>If host stability requires freeing up storage immediately, drop intermediate staging tables, dead materialized views, or historical raw data:</p>
+<pre><code class="language-sql">-- Immediately unlinks and removes bits from physical block storage
+ALTER TABLE staging.raw_kafka_logs 
+DROP PARTITION ID '20240201';
+</code></pre>
+<h5>Step 5: Clean Up Orphaned or Broken Parts</h5>
+<p>Clear out orphaned directories, lingering mutation artifacts, or stale dropped data parts from storage:</p>
+<pre><code class="language-sql">-- Force ClickHouse to immediately clean up dropped objects
+SYSTEM DROP REPLICA 'node-01'; -- Only if cleaning failed nodes
+SYSTEM FLUSH LOGS;
+</code></pre>
+<pre><code class="language-bash"># Check the ClickHouse detached store for safe manual eviction
+cd /var/lib/clickhouse/data/analytics/events_stream/detached/
+# Ensure parts within are confirmed non-recoverable before deleting
+ls -lh
+</code></pre>
+<hr />
+<h2>6. Real-Time Cluster Diagnostic Dashboard</h2>
+<p>Deploy this single script to retrieve an immediate health summary of an active ClickHouse node. It audits memory, merge pipelines, replication queues, and storage pressure in a single execution.</p>
+<p>Save this script as <code>/usr/local/bin/ch-status</code>:</p>
+<p>```bash</p>
+<h1>!/usr/bin/env bash</h1>
+<h1>Production ClickHouse Status Overview Dashboard</h1>
+<p>set -e</p>
+<p>CLICKHOUSE_CLIENT=$(command -v clickhouse-client || echo "/usr/bin/clickhouse-client")</p>
+<p>echo "=== System Connections &amp; Running Workloads ==="
+$CLICKHOUSE_CLIENT --query "
+SELECT
+    count() AS total_running_queries,
+    max(elapsed) AS longest_running_seconds,
+    formatReadableSize(sum(memory_usage)) AS current_memory_allocated
+FROM system.processes;
+" --format PrettyCompact</p>
+<p>echo "=== Storage Disks Health ==="
+$CLICKHOUSE_CLIENT --query "
+SELECT
+    name,
+    path,
+    formatReadableSize(free_space) AS free,
+    formatReadableSize(total_space) AS total,
+    round((free_space / total_space) * 100, 2) AS free_pct
+FROM system.disks;
+" --</p>
+</body>
+</html>

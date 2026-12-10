@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production ClickHouse Real-Time Analytics Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Pipelines</h1>
+<p>This module provides production-grade reference implementations for mission-critical ClickHouse data engineering patterns: real-time streaming telemetry ingestion at scale, transactional Change Data Capture (CDC) deduplication, hybrid data lakehouse federation with Apache Iceberg, and native Approximate Nearest Neighbor (ANN) vector similarity search.</p>
+<hr />
+<h2>1. Real-Time Web Telemetry Pipeline</h2>
+<p>High-throughput telemetry architectures require decoupled, zero-data-loss ingestion that isolates network spikes from analytical storage. This pattern uses the ClickHouse <code>Kafka</code> engine as an ephemeral streaming queue consumer, a <code>Materialized View</code> as a persistent stream processor, and an <code>AggregatingMergeTree</code> table as the query-optimized analytical target.</p>
+<pre><code>┌─────────────────┐      JSON Events       ┌────────────────────────┐
+│  Kafka Brokers  │ ─────────────────────&gt; │  Kafka Engine (Buffer) │
+└─────────────────┘                        └────────────────────────┘
+                                                       │
+                                            Materialized View (Transform)
+                                                       │
+                                                       ▼
+                                           ┌────────────────────────┐
+                                           │  AggregatingMergeTree  │
+                                           │    (State Aggregates)  │
+                                           └────────────────────────┘
+</code></pre>
+<h3>1.1 Kafka Source Table Engine</h3>
+<p>This table does not store data on disk; it acts as a managed consumer of the Kafka topic <code>telemetry.web.events</code>.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS telemetry;
+
+CREATE TABLE telemetry.kafka_web_events_queue
+(
+    event_timestamp UInt64,
+    tenant_id       UUID,
+    user_id         String,
+    session_id      String,
+    url             String,
+    device_type     LowCardinality(String),
+    country_code    FixedString(2),
+    duration_ms     UInt32,
+    http_status     UInt16
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka-broker-1.prod.internal:9092,kafka-broker-2.prod.internal:9092',
+    kafka_topic_list = 'telemetry.web.events',
+    kafka_group_name = 'clickhouse_telemetry_agg_v1',
+    kafka_format = 'JSONEachRow',
+    kafka_num_consumers = 4,
+    kafka_max_block_size = 65536,
+    kafka_flush_interval_ms = 1000,
+    kafka_handle_error_mode = 'stream';
+</code></pre>
+<h3>1.2 Target AggregatingMergeTree Schema</h3>
+<p>To serve sub-second dashboard queries across billions of rows, compute metric states (quantiles, exact uniques) incrementally at insertion time.</p>
+<pre><code class="language-sql">CREATE TABLE telemetry.daily_tenant_metrics
+(
+    event_date        Date,
+    tenant_id         UUID,
+    device_type       LowCardinality(String),
+    country_code      FixedString(2),
+
+    -- State columns for aggregations
+    page_views        SimpleAggregateFunction(sum, UInt64),
+    unique_users      AggregateFunction(uniqExact, String),
+    unique_sessions   AggregateFunction(uniqHLL12, String),
+    duration_quantiles AggregateFunction(quantilesExactWeighted(0.50, 0.90, 0.95, 0.99), UInt32, UInt32),
+    error_count       SimpleAggregateFunction(sum, UInt64)
+)
+ENGINE = AggregatingMergeTree()
+PARTITION BY toYYYYMM(event_date)
+PRIMARY KEY (tenant_id, event_date)
+ORDER BY (tenant_id, event_date, country_code, device_type)
+TTL event_date + INTERVAL 365 DAY DELETE
+SETTINGS index_granularity = 8192;
+</code></pre>
+<h3>1.3 Streaming Materialized View</h3>
+<p>The Materialized View continuously consumes blocks from <code>kafka_web_events_queue</code>, transforms the payloads, and appends aggregate states into <code>daily_tenant_metrics</code>.</p>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW telemetry.mv_kafka_web_events TO telemetry.daily_tenant_metrics AS
+SELECT
+    toDate(toDateTime(intDiv(event_timestamp, 1000))) AS event_date,
+    tenant_id,
+    device_type,
+    country_code,
+
+    count() AS page_views,
+    uniqExactState(user_id) AS unique_users,
+    uniqHLL12State(session_id) AS unique_sessions,
+    quantilesExactWeightedState(0.50, 0.90, 0.95, 0.99)(duration_ms, 1) AS duration_quantiles,
+    sum(if(http_status &gt;= 400, 1, 0)) AS error_count
+FROM telemetry.kafka_web_events_queue
+WHERE event_timestamp &gt; 0
+GROUP BY
+    event_date,
+    tenant_id,
+    device_type,
+    country_code;
+</code></pre>
+<h3>1.4 Production Consumer Query Interface</h3>
+<p>Query the pre-aggregated target table using the corresponding <code>-Merge</code> combinators to retrieve exact metrics across multi-tenant splits:</p>
+<pre><code class="language-sql">SELECT
+    tenant_id,
+    event_date,
+    sum(page_views) AS total_views,
+    uniqExactMerge(unique_users) AS exact_dau,
+    uniqHLL12Merge(unique_sessions) AS estimated_sessions,
+    quantilesExactWeightedMerge(0.50, 0.90, 0.95, 0.99)(duration_quantiles) AS latency_p50_p90_p95_p99,
+    round((sum(error_count) / sum(page_views)) * 100, 2) AS error_rate_percentage
+FROM telemetry.daily_tenant_metrics
+WHERE tenant_id = 'a3c8e412-1f4a-4b92-8012-123456789abc'
+  AND event_date &gt;= today() - 30
+GROUP BY tenant_id, event_date
+ORDER BY event_date ASC;
+</code></pre>
+<hr />
+<h2>2. CDC Stream Deduplication &amp; Late-Arriving Updates</h2>
+<p>When replicating transactional state from OLTP stores (e.g., PostgreSQL, MySQL) via Debezium, messages arrive out of sequence, contain updates, or represent explicit deletions. The <code>ReplacingMergeTree</code> engine paired with deterministic versioning and tombstone markers provides an eventually consistent analytical store without destructive table rewrites.</p>
+<h3>2.1 The Debezium Ingestion Target</h3>
+<p>Debezium JSON payloads map record operations using an <code>op</code> flag:
+- <code>c</code> (Create)
+- <code>u</code> (Update)
+- <code>d</code> (Delete)
+- <code>r</code> (Snapshot Read)</p>
+<p>The column <code>is_deleted</code> tracks the tombstone state, while <code>version</code> guarantees state monotonicity using the source database transaction commit timestamp or sequence ID.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS cdc;
+
+CREATE TABLE cdc.raw_orders
+(
+    order_id        UInt64,
+    customer_id     UInt64,
+    order_status    LowCardinality(String),
+    order_total     Decimal(12, 2),
+    updated_at_utc  DateTime64(3, 'UTC'),
+    version         UInt64,
+    is_deleted      UInt8
+)
+ENGINE = ReplacingMergeTree(version, is_deleted)
+PARTITION BY toYYYYMM(toDate(updated_at_utc))
+PRIMARY KEY (customer_id)
+ORDER BY (customer_id, order_id)
+SETTINGS clean_deleted_rows = 'Always';
+</code></pre>
+<h3>2.2 Kafka Consumer Engine for CDC</h3>
+<pre><code class="language-sql">CREATE TABLE cdc.kafka_orders_queue
+(
+    before Tuple(
+        order_id UInt64,
+        customer_id UInt64,
+        order_status String,
+        order_total Decimal(12, 2),
+        updated_at Int64
+    ),
+    after Tuple(
+        order_id UInt64,
+        customer_id UInt64,
+        order_status String,
+        order_total Decimal(12, 2),
+        updated_at Int64
+    ),
+    op LowCardinality(String),
+    ts_ms UInt64
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka-broker-1.prod.internal:9092,kafka-broker-2.prod.internal:9092',
+    kafka_topic_list = 'cdc.mysql_shop.orders',
+    kafka_group_name = 'clickhouse_cdc_orders_consumer',
+    kafka_format = 'JSONEachRow';
+</code></pre>
+<h3>2.3 Unpacking Debezium CDC via Materialized View</h3>
+<p>This pipeline maps inserts, updates, and deletes directly into operational append batches:</p>
+<pre><code class="language-sql">CREATE MATERIALIZED VIEW cdc.mv_kafka_orders TO cdc.raw_orders AS
+SELECT
+    if(op = 'd', before.order_id, after.order_id) AS order_id,
+    if(op = 'd', before.customer_id, after.customer_id) AS customer_id,
+    if(op = 'd', 'DELETED', after.order_status) AS order_status,
+    if(op = 'd', 0.00, after.order_total) AS order_total,
+    toDateTime64(if(op = 'd', ts_ms / 1000.0, after.updated_at / 1000.0), 3, 'UTC') AS updated_at_utc,
+    ts_ms AS version,
+    if(op = 'd', 1, 0) AS is_deleted
+FROM cdc.kafka_orders_queue
+WHERE op IN ('c', 'u', 'd', 'r');
+</code></pre>
+<h3>2.4 Query Strategies for Deduplication</h3>
+<p><code>ReplacingMergeTree</code> cleans up duplicates asynchronously during background merges. To guarantee immediate, strongly consistent reads over recent data, choose between two optimization patterns based on analytical complexity:</p>
+<h4>Strategy A: Point-in-Time Final Execution (Optimized for Small Scopes)</h4>
+<pre><code class="language-sql">-- Using the FINAL modifier with partition pruning enabled
+SELECT 
+    order_id,
+    customer_id,
+    order_status,
+    order_total,
+    updated_at_utc
+FROM cdc.raw_orders FINAL
+WHERE customer_id = 948102
+  AND is_deleted = 0;
+</code></pre>
+<h4>Strategy B: Analytical Aggregation (High-Throughput Scans)</h4>
+<p>For large-scale metric scans where <code>FINAL</code> produces memory overhead, resolve duplicates at query time via <code>argMax()</code> aggregate functions:</p>
+<pre><code class="language-sql">SELECT
+    order_status,
+    count() AS active_orders_count,
+    sum(order_total) AS total_revenue
+FROM (
+    SELECT
+        order_id,
+        argMax(order_status, version) AS order_status,
+        argMax(order_total, version) AS order_total,
+        argMax(is_deleted, version) AS latest_is_deleted
+    FROM cdc.raw_orders
+    WHERE updated_at_utc &gt;= now() - INTERVAL 7 DAY
+    GROUP BY customer_id, order_id
+)
+WHERE latest_is_deleted = 0
+GROUP BY order_status;
+</code></pre>
+<hr />
+<h2>3. Lakehouse Tiering &amp; Federated Queries (Apache Iceberg)</h2>
+<p>In a unified Lakehouse architecture, hot telemetry data lives in ClickHouse NVMe-backed local storage, while warm/cold data transitions to columnar Parquet representations in an object store (e.g., MinIO, AWS S3) governed by an Apache Iceberg catalog.</p>
+<pre><code>       Federated Query: &quot;SELECT ... FROM analytics.hot_and_cold_sessions&quot;
+                                    │
+               ┌────────────────────┴────────────────────┐
+               ▼                                         ▼
+   Local Fast NVMe Storage                   S3-Compatible Object Store
+  ┌────────────────────────┐                ┌────────────────────────┐
+  │ ClickHouse MergeTree   │                │ Iceberg Metadata &amp;     │
+  │ (Past 14 Days Hot Data)│                │ Parquet Data Files     │
+  └────────────────────────┘                └────────────────────────┘
+</code></pre>
+<h3>3.1 ClickHouse S3 Storage Configuration</h3>
+<p>Add the object store endpoint and credentials to the cluster configuration file <code>/etc/clickhouse-server/config.d/lakehouse_storage.xml</code>:</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;storage_configuration&gt;
+        &lt;disks&gt;
+            &lt;s3_lakehouse&gt;
+                &lt;type&gt;s3&lt;/type&gt;
+                &lt;endpoint&gt;https://s3.us-east-1.amazonaws.com/lakehouse-prod-warehouse/iceberg/&lt;/endpoint&gt;
+                &lt;access_key_id&gt;CH_STORAGE_PROD_KEY&lt;/access_key_id&gt;
+                &lt;secret_access_key&gt;K8x7!aB9901#zLpQw817a001mNopQ_SECRET&lt;/secret_access_key&gt;
+                &lt;region&gt;us-east-1&lt;/region&gt;
+                &lt;metadata_path&gt;/var/lib/clickhouse/disks/s3_lakehouse/&lt;/metadata_path&gt;
+            &lt;/s3_lakehouse&gt;
+        &lt;/disks&gt;
+    &lt;/storage_configuration&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<h3>3.2 Hot Layer Table (ClickHouse Engine)</h3>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS analytics;
+
+CREATE TABLE analytics.hot_sessions
+(
+    session_id      UUID,
+    user_id         String,
+    start_time      DateTime('UTC'),
+    engagement_sec  UInt32,
+    conversion_val  Decimal(10, 2)
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMMDD(start_time)
+ORDER BY (start_time, user_id, session_id)
+TTL start_time + INTERVAL 14 DAY;
+</code></pre>
+<h3>3.3 Cold Layer Federated Iceberg Table</h3>
+<p>Expose historical data stored in Apache Iceberg using ClickHouse's native table engine:</p>
+<pre><code class="language-sql">CREATE TABLE analytics.cold_sessions_iceberg
+(
+    session_id      UUID,
+    user_id         String,
+    start_time      DateTime('UTC'),
+    engagement_sec  UInt32,
+    conversion_val  Decimal(10, 2)
+)
+ENGINE = Iceberg(
+    'https://s3.us-east-1.amazonaws.com/lakehouse-prod-warehouse/iceberg/analytics/historical_sessions/',
+    'CH_STORAGE_PROD_KEY',
+    'K8x7!aB9901#zLpQw817a001mNopQ_SECRET'
+);
+</code></pre>
+<h3>3.4 Unified View with Predicate Pushdown</h3>
+<p>Create a zero-copy abstraction layer that transparently routes queries between local NVMe and S3 Iceberg:</p>
+<pre><code class="language-sql">CREATE VIEW analytics.all_sessions AS
+SELECT 
+    session_id, user_id, start_time, engagement_sec, conversion_val,
+    'hot_nvme' AS data_source
+FROM analytics.hot_sessions
+UNION ALL
+SELECT 
+    session_id, user_id, start_time, engagement_sec, conversion_val,
+    'cold_iceberg' AS data_source
+FROM analytics.cold_sessions_iceberg
+WHERE start_time &lt; now() - INTERVAL 14 DAY;
+</code></pre>
+<h3>3.5 Predicate Pushdown and Pruning Verification</h3>
+<p>Run an <code>EXPLAIN</code> query to verify that the query planner pushes filters down directly into the Iceberg manifest, avoiding full object storage scans:</p>
+<pre><code class="language-sql">EXPLAIN actions = 1, indexes = 1
+SELECT
+    toStartOfWeek(start_time) AS week_bucket,
+    count() AS total_sessions,
+    sum(conversion_val) AS gross_revenue
+FROM analytics.all_sessions
+WHERE start_time BETWEEN '2023-01-01 00:00:00' AND '2024-01-01 00:00:00'
+GROUP BY week_bucket
+ORDER BY week_bucket ASC;
+</code></pre>
+<hr />
+<h2>4. Native Vector &amp; Similarity Search Indexing</h2>
+<p>ClickHouse supports native dense vector storage and Approximate Nearest Neighbor (ANN) search indices using Hierarchical Navigable Small World (HNSW) structures, enabling sub-second hybrid semantic filtering on datasets of over 100 million embeddings.</p>
+<h3>4.1 Schema Definition for Vectors and Metadata</h3>
+<p>This schema stores 384-dimensional embeddings (e.g., generated by <code>sentence-transformers/all-MiniLM-L6-v2</code>) alongside structured product attributes.</p>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS vector_engine;
+
+CREATE TABLE vector_engine.catalog_embeddings
+(
+    item_id         UInt64,
+    category_id     UInt32,
+    in_stock        UInt8,
+    price           Decimal(10, 2),
+    embedding       Array(Float32),
+    item_title      String,
+
+    -- Cosine distance vector similarity index
+    INDEX idx_ann_embedding embedding TYPE vector_similarity('hnsw', 'cosineDistance', 384, 16, 200) GRANULARITY 2
+)
+ENGINE = MergeTree()
+PRIMARY KEY (category_id)
+ORDER BY (category_id, item_id);
+</code></pre>
+<p>Index Parameters:
+- <code>hnsw</code>: Algorithmic graph construction method.
+- <code>cosineDistance</code>: Metric space (<code>cosineDistance</code>, <code>L2Distance</code>, or <code>dotProduct</code>).
+- <code>384</code>: Explicit vector dimensionality.
+- <code>16</code>: $M$ parameter, the max number of bidirectional links per graph node.
+- <code>200</code>: <code>ef_construction</code>, size of the dynamic candidate list during index construction.</p>
+<h3>4.2 Data Ingestion</h3>
+<p>Embeddings are inserted as standard ClickHouse primitive arrays:</p>
+<pre><code class="language-sql">INSERT INTO vector_engine.catalog_embeddings (item_id, category_id, in_stock, price, embedding, item_title)
+VALUES 
+(
+    10041,
+    48,
+    1,
+    149.99,
+    [0.0245, -0.0123, 0.0984, 0.0411, /* ... remaining dimensions ... */ -0.0118],
+    'Noise-Cancelling Wireless Headphones'
+);
+</code></pre>
+<h3>4.3 High-Performance Hybrid Query: Semantic Matching with Structured Filtering</h3>
+<p>Combine fast primary key index lookups (filtering by category and stock) with cosine distance vector ranking:</p>
+<pre><code class="language-sql">-- Target: Find the top 5 semantically similar products priced under $200 within category 48
+WITH [0.0210, -0.0110, 0.0950, 0.0450, /* 384-element query vector */ -0.0105]::Array(Float32) AS query_vector
+SELECT
+    item_id,
+    item_title,
+    price,
+    cosineDistance(embedding, query_vector) AS similarity_distance
+FROM vector_engine.catalog_embeddings
+WHERE category_id = 48 
+  AND in_stock = 1 
+  AND price &lt;= 200.00
+ORDER BY similarity_distance ASC
+LIMIT 5
+SETTINGS 
+    index_granularity = 8192;
+</code></pre>
+<hr />
+<h2>5. Operational Production Checklist &amp; Runbook</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Critical Area</th>
+<th style="text-align: left;">Metric / Setting Indicator</th>
+<th style="text-align: left;">Threshold / Baseline Target</th>
+<th style="text-align: left;">Severity</th>
+<th style="text-align: left;">Operational Remediation Protocol</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Kafka Engine</strong></td>
+<td style="text-align: left;">Consumer Lag (<code>ClickHouseMetrics_KafkaConsumersLag</code>)</td>
+<td style="text-align: left;">$&gt; 100,000$ messages or continuous growth for $&gt;5\text{ min}$</td>
+<td style="text-align: left;">HIGH</td>
+<td style="text-align: left;">Increase <code>kafka_num_consumers</code> up to matching topic partition count. Check <code>kafka_max_block_size</code> and optimize materialized view aggregate dependencies.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>ReplacingMergeTree</strong></td>
+<td style="text-align: left;">Part Count per Partition (<code>system.parts</code>)</td>
+<td style="text-align: left;">$&gt; 300$ active parts per partition</td>
+<td style="text-align: left;">CRITICAL</td>
+<td style="text-align: left;">Out-of-order writes or micro-batching under 1,000 rows. Re-batch incoming stream using client-side buffers (10k-100k rows) or adjust <code>max_insert_block_size</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Materialized Views</strong></td>
+<td style="text-align: left;">Insert Thread Execution Time</td>
+<td style="text-align: left;">Over $80\%$ of query processing thread allocation</td>
+<td style="text-align: left;">MEDIUM</td>
+<td style="text-align: left;">Reduce computational weight of scalar functions. Decouple single monolithic MV into multiple isolated parallel views reading from a single stream.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>HNSW Vector Index</strong></td>
+<td style="text-align: left;">Memory Footprint (<code>system.vector_indices</code>)</td>
+<td style="text-align: left;">Exceeds $60\%$ allocated cluster RAM</td>
+<td style="text-align: left;">HIGH</td>
+<td style="text-align: left;">Reduce HNSW parameter $M$ from 32 down to 16. Switch distance function to <code>dotProduct</code> if embeddings can be pre-normalized at ingestion.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Object Lake / S3</strong></td>
+<td style="text-align: left;">Read Throttling / HTTP 503 Errors</td>
+<td style="text-align: left;">$&gt; 1\%$ total fetch calls from Iceberg tables</td>
+<td style="text-align: left;">HIGH</td>
+<td style="text-align: left;">Increase S3 request retries in <code>config.xml</code>: set <code>&lt;s3_max_put_retries&gt;10&lt;/s3_max_put_retries&gt;</code> and optimize prefix distribution using object hash pathing.</td>
+</tr>
+</tbody>
+</table>
+<h3>Production Prometheus Alert Rules</h3>
+<p>Use these alert rules to catch pipeline degradation before it affects real-time analytical workloads:</p>
+<p>```yaml
+groups:
+  - name: clickhouse_pipeline_alerts
+    rules:
+      - alert: ClickHouseKafkaConsumerLagging
+        expr: sum by (table) (ClickHouseMetrics_KafkaConsumersLag) &gt; 100000
+        for: 5m
+        labels:
+          severity: critical
+          infrastructure: clickhouse-data-plane
+        annotations:
+          summary: "ClickHouse Kafka engine is dropping behind target partitions"
+          description: "Kafka engine consuming on table {{ $labels.table }} has high lag for &gt;5 minutes. Review target engine block sizes."</p>
+<pre><code>  - alert: ClickHouseTooManyPartsPerPartition
+    expr: max by (table, partition) (ClickHouseAsyncMetrics_PartsPerPartition) &gt; 300
+    for: 2m
+    labels:
+      severity: warning
+      infrastructure: clickhouse-storage
+    annotations:
+      summary: "Partition part count approaching limit"
+      description: "Table {{ $labels.table }} partition {{ $labels.partition }} has exceeded 300 parts. Risk of 'Too many parts in all data parts in table' write rejection (standard threshold 600)."
+
+  - alert: ClickHouseMemoryTrackingPressure
+    expr: (ClickHouseMetrics_MemoryTracking / ClickHouseAsyncMetrics_OSMemoryTotal) &gt; 0.85
+    for: 1m
+    labels:
+      severity: page
+      infrastructure: clickhouse-compute
+    annotations:
+      summary: "Severe memory pressure in ClickHouse cluster"
+      description: "ClickHouse memory allocation has crossed 85% of total system memory. Check vector index builds or unbounded hash aggregations."
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production ClickHouse Real-Time Analytics Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<p>This module establishes the foundational blueprint for a sub-second, petabyte-scale ClickHouse deployment. It covers end-to-end topological design, internal storage engine mechanics, index layout optimization, partition lifecycle governance, and an enterprise multi-tier storage implementation connecting local NVMe flash to Amazon S3.</p>
+<hr />
+<h2>1. System Architecture Overview</h2>
+<p>The ClickHouse real-time analytics pipeline decouples write ingest paths, analytical query processing, and persistent storage states. At production scale, ingest streams must decouple write backpressure from analytical query concurrency while tiering data across hot and cold storage volumes.</p>
+<h3>End-to-End Architectural Topology</h3>
+<pre><code class="language-mermaid">flowchart TD
+    subgraph Ingestion Layer
+        K[Kafka Ingestion Cluster / Event Sources] --&gt;|Micro-batches / Native Protocol| V[Vector / Data Pipeline Ingest Routers]
+    end
+
+    subgraph ClickHouse Compute &amp; Storage Nodes
+        V --&gt;|Round Robin / Chk-Hash| CH1[ClickHouse Node 01\nReplica A]
+        V --&gt;|Round Robin / Chk-Hash| CH2[ClickHouse Node 02\nReplica B]
+        V --&gt;|Round Robin / Chk-Hash| CH3[ClickHouse Node 03\nReplica C]
+
+        CH1 &lt;--&gt;|Metadata Coordination\nDDL Log &amp; Mutexes| KPR[ClickHouse Keeper Cluster\n3-Node Quorum RAFT]
+        CH2 &lt;--&gt;|Metadata Coordination\nDDL Log &amp; Mutexes| KPR
+        CH3 &lt;--&gt;|Metadata Coordination\nDDL Log &amp; Mutexes| KPR
+
+        CH1 &lt;--&gt;|Distributed DDL &amp; Data Sync| CH2
+        CH2 &lt;--&gt;|Distributed DDL &amp; Data Sync| CH3
+    end
+
+    subgraph Tiered Storage Subsystem
+        CH1 --&gt;|Hot Tier: &lt; 7 Days| NVME1[(Local NVMe Storage\nHigh IOPS / XFS)]
+        CH2 --&gt;|Hot Tier: &lt; 7 Days| NVME2[(Local NVMe Storage\nHigh IOPS / XFS)]
+        CH3 --&gt;|Hot Tier: &lt; 7 Days| NVME3[(Local NVMe Storage\nHigh IOPS / XFS)]
+
+        CH1 --&gt;|Cold Tier: Background Eviction| S3[(Amazon S3 / GCS\nObject Storage Lakehouse)]
+        CH2 --&gt;|Cold Tier: Background Eviction| S3
+        CH3 --&gt;|Cold Tier: Background Eviction| S3
+    end
+
+    subgraph Consumer Analytics Layer
+        BI[BI Visualizations / APIs] --&gt;|HTTP / Native Client 9000| LB[Internal Load Balancer]
+        LB --&gt; CH1
+        LB --&gt; CH2
+        LB --&gt; CH3
+    end
+</code></pre>
+<h3>Node Topologies: Keeper, Sharding, and Replication</h3>
+<p>To guarantee linear horizontal scalability without single points of failure (SPOF), production deployments isolate coordination from query processing:</p>
+<ol>
+<li><strong>Coordination Engine (ClickHouse Keeper vs. Apache ZooKeeper):</strong> Run a dedicated, 3-node ClickHouse Keeper quorum off-box on independent, lower-specification nodes (e.g., 4 vCPU, 8 GB RAM, dedicated NVMe disks for WAL logs). ClickHouse Keeper uses the Raft consensus algorithm, avoids JVM garbage-collection pauses, and directly processes metadata synchronization for <code>ReplicatedMergeTree</code> operations.</li>
+<li><strong>Replication Strategy:</strong> Use <code>ReplicatedMergeTree</code> with a replication factor of 2 or 3 (<code>rf=2</code> or <code>rf=3</code>). Never use external master-replica replication layers; ClickHouse replication operates at the physical data part level across nodes coordinated via Keeper.</li>
+<li><strong>Sharding Strategy:</strong> Implement a multi-shard topology only when query concurrency or dataset volume exceeds the compute and memory boundaries of a single replica pair (typically &gt; 15–20 TB active dataset per node or &gt; 50,000 ingest rows/second sustained per core). Use the <code>Distributed</code> table engine strictly as an abstraction for queries; inserts must be pushed directly to underlying tables on explicit nodes using a deterministic load balancer or upstream router key.</li>
+</ol>
+<hr />
+<h2>2. MergeTree Engine Family &amp; ReplacingMergeTree Mechanics</h2>
+<p>The <code>MergeTree</code> family sits at the core of ClickHouse analytical throughput. The engine relies on an append-only, Log-Structured Merge (LSM) architectural design.</p>
+<h3>Data Part Lifecycles</h3>
+<ol>
+<li><strong>Write Phase:</strong> Every batch insert creates a new immutable data part containing data files (<code>.bin</code>), primary index markers (<code>.mrk2</code>), and primary indices (<code>.idx</code>).</li>
+<li><strong>Merge Phase:</strong> ClickHouse executes background threads governed by dynamic heuristics to merge small parts into larger, sorted parts. </li>
+<li><strong>State Transitions:</strong></li>
+<li><strong>Active:</strong> Parts currently read by query threads.</li>
+<li><strong>Outdated:</strong> Parts that have been merged into a newer, larger part. They remain in the filesystem for a configurable cooldown window (<code>old_parts_lifetime</code>, defaults to 8 minutes) to service queries executing against the older state.</li>
+<li><strong>Deleting:</strong> Parts queued for absolute physical unlink via OS filesystem calls.</li>
+</ol>
+<h3>ReplacingMergeTree Deep Dive</h3>
+<p><code>ReplacingMergeTree</code> removes duplicate rows based on identical sorting key (<code>ORDER BY</code>) values. However, <strong>deduplication is eventually consistent</strong>: duplicates are only pruned during opportunistic background merges.</p>
+<h4>The Role of Version and Soft-Delete Flags</h4>
+<p>To prevent obsolete records from resurrecting when rows arrive out-of-order, specify an explicit version column (e.g., <code>updated_at_us UInt64</code>). The engine keeps only the entry with the highest version integer. If versions match, the engine keeps the row with the latest physical ingest time.</p>
+<p>Soft deletes require a 1-bit integer flag (<code>is_deleted UInt8</code>). When querying, filter out soft-deleted entries or combine <code>is_deleted</code> with an expression-based engine variant.</p>
+<h4>Query Strategies: <code>FINAL</code> vs. <code>argMax()</code> vs. Aggregation</h4>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Strategy</th>
+<th style="text-align: left;">Syntax Example</th>
+<th style="text-align: left;">Query Latency</th>
+<th style="text-align: left;">Memory Overhead</th>
+<th style="text-align: left;">Best Use Case</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong><code>FINAL</code> Optimization</strong></td>
+<td style="text-align: left;"><code>SELECT * FROM events FINAL WHERE tenant_id = 42</code></td>
+<td style="text-align: left;">High (CPU bound)</td>
+<td style="text-align: left;">High (Single-thread fallback if legacy)</td>
+<td style="text-align: left;">Real-time dashboards needing absolute consistency; Point-lookups.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Parallel <code>FINAL</code> (Modern)</strong></td>
+<td style="text-align: left;"><code>SELECT * FROM events FINAL SETTINGS max_final_threads = 8</code></td>
+<td style="text-align: left;">Medium</td>
+<td style="text-align: left;">Medium-High</td>
+<td style="text-align: left;">Analytic scans requiring up-to-the-millisecond deduplication.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>argMax()</code> Aggregation</strong></td>
+<td style="text-align: left;"><code>SELECT user_id, argMax(state, updated_at) FROM events GROUP BY user_id</code></td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;">Moderate</td>
+<td style="text-align: left;">Large aggregations across high-cardinality entities.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Pre-Filtered Scans</strong></td>
+<td style="text-align: left;"><code>SELECT * FROM events WHERE (user_id, updated_at) IN (...)</code></td>
+<td style="text-align: left;">Very Low</td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;">Specific high-priority lookups with known primary dimensions.</td>
+</tr>
+</tbody>
+</table>
+<h4>Complete DDL: Production ReplicatedReplacingMergeTree</h4>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS telemetry_core;
+
+CREATE TABLE telemetry_core.device_events_local ON CLUSTER production_cluster
+(
+    tenant_id UInt32,
+    device_id UUID,
+    event_timestamp DateTime64(6, 'UTC'),
+    event_type LowCardinality(String),
+    payload String CODEC(ZSTD(3)),
+    version UInt64,
+    is_deleted UInt8 DEFAULT 0
+)
+ENGINE = ReplicatedReplacingMergeTree(
+    '/clickhouse/tables/{shard}/telemetry_core/device_events_local',
+    '{replica}',
+    version,
+    is_deleted
+)
+PARTITION BY toYYYYMM(event_timestamp)
+PRIMARY KEY (tenant_id, device_id)
+ORDER BY (tenant_id, device_id, event_timestamp)
+SETTINGS
+    index_granularity = 8192,
+    clean_deleted_rows = 'Always',
+    ttl_only_drop_parts = 1;
+</code></pre>
+<hr />
+<h2>3. Primary Key &amp; Sorting Key (<code>ORDER BY</code>) Engineering</h2>
+<p>ClickHouse does not use traditional B-Trees. It constructs a sparse primary index derived directly from the physical column order established in the <code>ORDER BY</code> clause.</p>
+<h3>Sparse Index Mechanics</h3>
+<ul>
+<li><strong>Marks and Granules:</strong> ClickHouse divides contiguous sorted rows into <em>granules</em> (defined by <code>index_granularity</code>, standard value: <code>8192</code> rows).</li>
+<li><strong>Primary Index File (<code>.idx</code>):</strong> Contains the extracted boundary values from every 8192nd row. This file is loaded directly into RAM.</li>
+<li><strong>Mark Files (<code>.mrk2</code>):</strong> Act as pointer translation layers. They map every mark index entry in RAM to exact compressed and uncompressed byte-offsets inside the physical <code>.bin</code> column files on disk.</li>
+</ul>
+<pre><code>Table: 24,576 Rows Total (3 Granules of 8192 Rows)
+
+Primary Index (.idx) in RAM:
+Mark 0 (Row 0):      tenant_id=100, device_id='0000-...'
+Mark 1 (Row 8192):   tenant_id=100, device_id='08fa-...'
+Mark 2 (Row 16384):  tenant_id=200, device_id='0012-...'
+       │                    │                    │
+       ▼                    ▼                    ▼
+Mark Files (.mrk2) on Disk (Compressed / Uncompressed Offsets):
+[Part_0.mrk2: Byte Offsets: Block 0, Mark 0] ──────► [Part_0.bin: Compressed Block]
+[Part_0.mrk2: Byte Offsets: Block 1, Mark 1] ──────► [Part_0.bin: Compressed Block]
+[Part_0.mrk2: Byte Offsets: Block 2, Mark 2] ──────► [Part_0.bin: Compressed Block]
+</code></pre>
+<h3><code>PRIMARY KEY</code> vs. <code>ORDER BY</code></h3>
+<ul>
+<li>The <code>ORDER BY</code> clause defines the physical sorting sequence of row values written inside the <code>.bin</code> column files.</li>
+<li>The <code>PRIMARY KEY</code> defines which specific prefix of the <code>ORDER BY</code> columns gets indexed in the <code>.idx</code> file.</li>
+<li>If unspecified, <code>PRIMARY KEY</code> defaults identically to <code>ORDER BY</code>. Decouple them only when you want rows ordered by additional columns for compression or merge purposes without inflating the in-memory sparse index footprint:</li>
+</ul>
+<pre><code class="language-sql">-- Optimal decoupled key declaration
+ORDER BY (tenant_id, device_id, event_timestamp, event_type)
+PRIMARY KEY (tenant_id, device_id, event_timestamp)
+</code></pre>
+<h3>Cardinality, Monotonicity, and Multi-Tenant Layout Rules</h3>
+<ol>
+<li><strong>Strict Cardinality Ascendance:</strong> Order columns left-to-right from lowest cardinality to highest cardinality, unless an exact-match equality condition is used across almost all queries.</li>
+<li><em>Correct:</em> <code>ORDER BY (tenant_id, event_type, device_id, event_timestamp)</code></li>
+<li><em>Incorrect:</em> <code>ORDER BY (device_id, event_timestamp, tenant_id)</code></li>
+<li><strong>Monotonicity Caveat:</strong> Avoid starting an <code>ORDER BY</code> with monotonically increasing elements like high-resolution timestamps (<code>DateTime64</code>). If timestamp is first, ClickHouse must scan every mark whenever a query filters on <code>tenant_id</code> or <code>device_id</code>.</li>
+<li><strong>The Leading Prefix Invariant:</strong> A query can only leverage the sparse index to skip granules if its <code>WHERE</code> filters constrain the leading columns of the <code>PRIMARY KEY</code>. If <code>PRIMARY KEY</code> is <code>(A, B, C)</code>, filtering by <code>WHERE B = 10</code> forces a scan of all marks; filtering by <code>WHERE A = 1 AND B = 10</code> executes precise index range pruning.</li>
+</ol>
+<hr />
+<h2>4. Partitioning Strategies</h2>
+<p>Partitioning in ClickHouse serves an administrative role: it enables part-level lifecycle actions (drops, backup snapshots, volume migrations, and mutations). It is <strong>not</strong> an alternative to index layout optimization.</p>
+<h3>Production Partitioning Rules</h3>
+<ul>
+<li><strong>The 1,000 Part Limit:</strong> Keep total active data parts per table across all partitions strictly below <code>1,000</code> (aim for <code>&lt; 300</code>). Excessive partitions create high IOPS workloads, exhaust OS file handles, cause high Keeper latency, and trigger "Too many parts in all data parts in table" ingest rejections.</li>
+<li><strong>Do Not Partition By High-Cardinality Columns:</strong> Never use expressions like <code>PARTITION BY tenant_id</code> or <code>PARTITION BY toDate(timestamp)</code> if you have historical data spanning multiple years.</li>
+<li><strong>Golden Rule:</strong> Partition monthly (<code>toYYYYMM(timestamp)</code>) for high-scale enterprise workloads, or weekly (<code>toMonday(timestamp)</code>) for ultra-high-throughput ingest (billions of rows per day). Partition daily only if you ingest more than 100,000,000 rows daily and continuously run drop/truncate routines on rolling retention windows.</li>
+</ul>
+<h3>Administrative Partition Lifecycle Commands</h3>
+<p>Execute partition maintenance explicitly using the following DDL mutations:</p>
+<pre><code class="language-sql">-- 1. Detach a partition (instantly taken offline from query routing, preserved on disk)
+ALTER TABLE telemetry_core.device_events_local DETACH PARTITION 202401;
+
+-- 2. Re-attach the detached partition after offline processing/verification
+ALTER TABLE telemetry_core.device_events_local ATTACH PARTITION 202401;
+
+-- 3. Drop partition: Atomic, immediate hard deletion from disk bypassing mutations
+ALTER TABLE telemetry_core.device_events_local DROP PARTITION 202311;
+
+-- 4. Move a specific partition explicitly to cold object store
+ALTER TABLE telemetry_core.device_events_local MOVE PARTITION 202402 TO VOLUME 'cold_s3';
+
+-- 5. Freeze partition for physical backup creation under /var/lib/clickhouse/shadow/
+ALTER TABLE telemetry_core.device_events_local FREEZE PARTITION 202403;
+</code></pre>
+<hr />
+<h2>5. Tiered Storage Topology (NVMe Hot -&gt; AWS S3 Cold)</h2>
+<p>Production workloads leverage local NVMe arrays for sub-second ingest and real-time analytical slicing. Historical data older than a dynamic window (e.g., 7 days) moves automatically to cold S3 object storage without altering table query signatures.</p>
+<pre><code>[ Ingest Stream ]
+        │
+        ▼
+┌────────────────────────────────────────────────────────┐
+│ ClickHouse Node (Compute Engine)                       │
+│                                                        │
+│  ┌──────────────────────────────────────────────────┐  │
+│  │ Local Volume: 'hot_nvme'                         │  │
+│  │ (Active data parts &lt; 7 days old)                 │  │
+│  │ Path: /var/lib/clickhouse/disks/hot_nvme/        │  │
+│  └──────────────────────┬───────────────────────────┘  │
+│                         │                              │
+│                         │ TTL Exceeded                 │
+│                         │ (Automatic Background Move)  │
+│                         ▼                              │
+│  ┌──────────────────────────────────────────────────┐  │
+│  │ Object Storage Volume: 'cold_s3'                 │  │
+│  │ (Historical parts &gt;= 7 days old)                 │  │
+│  │ s3.us-east-1.amazonaws.com                       │  │
+│  │ Metadata Cache: /var/lib/clickhouse/disks/s3/    │  │
+│  └──────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>Complete Configuration Blueprint: <code>storage_configuration.xml</code></h3>
+<p>Deploy this XML template inside <code>/etc/clickhouse-server/config.d/storage_configuration.xml</code>:</p>
+<pre><code class="language-xml">&lt;clickhouse&gt;
+    &lt;storage_configuration&gt;
+        &lt;disks&gt;
+            &lt;!-- Hot Tier: Direct NVMe mount point --&gt;
+            &lt;hot_nvme&gt;
+                &lt;type&gt;local&lt;/type&gt;
+                &lt;path&gt;/var/lib/clickhouse/disks/hot_nvme/&lt;/path&gt;
+                &lt;keep_free_space_bytes&gt;10737418240&lt;/keep_free_space_bytes&gt; &lt;!-- 10 GiB Safety Margin --&gt;
+            &lt;/hot_nvme&gt;
+
+            &lt;!-- Cold Tier: AWS S3 Object Storage with Local Cache --&gt;
+            &lt;cold_s3_source&gt;
+                &lt;type&gt;s3&lt;/type&gt;
+                &lt;endpoint&gt;https://company-telemetry-lakehouse.s3.us-east-1.amazonaws.com/clickhouse_data/&lt;/endpoint&gt;
+                &lt;access_key_id&gt;AKIAIOSFODNN7EXAMPLE&lt;/access_key_id&gt;
+                &lt;secret_access_key&gt;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&lt;/secret_access_key&gt;
+                &lt;region&gt;us-east-1&lt;/region&gt;
+                &lt;max_single_part_upload_size&gt;33554432&lt;/max_single_part_upload_size&gt;
+                &lt;min_bytes_for_seek&gt;1048576&lt;/min_bytes_for_seek&gt;
+            &lt;/cold_s3_source&gt;
+
+            &lt;cold_s3&gt;
+                &lt;type&gt;cache&lt;/type&gt;
+                &lt;disk&gt;cold_s3_source&lt;/disk&gt;
+                &lt;path&gt;/var/lib/clickhouse/disks/s3_cache/&lt;/path&gt;
+                &lt;max_size&gt;107374182400&lt;/max_size&gt; &lt;!-- 100 GiB Local Read Cache --&gt;
+                &lt;cache_on_write_operations&gt;0&lt;/cache_on_write_operations&gt;
+            &lt;/cold_s3&gt;
+        &lt;/disks&gt;
+
+        &lt;policies&gt;
+            &lt;hot_to_cold_tiering&gt;
+                &lt;volumes&gt;
+                    &lt;hot&gt;
+                        &lt;disk&gt;hot_nvme&lt;/disk&gt;
+                    &lt;/hot&gt;
+                    &lt;cold&gt;
+                        &lt;disk&gt;cold_s3&lt;/disk&gt;
+                    &lt;/cold&gt;
+                &lt;/volumes&gt;
+                &lt;move_factor&gt;0.10&lt;/move_factor&gt;
+            &lt;/hot_to_cold_tiering&gt;
+        &lt;/policies&gt;
+    &lt;/storage_configuration&gt;
+&lt;/clickhouse&gt;
+</code></pre>
+<h3>Table DDL Integrating Storage Policy and Dynamic TTL</h3>
+<p>This DDL automatically migrates data parts to the cold tier when data passes 7 days old, and terminates (drops) the data completely after 365 days.</p>
+<pre><code class="language-sql">CREATE TABLE telemetry_core.node_metrics_local ON CLUSTER production_cluster
+(
+    metric_date Date,
+    metric_timestamp DateTime,
+    host_id UUID,
+    cpu_utilization Float32,
+    memory_used_bytes UInt64,
+    disk_io_time_ms UInt32
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/telemetry_core/node_metrics_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(metric_date)
+PRIMARY KEY (host_id)
+ORDER BY (host_id, metric_timestamp)
+TTL metric_timestamp + INTERVAL 7 DAY TO VOLUME 'cold',
+    metric_timestamp + INTERVAL 365 DAY DELETE
+SETTINGS
+    storage_policy = 'hot_to_cold_tiering',
+    index_granularity = 8192;
+</code></pre>
+<h3>Zero-Copy Replication Realities</h3>
+<p>In modern ClickHouse versions, avoid setting <code>allow_remote_fs_zero_copy_replication = 1</code> across shared remote tiers (like S3). </p>
+<p><strong>Production Risk:</strong> Zero-copy replication decouples physical file lifecycles from metadata coordination across replicas. If ClickHouse Keeper drops state, or when parts are merged simultaneously across instances, zero-copy mutations can trigger metadata race conditions. This can cause severe cluster lockups, ghost parts, or silent index corruption.</p>
+<p><strong>Recommended Pattern:</strong> Treat S3 like a standard disk volume. Allow ClickHouse to replicate remote metadata safely via normal Keeper protocols. Let each node manage its own remote pointers independently without cross-server zero-copy references.</p>
+<hr />
+<h2>6. Production Deployment Blueprint &amp; Checklist</h2>
+<h3>Hardware Sizing Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Deployment Tier</th>
+<th style="text-align: left;">Profile</th>
+<th style="text-align: left;">CPU (vCPU)</th>
+<th style="text-align: left;">RAM (GiB)</th>
+<th style="text-align: left;">Hot Storage (NVMe)</th>
+<th style="text-align: left;">Network</th>
+<th style="text-align: left;">Max Sustained Ingestion</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Ingestion Edge</strong></td>
+<td style="text-align: left;">Kafka / Vector</td>
+<td style="text-align: left;">8 - 16</td>
+<td style="text-align: left;">32</td>
+<td style="text-align: left;">200 GB SSD</td>
+<td style="text-align: left;">10 Gbps</td>
+<td style="text-align: left;">250,000 rows/sec</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Coordination</strong></td>
+<td style="text-align: left;">ClickHouse Keeper</td>
+<td style="text-align: left;">4 - 8</td>
+<td style="text-align: left;">16</td>
+<td style="text-align: left;">100 GB NVMe (Low Latency fsync)</td>
+<td style="text-align: left;">10 Gbps</td>
+<td style="text-align: left;">N/A (State Only)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Analytics (Hot)</strong></td>
+<td style="text-align: left;">Core ClickHouse</td>
+<td style="text-align: left;">32 - 64</td>
+<td style="text-align: left;">128 - 256</td>
+<td style="text-align: left;">2x 3.84 TB NVMe (RAID 0/XFS)</td>
+<td style="text-align: left;">25 Gbps</td>
+<td style="text-align: left;">1,500,000 rows/sec</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Massive Archive</strong></td>
+<td style="text-align: left;">Compute-Optimized</td>
+<td style="text-align: left;">64 - 128</td>
+<td style="text-align: left;">512</td>
+<td style="text-align: left;">1 TB NVMe Cache + Object Storage</td>
+<td style="text-align: left;">40-100 Gbps</td>
+<td style="text-align: left;">Cold Queries Focused</td>
+</tr>
+</tbody>
+</table>
+<h3>Linux OS Kernel Parameter Tuning: <code>/etc/sysctl.d/99-clickhouse.conf</code></h3>
+<pre><code class="language-ini"># ClickHouse Memory &amp; Virtual Memory Optimization
+vm.max_map_count = 2621440
+vm.swappiness = 1
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 10
+vm.overcommit_memory = 0
+
+# Network Connection Queue &amp; Port Allocations
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.ip_local_port_range = 10240 65535
+net.core.netdev_max_backlog = 10000
+net.ipv4.tcp_slow_start_after_idle = 0
+
+# TCP Socket Buffer Allocations (For large block transfer)
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+</code></pre>
+<p>Apply immediately via system shell:</p>
+<pre><code class="language-bash">sudo sysctl --system
+</code></pre>
+<h3>System Limits &amp; Transparent Huge Pages Tuning</h3>
+<p>Add these limits to <code>/etc/security/limits.d/clickhouse.conf</code>:</p>
+<pre><code class="language-text">clickhouse   soft   nofile      1048576
+clickhouse   hard   nofile      1048576
+clickhouse   soft   nproc       524288
+clickhouse   hard   nproc       524288
+clickhouse   soft   memlock     unlimited
+clickhouse   hard   memlock     unlimited
+</code></pre>
+<p>Disable Transparent Huge Pages (THP) to avoid memory fragmentation and high latency during continuous memory allocations. Create <code>/etc/systemd/system/disable-thp.service</code>:</p>
+<pre><code class="language-ini">[Unit]
+Description=Disable Transparent Huge Pages (THP) for ClickHouse
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Before=mongod.service clickhouse-server.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo never &gt; /sys/kernel/mm/transparent_hugepage/enabled &amp;&amp; echo never &gt; /sys/kernel/mm/transparent_hugepage/defrag'
+
+[Install]
+WantedBy=basic.target
+</code></pre>
+<p>Enable and start the service:</p>
+<pre><code class="language-bash">sudo systemctl daemon-reload
+sudo systemctl enable --now disable-thp.service
+</code></pre>
+<h3>Pre-Flight Production Readiness Audit Checklist</h3>
+<p>Use this checklist to validate each node before routing production traffic:</p>
+<p><code>``markdown
+- [ ] Disk Subsystem
+  - [ ] Filesystem is formatted with XFS and mounted with options:</code>noatime,nodiratime,logbufs=8,logbsize=256k<code>.
+  - [ ] Dedicated physical drive allocated to Keeper/ZooKeeper transaction logs (WAL) to eliminate cross-process disk contention.
+  - [ ] Hot NVMe block write-cache operational; verified with</code>fio` achieving &gt; 200,000 random write IOPS.</p>
+<ul>
+<li>[ ] Linux Kernel Validation</li>
+<li>[ ] <code>cat /sys/kernel/mm/transparent_hugepage/enabled</code> returns <code>always madvise [never]</code>.</li>
+<li>[ ] <code>cat /sys/kernel/mm/transparent_hugepage/defrag</code> returns <code>always madvise [never]</code>.</li>
+<li>[ ] Open file descriptors (<code>ulimit -n</code>) for user <code>clickhouse</code> returns <code>1048576</code>.</li>
+<li>
+<p>[ ] <code>sysctl vm.max_map_count</code> displays minimum <code>2621440</code>.</p>
+</li>
+<li>
+<p>[ ] ClickHouse Server Configuration</p>
+</li>
+<li>[ ] <code>&lt;max_connections&gt;</code> scaled to <code>4096</code> in <code>config.xml</code>.</li>
+<li>[ ] <code>&lt;max_server_memory_usage_to_ram_ratio&gt;</code> defined between <code>0.85</code> and <code>0.90</code>.</li>
+<li>[ ] Dedicated network interfaces isolated: Client query parsing segregated from inter-replica data sync channels.</li>
+<li>[ ] Automated monitoring established via Prometheus scraping the ClickHouse native endpoint: <code>http://127.0.0.1:9363/metrics</code>.</li>
+</ul>
+</body>
+</html>
