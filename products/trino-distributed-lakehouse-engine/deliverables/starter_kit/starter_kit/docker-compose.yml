@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  trino:
+    image: trinodb/trino:435
+    container_name: trino-engine
+    ports:
+      - "8080:8080"
+    environment:
+      - TRINO_JVM_MAX_HEAP_SIZE=2G
+    volumes:
+      - ./config/catalogs/postgresql.properties:/etc/trino/catalog/postgresql.properties:ro
+      - ./config/catalogs/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "trino", "--execute", "SELECT 1;"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres-oltp
+    environment:
+      POSTGRES_DB: oltp_core
+      POSTGRES_USER: trino_user
+      POSTGRES_PASSWORD: trino_password
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trino_user -d oltp_core"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2024-01-18T22-51-28Z
+    container_name: minio-s3
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadminpassword
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set local http://minio:9000 minioadmin minioadminpassword;
+      /usr/bin/mc mb --ignore-existing local/lakehouse;
+      exit 0;
+      "

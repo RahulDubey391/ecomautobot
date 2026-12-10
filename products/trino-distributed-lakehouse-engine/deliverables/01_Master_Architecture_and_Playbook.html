@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Trino & Federated Lakehouse Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<h2>1. High-Performance Topology &amp; Memory Management</h2>
+<p>Trino decouples compute state from storage state. The coordinator accepts incoming SQL statements, parses them, analyzes the AST (Abstract Syntax Tree), generates distributed physical execution plans via the Cost-Based Optimizer (CBO), and schedules pipeline stages across a dynamic cluster of stateless workers.</p>
+<pre><code>+---------------------------------------------------------------------------------------+
+|                                    CLIENT APPLICATION                                 |
+|                     (BI Tools, Airflow, PyTrino, Trino CLI, dbt)                       |
++---------------------------------------------------------------------------------------+
+                                            | HTTPS / JDBC / ODBC :8443
+                                            v
++---------------------------------------------------------------------------------------+
+|                                   TRINO COORDINATOR                                   |
+|  +------------------------+  +--------------------------+  +-----------------------+  |
+|  | Parser / Query Planner |  | Cost-Based Optimizer CBO |  |   Query Coordinator   |  |
+|  +------------------------+  +--------------------------+  +-----------------------+  |
+|  +---------------------------------------------------------------------------------+  |
+|  | Dynamic Catalog Engine / Metastore Client Cache (Hive Metastore / Iceberg REST) |  |
+|  +---------------------------------------------------------------------------------+  |
++---------------------------------------------------------------------------------------+
+             |                                    |                             |
+      Internal RPC / Flow Control          Internal RPC                  Internal RPC
+             v                                    v                             v
++------------------------+       +------------------------+    +------------------------+
+|      TRINO WORKER 1    |       |      TRINO WORKER 2    |    |      TRINO WORKER N    |
+| +--------------------+ |       | +--------------------+ |    | +--------------------+ |
+| | Driver Pipeline 1  | |       | | Driver Pipeline 1  | |    | | Driver Pipeline 1  | |
+| +--------------------+ |       | +--------------------+ |    | +--------------------+ |
+| | Driver Pipeline 2  | |       | | Driver Pipeline 2  | |    | | Driver Pipeline 2  | |
+| +--------------------+ |       | +--------------------+ |    | +--------------------+ |
+| +--------------------+ |       | +--------------------+ |    | +--------------------+ |
+| | Local SSD Cache    | |       | | Local SSD Cache    | |    | | Local SSD Cache    | |
+| +--------------------+ |       | +--------------------+ |    | +--------------------+ |
++------------------------+       +------------------------+    +------------------------+
+             \                               |                                 /
+              +------------------------------+--------------------------------+
+                                             | Split Retrieval / Parquet Reads
+                                             v
+               +------------------------------------------------------------+
+               |                  OBJECT STORAGE &amp; METASTORE                |
+               |   - S3 / MinIO Lakehouse (Apache Iceberg &amp; Delta Lake)     |
+               |   - Relational OLTP Stores (PostgreSQL, MySQL, Oracle)     |
+               +------------------------------------------------------------+
+</code></pre>
+<h3>Memory Architecture Model</h3>
+<p>Modern Trino (version 400+) operates on a unified single-pool memory model. The historical <code>reserved</code> pool is permanently disabled to eliminate deadlock-prone head-of-line blocking:</p>
+<ul>
+<li><strong>JVM Max Heap (<code>-Xmx</code>)</strong>: Sized at 75–80% of total host physical memory. The remaining 20–25% is reserved for native kernel allocations, OS page cache, direct memory buffers used by Netty/transport, and connector native overhead.</li>
+<li><strong>Query Max Total Memory Per Node (<code>query.max-total-memory-per-node</code>)</strong>: Limits the combined user and system memory that a single query can consume on a single worker node.</li>
+<li><strong>Query Max Memory Per Node (<code>query.max-memory-per-node</code>)</strong>: Limits strict user space (hash aggregation tables, join hash tables, window operator buffers) per worker node. Set this to ~70% of <code>query.max-total-memory-per-node</code>.</li>
+<li><strong>Spill-To-Disk</strong>: Activates when non-recoverable joins and aggregations exceed allocated memory thresholds, preventing <code>EXCEEDED_MEMORY_LIMIT</code> runtime aborts at the cost of disk I/O latency.</li>
+</ul>
+<pre><code>Total Physical Host RAM: 128 GB
++-----------------------------------------------------------------------------------+
+| OS Kernel, Page Cache, Off-Heap Memory Buffers (Netty / JVM Direct): 28 GB        |
++-----------------------------------------------------------------------------------+
+| Trino JVM Max Heap (-Xmx): 100 GB                                                 |
+|  +------------------------------------------------------------------------------+ |
+|  | General Memory Pool (All Queries &amp; Operators): 80 GB                         |
+|  |  +-------------------------------------------------------------------------+ | |
+|  |  | Per-Query Max Memory Per Node: 20 GB (User Aggregations/Joins)           | | |
+|  |  +-------------------------------------------------------------------------+ | |
+|  |  | Per-Query Max Total Memory Per Node: 28 GB (Includes internal framework)  | | |
+|  |  +-------------------------------------------------------------------------+ | |
+|  +------------------------------------------------------------------------------+ |
+|  | System / Headroom: 20 GB (Short-lived objects, garbage collection space)      | |
+|  +------------------------------------------------------------------------------+ |
++-----------------------------------------------------------------------------------+
+</code></pre>
+<h3>Coordinator Configuration</h3>
+<h4><code>/etc/trino/jvm.config</code></h4>
+<pre><code class="language-text">-server
+-Xmx100G
+-XX:+UseG1GC
+-XX:G1ReservePercent=15
+-XX:InitiatingHeapOccupancyPercent=45
+-XX:G1HeapRegionSize=32M
+-XX:+ExplicitGCInvokesConcurrent
+-XX:+ExitOnOutOfMemoryError
+-Djdk.attach.allowAttachSelf=true
+-XX:+HeapDumpOnOutOfMemoryError
+-XX:HeapDumpPath=/var/log/trino/dump.hprof
+-Djava.security.egd=file:/dev/urandom
+</code></pre>
+<h4><code>/etc/trino/config.properties</code></h4>
+<pre><code class="language-properties">coordinator=true
+node-scheduler.include-coordinator=false
+http-server.http.port=8080
+http-server.https.enabled=true
+http-server.https.port=8443
+http-server.https.keystore.path=/etc/trino/certs/keystore.p12
+http-server.https.keystore.key=ProductionSecretKeystorePassword456!
+
+discovery.uri=https://coordinator.trino.lakehouse.internal:8443
+
+query.max-memory=2TB
+query.max-total-memory=3TB
+query.max-memory-per-node=20GB
+query.max-total-memory-per-node=28GB
+query.max-execution-time=2h
+query.max-planning-time=5m
+
+spill-enabled=true
+spiller-spill-path=/mnt/fast-nvme-spill/trino-spill
+max-spill-per-node=500GB
+query-max-spill-per-node=100GB
+
+exchange.client-threads=64
+task.concurrency=16
+task.max-worker-threads=64
+task.min-drivers=32
+</code></pre>
+<h3>Worker Configuration</h3>
+<h4><code>/etc/trino/config.properties</code></h4>
+<pre><code class="language-properties">coordinator=false
+http-server.http.port=8080
+http-server.https.enabled=true
+http-server.https.port=8443
+http-server.https.keystore.path=/etc/trino/certs/keystore.p12
+http-server.https.keystore.key=ProductionSecretKeystorePassword456!
+
+discovery.uri=https://coordinator.trino.lakehouse.internal:8443
+
+query.max-memory-per-node=20GB
+query.max-total-memory-per-node=28GB
+
+spill-enabled=true
+spiller-spill-path=/mnt/fast-nvme-spill/trino-spill
+max-spill-per-node=500GB
+query-max-spill-per-node=100GB
+
+exchange.client-threads=64
+task.concurrency=16
+task.max-worker-threads=64
+task.min-drivers=32
+</code></pre>
+<hr />
+<h2>2. Distributed Cost-Based Optimizer (CBO) Engine</h2>
+<p>The Trino Cost-Based Optimizer relies on accurate table, partition, and column statistics to calculate execution tree costs, selecting between broadcast and partitioned joins, reordering multi-table joins, and applying dynamic pushdown filtering.</p>
+<pre><code>       +---------------------------------------------------------+
+       |               Logical Query Plan from AST               |
+       |  (e.g., SELECT * FROM large_fact JOIN small_dim ON ...) |
+       +---------------------------------------------------------+
+                                    |
+                                    v
+       +---------------------------------------------------------+
+       |              Cost-Based Optimizer Engine                |
+       |  - Consults Connector Metadata for Table Statistics     |
+       |  - Calculates Memory Cost, CPU Cost, and Network Cost   |
+       +---------------------------------------------------------+
+             /                                             \
+  Without CBO / Missing Stats                       With CBO / Stats Present
+            v                                               v
++-------------------------------+               +-------------------------------+
+|     Cross-Network Join        |               |   Optimized Broadcast Join    |
+| - Both tables partitioned     |               | - Small table replicated      |
+| - Massive shuffle over network|               | - Large table read locally    |
+| - Execution Time: 45s         |               | - Execution Time: 1.2s        |
++-------------------------------+               +-------------------------------+
+</code></pre>
+<h3>Core CBO Settings in <code>config.properties</code></h3>
+<pre><code class="language-properties"># Global Cost-Based Optimizer Switch
+optimizer.join-reordering-strategy=AUTOMATIC
+optimizer.max-reordered-joins=9
+join-distribution-type=AUTOMATIC
+
+# Dynamic Filtering Optimization
+enable-dynamic-filtering=true
+dynamic-filtering.small-partitioned-subquery-threshold=200MB
+
+# Statistics and Cost Calculations
+optimizer.join-multi-clause-independence-factor=0.75
+optimizer.nested-loop-join-pages=100
+optimizer.experimental-features-enabled=true
+</code></pre>
+<h3>Join Execution Decisions</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Join Type</th>
+<th style="text-align: left;">Strategy</th>
+<th style="text-align: left;">Memory Impact</th>
+<th style="text-align: left;">Network Overhead</th>
+<th style="text-align: left;">Trigger Conditions</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Broadcast</strong></td>
+<td style="text-align: left;">Right-side table is replicated to every worker node processing left-side data.</td>
+<td style="text-align: left;">Multiplied by total active workers.</td>
+<td style="text-align: left;">Low network shuffle; high initial distribution cost.</td>
+<td style="text-align: left;">Right table footprint is smaller than <code>dynamic-filtering.small-partitioned-subquery-threshold</code> (e.g., dimension table).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Partitioned (Distributed Hash)</strong></td>
+<td style="text-align: left;">Both tables are hashed on the join keys and shuffled over the cluster network.</td>
+<td style="text-align: left;">Divided evenly across all worker nodes.</td>
+<td style="text-align: left;">High network serialization and deserialization load.</td>
+<td style="text-align: left;">Both tables are large; memory on any single worker is insufficient to hold the right table build side.</td>
+</tr>
+</tbody>
+</table>
+<h3>Enforcing Statistics Generation</h3>
+<p>For the CBO to optimize queries, collect table statistics using explicit SQL commands:</p>
+<pre><code class="language-sql">-- Analyze table statistics for Iceberg catalog
+ANALYZE iceberg.production.customer_transactions;
+
+-- Validate collected column statistics
+SHOW STATS FOR iceberg.production.customer_transactions;
+</code></pre>
+<p>Expected output confirms dynamic histogram collection:</p>
+<pre><code> column_name  | data_size | null_fraction | distinct_values_count | low_value | high_value 
+--------------+-----------+---------------+-----------------------+-----------+------------
+ txn_id       | NULL      | 0.0           | 250000000.0           | 1         | 250000000  
+ customer_id  | NULL      | 0.0001        | 12000000.0            | 1000      | 99999999   
+ amount       | 8.0       | 0.0           | 450000.0              | 0.01      | 50000.00   
+ txn_date     | NULL      | 0.0           | 1825.0                | 2020-01-01| 2024-12-31 
+ NULL         | NULL      | NULL          | NULL                  | NULL      | NULL       
+</code></pre>
+<hr />
+<h2>3. Table Format Metadata &amp; Data Caching</h2>
+<p>Trino leverages direct object storage metadata optimization. Without caching, multi-partition Iceberg or Delta Lake queries spend up to 70% of execution time resolving metadata JSON, Avro manifests, and checkpoint Parquet files over high-latency S3 APIs.</p>
+<h3>Iceberg REST Catalog with NVMe Local Data Caching</h3>
+<p>Configure <code>/etc/trino/catalog/iceberg.properties</code>:</p>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://iceberg-rest.lakehouse.internal:8181
+iceberg.rest-catalog.warehouse=s3://lakehouse-gold-bucket/warehouse
+
+hive.s3.endpoint=https://s3.us-east-1.amazonaws.com
+hive.s3.path-style-access=false
+hive.s3.ssl.enabled=true
+hive.s3.aws-access-key=AKIAEXAMPLEACCESSKEY01
+hive.s3.aws-secret-key=EXAMPLESECRETKEYDONOTEXPOSEINPLAINPLAINTEXT99
+
+# Manifest and Snapshot Cache Configuration
+iceberg.metadata-cache.enabled=true
+iceberg.metadata-cache.max-size=500000
+iceberg.metadata-cache.ttl=1h
+
+# Local Built-in NVMe Block Caching
+cache.enabled=true
+cache.type=alluxio
+cache.base-directory=/mnt/nvme-cache/trino-cache
+cache.max-cache-size=1200GB
+cache.alluxio.max-cache-size=1200GB
+
+# File Format Optimizations
+iceberg.file-format=PARQUET
+iceberg.parquet.optimized-reader.enabled=true
+parquet.optimized-nested-reader.enabled=true
+parquet.bloom-filters.enabled=true
+parquet.max-read-block-size=64MB
+</code></pre>
+<h3>Delta Lake Native Catalog Configuration</h3>
+<p>Configure <code>/etc/trino/catalog/delta.properties</code>:</p>
+<pre><code class="language-properties">connector.name=delta_lake
+hive.metastore.uri=thrift://metastore.lakehouse.internal:9083
+
+hive.s3.endpoint=https://s3.us-east-1.amazonaws.com
+hive.s3.aws-access-key=AKIAEXAMPLEACCESSKEY01
+hive.s3.aws-secret-key=EXAMPLESECRETKEYDONOTEXPOSEINPLAINPLAINTEXT99
+
+# Delta Transaction Log / Checkpoint Cache
+delta.metadata.cache-ttl=30m
+delta.metadata.cache-missing=false
+delta.metadata.live-files.cache-size=1000000
+
+# Pushdown and Data Skipping
+delta.pushdown-dereference-enabled=true
+delta.parquet.dereference-pushdown-enabled=true
+delta.checkpoint-filtering-enabled=true
+
+# NVMe Block Caching on Workers
+cache.enabled=true
+cache.type=alluxio
+cache.base-directory=/mnt/nvme-cache/trino-cache
+cache.max-cache-size=1200GB
+</code></pre>
+<hr />
+<h2>4. Dynamic Catalog Discovery &amp; Hot-Reloading</h2>
+<p>Modern enterprise data architectures require adding or reconfiguring catalogs without restarting the coordinator and workers, avoiding disruption to long-running analytical queries.</p>
+<p>Trino includes a native dynamic catalog management subsystem. Catalogs can be dynamically synchronized, validated, and managed via secure file-watchers or the Trino Dynamic Catalog API.</p>
+<pre><code>+---------------------------------------------------------------------------------------+
+|                                    GitOps Catalog Repo                                |
+|                        (Contains: iceberg.properties, delta.properties)               |
++---------------------------------------------------------------------------------------+
+                                            |
+                                            v  Git Webhook / Pipeline Run
++---------------------------------------------------------------------------------------+
+|                             Deployment Sync Script Engine                             |
+|                           (/usr/local/bin/sync_catalogs.sh)                           |
++---------------------------------------------------------------------------------------+
+        |                                                               |
+        | Direct Node Copy                                              | Dynamic REST Notification
+        v                                                               v
++------------------------------------+          +--------------------------------------+
+|   Local Coordinator Disk Path      |          |  Trino Coordinator Connector Engine  |
+|     `/etc/trino/catalog/*`         |          |    `POST /v1/catalog` Management     |
++------------------------------------+          +--------------------------------------+
+</code></pre>
+<h3>Automated Hot-Reload Sync Script</h3>
+<p>Deploy this bash script <code>/usr/local/bin/sync_catalogs.sh</code> to dynamic runners or via Cron on the Trino Coordinator:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+CATALOG_SOURCE_DIR=&quot;/opt/git-repo/lakehouse-catalogs&quot;
+TRINO_CATALOG_TARGET=&quot;/etc/trino/catalog&quot;
+TRINO_CLI=&quot;/usr/local/bin/trino&quot;
+COORDINATOR_URL=&quot;https://127.0.0.1:8443&quot;
+TRINO_USER=&quot;catalog_admin&quot;
+TRINO_PASSWORD=&quot;CatalogAdminSecurePassword2024!&quot;
+
+echo &quot;[INFO] Starting dynamic catalog synchronization...&quot;
+
+# Track changes between the source repo and the live configuration directory
+for catalog_file in &quot;${CATALOG_SOURCE_DIR}&quot;/*.properties; do
+    catalog_name=$(basename &quot;${catalog_file}&quot; .properties)
+    target_file=&quot;${TRINO_CATALOG_TARGET}/${catalog_name}.properties&quot;
+
+    if [ ! -f &quot;${target_file}&quot; ] || ! cmp -s &quot;${catalog_file}&quot; &quot;${target_file}&quot;; then
+        echo &quot;[INFO] Detected changes in catalog: ${catalog_name}. Updating...&quot;
+        cp &quot;${catalog_file}&quot; &quot;${target_file}&quot;
+        chmod 640 &quot;${target_file}&quot;
+
+        # If system dynamic connector is enabled, submit hot-reload command
+        $TRINO_CLI \
+            --server &quot;${COORDINATOR_URL}&quot; \
+            --user &quot;${TRINO_USER}&quot; \
+            --password \
+            --insecure \
+            --execute &quot;CALL system.reload_catalog('${catalog_name}')&quot; \
+            &lt;&lt;&lt; &quot;${TRINO_PASSWORD}&quot; || {
+                echo &quot;[WARN] Dynamic reload returned non-zero. Falling back to next poll.&quot;
+            }
+        echo &quot;[SUCCESS] Catalog ${catalog_name} updated successfully.&quot;
+    fi
+done
+
+echo &quot;[INFO] Catalog synchronization loop complete.&quot;
+</code></pre>
+<hr />
+<h2>5. Enterprise Security Hardening Architecture</h2>
+<p>Enterprise Trino deployments require a multi-tier security perimeter: external client-to-coordinator TLS, identity assertion through OpenID Connect (OIDC), internode mTLS encryption, and fine-grained authorization via role-based access control (RBAC).</p>
+<pre><code>                      INTERNET / INTRANET
+                               |
+                               | HTTPS / WSS :8443
+                               | Bearer Token (JWT / OIDC)
+                               v
+               +-------------------------------+
+               |       TRINO COORDINATOR       |
+               |  - TLS 1.3 Termination        |
+               |  - Okta / OIDC JWT Validator  |
+               |  - Group-to-Role Mapping      |
+               |  - RBAC Access Controller     |
+               +-------------------------------+
+                               |
+                               | Internal mTLS Communication
+                               | Port :8444
+                               v
+            +--------------------------------------+
+            |            TRINO WORKER              |
+            | - Client Auth: REQUIRED (Mutual TLS) |
+            | - Encrypted Data Exchange Shuffle    |
+            +--------------------------------------+
+</code></pre>
+<h3>OIDC Authentication Setup with Okta / Keycloak</h3>
+<p>Add the following to <code>/etc/trino/config.properties</code> on the Coordinator:</p>
+<pre><code class="language-properties"># Web UI and API Authentication
+http-server.authentication.type=OAUTH2
+
+oauth2.issuer=https://auth.company.internal/oauth2/default
+oauth2.client-id=0oaabcdef1234567890
+oauth2.client-secret=LiveProductionOktaOauth2ClientSecretKey987654321
+oauth2.scopes=openid,email,profile,groups
+oauth2.principal-field=email
+oauth2.groups-field=groups
+oauth2.user-mapping.pattern=(.*)@company\.com
+oauth2.user-mapping.expression=$1
+</code></pre>
+<h3>Internode Mutual TLS (mTLS) Encryption</h3>
+<p>Generate internal certificates and apply these settings to <code>/etc/trino/config.properties</code> across <strong>all</strong> coordinator and worker nodes:</p>
+<pre><code class="language-properties"># Internal Cluster Wire Encryption
+internal-communication.shared-secret=SuperSecureClusterSharedTokenKey8888!
+internal-communication.https.enabled=true
+internal-communication.https.keystore.path=/etc/trino/certs/internode-keystore.p12
+internal-communication.https.keystore.key=InternalClusterKeystorePassword789!
+internal-communication.https.trust-store.path=/etc/trino/certs/internode-truststore.p12
+internal-communication.https.trust-store.key=InternalClusterTruststorePassword789!
+internal-communication.https.required=true
+</code></pre>
+<h3>System &amp; Catalog RBAC Access Engine</h3>
+<p>Create <code>/etc/trino/access-control.properties</code>:</p>
+<pre><code class="language-properties">access-control.name=file
+security.config-file=/etc/trino/access-control.json
+security.refresh-period=1m
+</code></pre>
+<p>Create <code>/etc/trino/access-control.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;catalogs&quot;: [
+    {
+      &quot;user&quot;: &quot;admin&quot;,
+      &quot;catalog&quot;: &quot;.*&quot;,
+      &quot;allow&quot;: &quot;all&quot;
+    },
+    {
+      &quot;group&quot;: &quot;data_engineers&quot;,
+      &quot;catalog&quot;: &quot;(iceberg|delta|postgres)&quot;,
+      &quot;allow&quot;: &quot;all&quot;
+    },
+    {
+      &quot;group&quot;: &quot;data_analysts&quot;,
+      &quot;catalog&quot;: &quot;iceberg&quot;,
+      &quot;allow&quot;: &quot;read-only&quot;
+    },
+    {
+      &quot;group&quot;: &quot;data_analysts&quot;,
+      &quot;catalog&quot;: &quot;postgres&quot;,
+      &quot;allow&quot;: &quot;none&quot;
+    }
+  ],
+  &quot;schemas&quot;: [
+    {
+      &quot;group&quot;: &quot;data_analysts&quot;,
+      &quot;schema&quot;: &quot;production.*&quot;,
+      &quot;owner&quot;: false
+    }
+  ],
+  &quot;tables&quot;: [
+    {
+      &quot;group&quot;: &quot;data_analysts&quot;,
+      &quot;catalog&quot;: &quot;iceberg&quot;,
+      &quot;schema&quot;: &quot;production&quot;,
+      &quot;table&quot;: &quot;customer_pii&quot;,
+      &quot;columns&quot;: [
+        {
+          &quot;name&quot;: &quot;ssn&quot;,
+          &quot;allow&quot;: &quot;none&quot;
+        },
+        {
+          &quot;name&quot;: &quot;credit_card_number&quot;,
+          &quot;allow&quot;: &quot;none&quot;
+        },
+        {
+          &quot;name&quot;: &quot;.*&quot;,
+          &quot;allow&quot;: &quot;all&quot;
+        }
+      ],
+      &quot;allow&quot;: &quot;select&quot;
+    },
+    {
+      &quot;group&quot;: &quot;data_analysts&quot;,
+      &quot;catalog&quot;: &quot;iceberg&quot;,
+      &quot;schema&quot;: &quot;production&quot;,
+      &quot;table&quot;: &quot;(?!customer_pii).*&quot;,
+      &quot;allow&quot;: &quot;select&quot;
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>6. Production Verification, Diagnostics &amp; Runbooks</h2>
+<p>Verify all optimization pipelines, distributed joins, and metadata caches using these operational scripts and Prometheus alerting rules.</p>
+<h3>Production Verification Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Step</th>
+<th style="text-align: left;">Component</th>
+<th style="text-align: left;">Verification Command / Target</th>
+<th style="text-align: left;">Success Criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">1</td>
+<td style="text-align: left;"><strong>Topology</strong></td>
+<td style="text-align: left;"><code>SELECT * FROM system.runtime.nodes WHERE status = 'active';</code></td>
+<td style="text-align: left;">Returns all expected workers; coordinator is not listing task work if isolated.</td>
+</tr>
+<tr>
+<td style="text-align: left;">2</td>
+<td style="text-align: left;"><strong>CBO Validation</strong></td>
+<td style="text-align: left;"><code>EXPLAIN (TYPE DISTRIBUTED) SELECT ...</code></td>
+<td style="text-align: left;">Plan explicitly lists <code>Distribution: BROADCAST</code> or <code>Distribution: PARTITIONED</code> based on statistics.</td>
+</tr>
+<tr>
+<td style="text-align: left;">3</td>
+<td style="text-align: left;"><strong>Cache Function</strong></td>
+<td style="text-align: left;"><code>jmx.current."trino.plugin.iceberg:name=cache,type=cachingfilesystem"</code></td>
+<td style="text-align: left;">Metric <code>CacheHitRate</code> is greater than 0.85 after initial query warmup.</td>
+</tr>
+<tr>
+<td style="text-align: left;">4</td>
+<td style="text-align: left;"><strong>Security</strong></td>
+<td style="text-align: left;"><code>curl -k -I https://coordinator.trino.lakehouse.internal:8443/v1/info</code></td>
+<td style="text-align: left;">Returns <code>HTTP/1.1 401 Unauthorized</code> without an OAuth2 Bearer token.</td>
+</tr>
+</tbody>
+</table>
+<h3>CBO Execution Diagnostic Query</h3>
+<p>Execute this query via the CLI to check whether dynamic filtering and distributed hash partitions are applied properly:</p>
+<pre><code class="language-sql">EXPLAIN ANALYZE
+SELECT 
+    c.customer_id,
+    c.email,
+    sum(t.amount) AS total_spend
+FROM 
+    iceberg.production.customers c
+JOIN 
+    iceberg.production.customer_transactions t
+ON 
+    c.customer_id = t.customer_id
+WHERE 
+    t.txn_date &gt;= DATE '2024-01-01'
+GROUP BY 
+    c.customer_id, 
+    c.email
+ORDER BY 
+    total_spend DESC 
+LIMIT 10;
+</code></pre>
+<h4>Diagnostic Plan Review</h4>
+<p>When analyzing the output from <code>EXPLAIN ANALYZE</code>:
+1. Check <strong>Dynamic Filter Consumers</strong>: Confirm that the scan stage on <code>customer_transactions</code> lists dynamic filter IDs registered by the <code>customers</code> probe side.
+2. Review <strong>Input Split Metrics</strong>: Compare input data sizes against read times to verify local SSD cache utilization. Look for <code>Input: X rows, Y GB; Read from cache: Y GB</code>.
+3. Check <strong>Memory Spilling</strong>: Verify <code>Spilled Data: 0B</code>. If spilling occurred, evaluate whether <code>query.max-memory-per-node</code> should be raised or if join order reordering failed due to stale stats.</p>
+<h3>Critical Prometheus Alerts Configuration</h3>
+<p>Save to <code>/etc/prometheus/alert_rules_trino.yml</code>:</p>
+<pre><code class="language-yaml">groups:
+  - name: TrinoProductionAlerts
+    rules:
+      - alert: TrinoWorkerDown
+        expr: count(trino_nodes{status=&quot;active&quot;}) &lt; 10
+        for: 2m
+        labels:
+          severity: critical
+          tier: lakehouse
+        annotations:
+          summary: &quot;Trino active worker node count dropped below threshold&quot;
+          description: &quot;Cluster has only {{ $value }} active workers out of 10 configured. Immediately check worker JVM metrics, OOM logs, and node health.&quot;
+
+      - alert: TrinoHighMemoryUsage
+        expr: (trino_execution_general_pool_memory_used_bytes / trino_execution_general_pool_total_memory_bytes) &gt; 0.90
+        for: 5m
+        labels:
+          severity: warning
+          tier: lakehouse
+        annotations:
+          summary: &quot;Trino General Memory Pool usage exceeds 90%&quot;
+          description: &quot;General memory pool is running at {{ $value | humanizePercentage }}. Long running analytical queries risk being canceled or triggering disk spills.&quot;
+
+      - alert: TrinoFrequentSpillToDisk
+        expr: rate(trino_execution_spiller_spilled_bytes_total[5m]) &gt; 500000000
+        for: 5m
+        labels:
+          severity: warning
+          tier: lakehouse
+        annotations:
+          summary: &quot;Trino excessive disk spilling detected&quot;
+          description: &quot;Spill subsystem is writing at rate of {{ $value | humanize1024 }}B/s. Indicates poorly optimized join order or insufficient per-query node memory allocations.&quot;
+
+      - alert: TrinoLowCacheHitRatio
+        expr: (rate(trino_cache_hits_total[10m]) / (rate(trino_cache_hits_total[10m]) + rate(trino_cache_misses_total[10m]))) &lt; 0.60
+        for: 30m
+        labels:
+          severity: page
+          tier: lakehouse
+        annotations:
+          summary: &quot;Trino NVMe Data Cache hit ratio below baseline&quot;
+          description: &quot;Cache hit ratio dropped to {{ $value | humanizePercentage }}. Performance on primary lakehouse tables will degrade to object storage latency bounds.&quot;
+</code></pre>
+<h3>Direct Diagnostic SQL Command Matrix</h3>
+<p>Run these diagnostic commands directly within the Trino CLI to identify performance bottlenecks:</p>
+<pre><code class="language-sql">-- 1. Identify currently running queries consuming the most memory
+SELECT 
+    query_id,
+    state,
+    user,
+    query,
+    elapsed_time,
+    total_cpu_time,
+    total_memory_reservation,
+    spilled_data_size
+FROM 
+    system.runtime.queries
+WHERE 
+    state = 'RUNNING'
+ORDER BY 
+    total_memory_reservation DESC
+LIMIT 5;
+
+-- 2. Inspect active worker task and thread saturation
+SELECT 
+    node_id,
+    http_uri,
+    running_splits,
+    queued_splits,
+    completed_splits
+FROM 
+    system.runtime.tasks
+ORDER BY 
+    running_splits DESC
+LIMIT 10;
+
+-- 3. Confirm status of Iceberg metadata caching performance
+SELECT 
+    node,
+    hit_count,
+    miss_count,
+    load_success_count,
+    load_failure_count
+FROM 
+    jmx.current.&quot;trino.plugin.iceberg:name=cache,type=cachingfilesystem&quot;
+LIMIT 10;
+</code></pre>
+<hr />
+<h2>7. High-Volume Production Deployment Checklist</h2>
+<p>Before deploying this architecture into mission-critical production:</p>
+<ul>
+<li>[ ] Disable the legacy <code>reserved</code> pool across all nodes (<code>config.properties</code> has no <code>reserved</code> pool parameters).</li>
+<li>[ ] Mount independent high-speed NVMe drives specifically for <code>spiller-spill-path</code> and <code>cache.base-directory</code>. Do not use root volumes.</li>
+<li>[ ] Verify that JVM Max Heap (<code>-Xmx</code>) does not exceed 80% of node memory to prevent the Linux Out-Of-Memory (OOM) killer from terminating workers.</li>
+<li>[ ] Ensure that swap memory is completely disabled on every worker node host (<code>swapoff -a</code>).</li>
+<li>[ ] Run <code>ANALYZE</code> statements on the top 20 most frequently joined Lakehouse tables to populate statistics for the Cost-Based Optimizer.</li>
+<li>[ ] Audit TLS configurations: Verify port <code>8443</code> responds with valid non-self-signed certificates and enforce internode mTLS with <code>internal-communication.shared-secret</code>.</li>
+<li>[ ] Verify that <code>task.concurrency</code> aligns with worker CPU cores (recommended value: equal to physical CPU cores, maximum 32).</li>
+<li>[ ] Test the failure response: Terminate one worker during a query to verify network retry and split rescheduling behavior.</li>
+</ul>
+</body>
+</html>

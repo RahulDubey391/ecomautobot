@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Trino & Federated Lakehouse Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<p>This module delivers production-hardened configuration files, catalog definitions, resource group topologies, and query optimization prompts for enterprise Trino deployments. Every configuration is designed to be copied directly into bare-metal, virtualized, or Kubernetes (<code>trino-operator</code> / Helm) environments.</p>
+<hr />
+<h2>1. Production Trino Node Configurations</h2>
+<p>The following configurations assume an enterprise deployment running <strong>Trino 440+</strong> on Linux (RHEL 9 / Ubuntu 22.04 LTS) with <strong>64-core, 256GB RAM</strong> worker nodes and a <strong>32-core, 128GB RAM</strong> dedicated coordinator.</p>
+<h3>1.1 Coordinator <code>config.properties</code></h3>
+<p>Save this file to <code>/etc/trino/config.properties</code> on your dedicated coordinator instance.</p>
+<pre><code class="language-properties">coordinator=true
+node-scheduler.include-coordinator=false
+http-server.http.port=8080
+http-server.log.path=/var/log/trino/http-request.log
+http-server.log.max-size=100MB
+http-server.log.max-history=14
+
+# Memory Allocation (System Heap: 96GB)
+query.max-memory=2TB
+query.max-total-memory=3TB
+query.max-memory-per-node=64GB
+query.max-total-memory-per-node=72GB
+
+# Cluster Discovery &amp; Communication
+discovery.uri=http://trino-coordinator.internal.lakehouse.net:8080
+internal-communication.shared-secret=9f8c6e2b5d4a1387e0c4b2a9d7e5f1a3c6b8d0e2f4a7b9c1d3e5f7a9b2c4d6e8
+
+# Spill-to-Disk Configuration (Coordinator Orchestration)
+experimental.spill-enabled=true
+experimental.spiller-spill-path=/mnt/fast-nvme/trino/spill
+experimental.max-spill-per-node=400GB
+experimental.query-max-spill-per-node=200GB
+
+# Concurrency &amp; Execution Engine
+query.execution-policy=all-at-once
+query.max-run-time=4h
+query.max-execution-time=2h
+query.client.timeout=10m
+task.concurrency=16
+task.max-worker-threads=128
+
+# Cost-Based Optimizer (CBO) &amp; Dynamic Filtering
+optimizer.optimize-metadata-queries=true
+optimizer.push-table-write-through-union=true
+optimizer.dictionary-aggregation=true
+join-distribution-type=AUTOMATIC
+dynamic-filtering.enabled=true
+dynamic-filtering.mode=LARGE
+dynamic-filtering.max-per-driver-row-count=1000000
+dynamic-filtering.max-per-driver-size=64MB
+dynamic-filtering.range-row-limit-per-driver=1000000
+
+# Management &amp; Health
+management.user=trino-admin
+</code></pre>
+<h3>1.2 Dedicated Worker <code>config.properties</code></h3>
+<p>Save this file to <code>/etc/trino/config.properties</code> on each Trino worker node.</p>
+<pre><code class="language-properties">coordinator=false
+http-server.http.port=8080
+http-server.log.path=/var/log/trino/http-request.log
+http-server.log.max-size=100MB
+http-server.log.max-history=14
+
+# Memory Allocation (Node Heap: 192GB)
+query.max-memory-per-node=140GB
+query.max-total-memory-per-node=160GB
+
+# Cluster Discovery &amp; Communication
+discovery.uri=http://trino-coordinator.internal.lakehouse.net:8080
+internal-communication.shared-secret=9f8c6e2b5d4a1387e0c4b2a9d7e5f1a3c6b8d0e2f4a7b9c1d3e5f7a9b2c4d6e8
+
+# Spill-to-Disk Settings (Local NVMe Storage)
+experimental.spill-enabled=true
+experimental.spiller-spill-path=/mnt/fast-nvme/trino/spill
+experimental.max-spill-per-node=800GB
+experimental.query-max-spill-per-node=400GB
+experimental.spill-compression-codec=LZ4
+
+# Data Exchange &amp; Network Pipeline
+exchange.client-threads=32
+exchange.concurrent-request-multiplier=3
+exchange.max-buffer-size=2GB
+sink.max-buffer-size=1GB
+
+# Task Processing
+task.concurrency=32
+task.max-worker-threads=256
+task.min-drivers=64
+</code></pre>
+<h3>1.3 <code>jvm.config</code> Presets</h3>
+<p>Trino 440+ runs on Java 21 LTS. Choose between the <strong>G1GC</strong> preset (recommended for multi-catalog federation with heavy joins) and the <strong>ZGC</strong> preset (for sub-second interactive BI workloads where GC pauses must remain below 5ms).</p>
+<h4>Coordinator <code>jvm.config</code> (G1GC, 96GB Heap)</h4>
+<p>Save this file to <code>/etc/trino/jvm.config</code> on the coordinator.</p>
+<pre><code class="language-properties">-server
+-Xmx96G
+-Xms96G
+-XX:+UseG1GC
+-XX:G1HeapRegionSize=32M
+-XX:MetaspaceSize=512M
+-XX:MaxMetaspaceSize=2G
+-XX:+ExplicitGCInvokesConcurrent
+-XX:+ExitOnOutOfMemoryError
+-XX:+HeapDumpOnOutOfMemoryError
+-XX:HeapDumpPath=/var/log/trino/dump_oom.hprof
+-Djdk.attach.allowAttachSelf=true
+-Dsun.reflect.inflationThreshold=1000000000
+-XX:+UseG1GC
+-XX:InitiatingHeapOccupancyPercent=45
+-XX:G1ReservePercent=15
+-XX:MaxGCPauseMillis=75
+-XX:+PerfDisableSharedMem
+-Xlog:gc*,gc+phases=debug:file=/var/log/trino/trino-gc.log:time,uptime,pid:filecount=10,filesize=100M
+</code></pre>
+<h4>Worker <code>jvm.config</code> (Generational ZGC, 192GB Heap)</h4>
+<p>Save this file to <code>/etc/trino/jvm.config</code> on high-throughput worker nodes.</p>
+<pre><code class="language-properties">-server
+-Xmx192G
+-Xms192G
+-XX:+UseZGC
+-XX:+ZGenerational
+-XX:MetaspaceSize=512M
+-XX:MaxMetaspaceSize=2G
+-XX:+ExitOnOutOfMemoryError
+-XX:+HeapDumpOnOutOfMemoryError
+-XX:HeapDumpPath=/var/log/trino/dump_oom.hprof
+-Djdk.attach.allowAttachSelf=true
+-Dsun.reflect.inflationThreshold=1000000000
+-XX:+UnlockDiagnosticVMOptions
+-XX:GuaranteedSafepointInterval=0
+-XX:+PerfDisableSharedMem
+-Xlog:gc*:file=/var/log/trino/trino-gc.log:time,uptime,pid:filecount=10,filesize=100M
+</code></pre>
+<hr />
+<h2>2. Enterprise Catalog Configurations</h2>
+<p>Place all catalog properties files in <code>/etc/trino/catalog/</code>.</p>
+<h3>2.1 Apache Iceberg + AWS Glue + Amazon S3</h3>
+<p>Save to <code>/etc/trino/catalog/iceberg.properties</code>.</p>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=glue
+
+# AWS Configuration &amp; IAM Role Assumption
+hive.metastore.glue.region=us-east-1
+hive.metastore.glue.default-warehouse-dir=s3://lakehouse-gold-us-east-1/iceberg/
+fs.native-s3.enabled=true
+s3.region=us-east-1
+s3.iam-role=arn:aws:iam::123456789012:role/TrinoLakehouseExecutionRole
+s3.external-id=trino-production-federated
+s3.endpoint=https://s3.us-east-1.amazonaws.com
+s3.max-connections=500
+s3.connection-timeout=5s
+s3.socket-timeout=5s
+
+# Iceberg Performance Tuning
+iceberg.file-format=PARQUET
+iceberg.max-partitions-per-writer=1000
+iceberg.target-split-size=64MB
+iceberg.split-manager-threads=32
+iceberg.delete-as-join-rewrite-enabled=true
+iceberg.orc.bloom-filters.enabled=true
+iceberg.use-file-size-from-metadata=true
+
+# Metastore and Manifest Caching
+iceberg.metadata-cache.max-retain-duration=1h
+iceberg.metadata-cache.max-size=50000
+iceberg.manifest-caching.enabled=true
+iceberg.manifest-caching.max-cache-size=100000
+</code></pre>
+<h3>2.2 Apache Iceberg + Hive Metastore (HMS) + MinIO / Pure S3</h3>
+<p>Save to <code>/etc/trino/catalog/iceberg_onprem.properties</code>.</p>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=hive_metastore
+hive.metastore.uri=thrift://metastore-primary.internal.lakehouse.net:9083,thrift://metastore-secondary.internal.lakehouse.net:9083
+hive.metastore.username=trino-iceberg
+
+# S3 Compatible Storage (MinIO / Ceph / Dell ECS)
+fs.native-s3.enabled=true
+s3.endpoint=https://minio.internal.lakehouse.net:9000
+s3.aws-access-key=AKIAIOSFODNN7EXAMPLE
+s3.aws-secret-key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+s3.path-style-access=true
+s3.ssl.enabled=true
+s3.max-connections=200
+
+# File Formats &amp; Read Operations
+iceberg.file-format=ORC
+iceberg.target-split-size=128MB
+iceberg.orc.dynamic-filter-pushdown.enabled=true
+</code></pre>
+<h3>2.3 Delta Lake + Amazon S3</h3>
+<p>Save to <code>/etc/trino/catalog/delta.properties</code>.</p>
+<pre><code class="language-properties">connector.name=delta_lake
+hive.metastore=glue
+hive.metastore.glue.region=us-east-1
+fs.native-s3.enabled=true
+s3.region=us-east-1
+s3.iam-role=arn:aws:iam::123456789012:role/TrinoDeltaExecutionRole
+
+# Delta Lake Reading Optimizations
+delta.max-split-size=64MB
+delta.metadata.cache-ttl=10m
+delta.metadata.live-files.cache-size=500000
+delta.checkpoint-filtering.enabled=true
+delta.dynamic-filtering.enabled=true
+delta.parquet.dereference-pushdown-enabled=true
+</code></pre>
+<h3>2.4 PostgreSQL OLTP Store (Federation Target)</h3>
+<p>Save to <code>/etc/trino/catalog/aurora_pg.properties</code>.</p>
+<pre><code class="language-properties">connector.name=postgresql
+connection-url=jdbc:postgresql://aurora-pg-cluster.cluster-c7x8wz9.us-east-1.rds.amazonaws.com:5432/production_app
+connection-user=trino_federated_user
+connection-password=k8#mP$9xL2!vN5qR8@zY1*wB
+case-insensitive-name-matching=true
+
+# Connection Pooling
+connection-pool.enabled=true
+connection-pool.max-size=64
+connection-pool.idle-timeout=10m
+connection-pool.max-connection-lifetime=30m
+
+# Pushdown Configurations
+postgresql.experimental.pushdown-dereference-enabled=true
+join-pushdown.enabled=true
+allow-drop-table=false
+</code></pre>
+<hr />
+<h2>3. Production Resource Groups (<code>resource-groups.json</code>)</h2>
+<p>Trino's resource groups allocate memory, concurrency, and queue limits across distinct personas to prevent uncontrolled ad-hoc queries from starving critical automated pipelines.</p>
+<p>Save this configuration to <code>/etc/trino/resource-groups.json</code> and configure <code>access-control.properties</code> and <code>config.properties</code> with:</p>
+<pre><code class="language-properties">resource-groups.configuration-manager=file
+resource-groups.config-file=/etc/trino/resource-groups.json
+</code></pre>
+<pre><code class="language-json">{
+  &quot;rootGroups&quot;: [
+    {
+      &quot;name&quot;: &quot;global&quot;,
+      &quot;softMemoryLimit&quot;: &quot;85%&quot;,
+      &quot;hardConcurrencyLimit&quot;: 250,
+      &quot;maxQueued&quot;: 1000,
+      &quot;schedulingPolicy&quot;: &quot;weighted&quot;,
+      &quot;subGroups&quot;: [
+        {
+          &quot;name&quot;: &quot;system&quot;,
+          &quot;softMemoryLimit&quot;: &quot;10%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 10,
+          &quot;maxQueued&quot;: 100,
+          &quot;schedulingPolicy&quot;: &quot;query_priority&quot;
+        },
+        {
+          &quot;name&quot;: &quot;bi-interactive&quot;,
+          &quot;softMemoryLimit&quot;: &quot;40%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 120,
+          &quot;maxQueued&quot;: 300,
+          &quot;schedulingPolicy&quot;: &quot;fair&quot;,
+          &quot;hardCpuLimit&quot;: &quot;1h&quot;,
+          &quot;subGroups&quot;: [
+            {
+              &quot;name&quot;: &quot;executive-dashboards&quot;,
+              &quot;softMemoryLimit&quot;: &quot;60%&quot;,
+              &quot;hardConcurrencyLimit&quot;: 50,
+              &quot;maxQueued&quot;: 100,
+              &quot;schedulingWeight&quot;: 3
+            },
+            {
+              &quot;name&quot;: &quot;general-bi&quot;,
+              &quot;softMemoryLimit&quot;: &quot;40%&quot;,
+              &quot;hardConcurrencyLimit&quot;: 70,
+              &quot;maxQueued&quot;: 200,
+              &quot;schedulingWeight&quot;: 1
+            }
+          ]
+        },
+        {
+          &quot;name&quot;: &quot;etl-batch&quot;,
+          &quot;softMemoryLimit&quot;: &quot;35%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 15,
+          &quot;maxQueued&quot;: 50,
+          &quot;schedulingPolicy&quot;: &quot;fifo&quot;,
+          &quot;hardCpuLimit&quot;: &quot;8h&quot;
+        },
+        {
+          &quot;name&quot;: &quot;adhoc-exploratory&quot;,
+          &quot;softMemoryLimit&quot;: &quot;15%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 20,
+          &quot;maxQueued&quot;: 150,
+          &quot;schedulingPolicy&quot;: &quot;fair&quot;,
+          &quot;hardCpuLimit&quot;: &quot;30m&quot;
+        }
+      ]
+    }
+  ],
+  &quot;selectors&quot;: [
+    {
+      &quot;user&quot;: &quot;admin&quot;,
+      &quot;group&quot;: &quot;global.system&quot;
+    },
+    {
+      &quot;source&quot;: &quot;.*tableau.*&quot;,
+      &quot;user&quot;: &quot;exec_report_svc&quot;,
+      &quot;group&quot;: &quot;global.bi-interactive.executive-dashboards&quot;
+    },
+    {
+      &quot;source&quot;: &quot;(?i).*(superset|metabase|powerbi|tableau).*&quot;,
+      &quot;group&quot;: &quot;global.bi-interactive.general-bi&quot;
+    },
+    {
+      &quot;source&quot;: &quot;(?i).*(airflow|dbt|dagster).*&quot;,
+      &quot;group&quot;: &quot;global.etl-batch&quot;
+    },
+    {
+      &quot;source&quot;: &quot;(?i).*(dbeaver|datagrip|trino-cli).*&quot;,
+      &quot;group&quot;: &quot;global.adhoc-exploratory&quot;
+    },
+    {
+      &quot;group&quot;: &quot;global.adhoc-exploratory&quot;
+    }
+  ],
+  &quot;cpuQuotaPeriod&quot;: &quot;1h&quot;
+}
+</code></pre>
+<h3>Resource Group Allocation Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Group Name</th>
+<th style="text-align: left;">Soft Memory Limit</th>
+<th style="text-align: left;">Hard Concurrency</th>
+<th style="text-align: left;">Max Queued</th>
+<th style="text-align: left;">Target Persona / Client</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>global.system</code></td>
+<td style="text-align: left;">10%</td>
+<td style="text-align: left;">10</td>
+<td style="text-align: left;">100</td>
+<td style="text-align: left;">Metadata sync, admin scripts, cluster health</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>global.bi-interactive.executive-dashboards</code></td>
+<td style="text-align: left;">24% (Effective)</td>
+<td style="text-align: left;">50</td>
+<td style="text-align: left;">100</td>
+<td style="text-align: left;">C-Suite dashboards, SLA-backed Tableau reports</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>global.bi-interactive.general-bi</code></td>
+<td style="text-align: left;">16% (Effective)</td>
+<td style="text-align: left;">70</td>
+<td style="text-align: left;">200</td>
+<td style="text-align: left;">Ad-hoc dashboards (Superset, Metabase, PowerBI)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>global.etl-batch</code></td>
+<td style="text-align: left;">35%</td>
+<td style="text-align: left;">15</td>
+<td style="text-align: left;">50</td>
+<td style="text-align: left;">Heavy lakehouse ETL writes, dbt transformations</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>global.adhoc-exploratory</code></td>
+<td style="text-align: left;">15%</td>
+<td style="text-align: left;">20</td>
+<td style="text-align: left;">150</td>
+<td style="text-align: left;">Analysts running arbitrary queries via DBeaver / CLI</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. LLM-Assisted Query Optimization &amp; EXPLAIN Plan Prompts</h2>
+<p>Use the following system prompts in an LLM interface (GPT-4o, Claude 3.5 Sonnet, etc.) to analyze execution plans and optimize distributed join topologies across catalogs.</p>
+<h3>4.1 Distributed Query Plan Analyzer Prompt</h3>
+<p>Copy and paste this system prompt into your LLM workspace:</p>
+<pre><code class="language-text">You are an elite Distributed Query Engine Performance Architect specialized in Trino, Presto, and Apache Iceberg internal execution engines.
+
+Your objective is to analyze the user's provided `EXPLAIN (ANALYZE, DISTRIBUTED)` output and `SELECT` query to identify execution bottlenecks, cross-network distribution failures, memory amplification, and incorrect join orders.
+
+You must parse the raw text output and produce an operational diagnostic report divided into the following five sections:
+
+1. EXECUTIVE DIAGNOSTIC:
+- Execution state (Wall time, CPU time, Peak Memory per Node, Total Memory).
+- Primary bottleneck: CPU-bound, Memory-bound, I/O-bound (S3/HDFS), or Network-bound (Cross-node exchanges).
+
+2. JOIN &amp; DISTRIBUTION AUDIT:
+- Verify whether table scans are using Broadcast (REPLICATED) or Partitioned (HASHED) distribution.
+- Identify instances where large dimension or fact tables were incorrectly REPLICATED to all workers.
+- Verify whether the build side (right input) of HashJoins is smaller than the probe side (left input). If inverted, explicitly rewrite the query to swap them or use `/*+ BROADCAST */` hints.
+- Flag any Cartesian products (NestedLoopJoin) or full-cluster data redistributions (Cross-Exchange).
+
+3. PUSH-DOWN &amp; PRUNING VERIFICATION:
+- ScanFilterProject operators: Identify if WHERE filters are pushed directly to the storage connector (Glue/Iceberg/PostgreSQL) or if raw, unpruned records are traversing the network into Trino.
+- Dynamic Filtering: State whether dynamic filter consumers (DynamicFilterConsumer) exist and if Dynamic Filter pushdown was applied to upstream scans.
+
+4. SKEW &amp; SPILL WARNINGS:
+- Identify driver runtime variance (e.g., Worker A processed 10M rows in 2s, Worker B processed 80M rows in 45s).
+- Identify spill activations (experimental.spill-enabled) and identify the stage causing local SSD fallback.
+
+5. REFACTORED SQL &amp; SESSION PROPERTY RECIPES:
+- Provide the exact refactored SQL string eliminating unnecessary cross joins, casting mismatches on join keys, or partition pruning bypasses.
+- Provide a list of concrete `SET SESSION &lt;property&gt; = &lt;value&gt;;` commands designed specifically to optimize this query execution (e.g., `SET SESSION join_distribution_type = 'PARTITIONED';`, `SET SESSION hash_partition_count = 128;`).
+</code></pre>
+<h3>4.2 Lakehouse Partition Pruning &amp; Metadata Auditor Prompt</h3>
+<p>Copy and paste this prompt when diagnosing slow partition pruning on Iceberg and Delta Lake:</p>
+<pre><code class="language-text">You are an expert Data Lakehouse Storage Systems Engineer specializing in Apache Iceberg, Delta Lake metadata internals, and Trino split generation mechanics.
+
+The user will provide you with an Iceberg table DDL, an `EXPLAIN` query plan output, and optional metadata statistics extracted from `$manifests` and `$partitions` system tables.
+
+Analyze the input and provide an exhaustive audit based on these rules:
+
+1. METADATA SPLIT BOTTLENECK ANALYSIS:
+- Determine if the split generation overhead (Time to First Row) is excessive relative to read time.
+- Identify if manifest files contain out-of-order column metrics (min/max stats) causing Trino to read excessive data files.
+
+2. IDENTITY VS. TRANSFORM PARTITION EVALUATION:
+- Inspect `WHERE` predicates in the query against table partition transformations (`days(timestamp)`, `bucket(N, col)`, `truncate(L, col)`).
+- Flag any queries where a client wrapped a partitioned column in an explicit function (e.g., `WHERE date(event_time) = '2024-03-01'`) that inadvertently broke Trino's partition pruning compiler.
+
+3. SMALL FILE COMPACTION &amp; MANIFEST REWRITE DIRECTIVES:
+- Calculate average file size per partition based on provided metrics.
+- If average file size is &lt; 64MB, generate the exact Apache Iceberg maintenance SQL procedure calls:
+  * `ALTER TABLE iceberg.catalog.target_table EXECUTE optimize(file_size_threshold =&gt; '64MB')`
+  * `ALTER TABLE iceberg.catalog.target_table EXECUTE remove_orphan_files(retention_threshold =&gt; '7d')`
+  * `CALL iceberg.system.rewrite_manifests('schema', 'target_table')`
+
+4. CATALYST / METASTORE LATENCY RESOLUTION:
+- State whether the issue originates at the catalog layer (AWS Glue rate-limiting, Hive metastore connection exhaustion) or the S3 storage scan layer.
+</code></pre>
+<hr />
+<h2>5. Deployment Verification Checklist &amp; Runbook</h2>
+<p>Execute this verification sequence after applying any changes from this module to confirm the cluster is operating correctly before routing live analytics traffic.</p>
+<h3>5.1 Pre-Flight Deployment Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Step</th>
+<th style="text-align: left;">Verification Target</th>
+<th style="text-align: left;">Command / Validation Procedure</th>
+<th style="text-align: left;">Success Criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>01</strong></td>
+<td style="text-align: left;">JVM Memory Allocation</td>
+<td style="text-align: left;"><code>jstat -gc &lt;trino_pid&gt;</code></td>
+<td style="text-align: left;">Heap size reflects <code>jvm.config</code>; Max Metaspace clamped to 2GB.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>02</strong></td>
+<td style="text-align: left;">Worker Registration</td>
+<td style="text-align: left;"><code>SELECT count(*) FROM system.runtime.nodes WHERE coordinator = false;</code></td>
+<td style="text-align: left;">Matches total expected worker count in cluster.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>03</strong></td>
+<td style="text-align: left;">Shared Secret Auth</td>
+<td style="text-align: left;">Check <code>/var/log/trino/server.log</code> for 403 Forbidden handshake entries.</td>
+<td style="text-align: left;">Zero <code>403 Access Denied</code> from worker-to-coordinator communication.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>04</strong></td>
+<td style="text-align: left;">Spill Disk Write Rights</td>
+<td style="text-align: left;"><code>touch /mnt/fast-nvme/trino/spill/test.tmp &amp;&amp; rm /mnt/fast-nvme/trino/spill/test.tmp</code></td>
+<td style="text-align: left;">User <code>trino:trino</code> has non-blocking write permissions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>05</strong></td>
+<td style="text-align: left;">Resource Group Rules</td>
+<td style="text-align: left;"><code>SELECT * FROM system.runtime.queries;</code></td>
+<td style="text-align: left;">Queries match designated selectors (e.g., <code>global.etl-batch</code>).</td>
+</tr>
+</tbody>
+</table>
+<h3>5.2 Federation Smoke Test Query</h3>
+<p>Execute this single federated query via the Trino CLI to confirm data integration across <strong>Iceberg (Glue)</strong>, <strong>PostgreSQL</strong>, and <strong>Delta Lake</strong>:</p>
+<pre><code class="language-sql">WITH regional_orders AS (
+    -- Read from PostgreSQL Aurora (OLTP Engine)
+    SELECT 
+        order_id,
+        customer_id,
+        order_status,
+        order_amount,
+        created_at
+    FROM aurora_pg.public.orders
+    WHERE created_at &gt;= CURRENT_DATE - INTERVAL '30' DAY
+),
+customer_profiles AS (
+    -- Read from Apache Iceberg (Lakehouse Gold Layer via AWS Glue)
+    SELECT 
+        customer_id,
+        first_name,
+        last_name,
+        country_code,
+        tier
+    FROM iceberg.customer_domain.dim_customers
+    WHERE is_active = true
+),
+clickstream_activity AS (
+    -- Read from Delta Lake (Bronze Event Pipeline)
+    SELECT 
+        customer_id,
+        COUNT(event_id) AS total_events,
+        MAX(event_timestamp) AS last_interaction
+    FROM delta.telemetry.user_clicks
+    WHERE event_timestamp &gt;= CURRENT_DATE - INTERVAL '30' DAY
+    GROUP BY customer_id
+)
+SELECT 
+    c.customer_id,
+    c.first_name,
+    c.last_name,
+    c.tier,
+    COUNT(o.order_id) AS total_recent_orders,
+    COALESCE(SUM(o.order_amount), 0.00) AS total_spent_usd,
+    COALESCE(a.total_events, 0) AS digital_interactions_30d
+FROM customer_profiles c
+INNER JOIN regional_orders o 
+    ON c.customer_id = o.customer_id
+LEFT JOIN clickstream_activity a 
+    ON c.customer_id = a.customer_id
+WHERE c.country_code IN ('US', 'CA', 'GB')
+GROUP BY 
+    c.customer_id,
+    c.first_name,
+    c.last_name,
+    c.tier,
+    a.total_events
+ORDER BY total_spent_usd DESC
+LIMIT 50;
+</code></pre>
+<hr />
+<h2>6. Real-World Execution Plan Tuning Example</h2>
+<h3>6.1 Unoptimized Input (<code>EXPLAIN ANALYZE</code>)</h3>
+<p>The following execution output demonstrates an unoptimized federated join between an Iceberg fact table and an unindexed PostgreSQL customer table:</p>
+<pre><code class="language-text">Fragment 0 [SINGLE]
+    Output layout: [sum, customer_id]
+    Output: 100 rows
+    - Aggregate[GLOBAL] =&gt; [sum:double, customer_id:bigint]
+        - LocalExchange[SINGLE] () =&gt; [sum:double, customer_id:bigint]
+            - RemoteSource[1] =&gt; [sum:double, customer_id:bigint]
+
+Fragment 1 [SOURCE]
+    Output layout: [sum, customer_id]
+    - Aggregate[PARTIAL] =&gt; [sum:double, customer_id:bigint]
+        - ScanFilterProject[table = iceberg:lakehouse_gold:fact_transactions, dynamicFilters = {}]
+            Estimates: {rows: 250000000 (2.4GB), cpu: 2.4G, memory: 0B, network: 0B}
+            CPU: 4.2m, Scheduled: 6.8m, Blocked: 0ns, Output: 250000000 rows (2.4GB)
+            Input: 250000000 rows (2.4GB), Filtered: 0.00%
+
+Fragment 2 [SOURCE]
+    Output layout: [customer_id]
+    - ScanFilterProject[table = aurora_pg:public:customers]
+        Estimates: {rows: 5000000 (45MB), cpu: 45M, memory: 0B, network: 0B}
+        CPU: 18.2s, Scheduled: 22.1s, Blocked: 0ns, Output: 5000000 rows (45MB)
+        Input: 5000000 rows (45MB), Filtered: 0.00%
+</code></pre>
+<h3>6.2 Analysis &amp; Identified Flaws</h3>
+<ol>
+<li><strong>Missing Dynamic Filtering</strong>: The scan on <code>iceberg:lakehouse_gold:fact_transactions</code> shows <code>dynamicFilters = {}</code>. All 250 million rows are read from S3 because no runtime filtering from the inner join was pushed down into the manifest file evaluations.</li>
+<li><strong>Missing Join Node Pushdown</strong>: The PostgreSQL scan reads all 5,000,000 records across the network without applying a pushdown filter on target customer segments.</li>
+<li><strong>Partition Scanning Flaw</strong>: The scan of <code>fact_transactions</code> processed 250 million rows with <code>Filtered: 0.00%</code>, indicating partition pruning was not applied (the query likely lacked the required partition column in the <code>WHERE</code> clause).</li>
+</ol>
+<h3>6.3 Corrected Production Implementation</h3>
+<pre><code class="language-sql">-- Step 1: Force dynamic filtering and CBO re-planning
+SET SESSION dynamic_filtering_mode = 'LARGE';
+SET SESSION join_distribution_type = 'PARTITIONED';
+SET SESSION postgresql.experimental.pushdown_dereference_enabled = true;
+
+-- Step 2: Query refactored with partition pruning and explicit join ordering
+SELECT 
+    c.customer_id,
+    SUM(t.transaction_amount) AS total_spent
+FROM iceberg.lakehouse_gold.fact_transactions t
+INNER JOIN aurora_pg.public.customers c 
+    ON t.customer_id = c.customer_id
+WHERE 
+    -- Explicit Iceberg partition predicate (daily partition)
+    t.transaction_date &gt;= DATE '2024-01-01'
+    AND t.transaction_date &lt; DATE '2024-04-01'
+    -- PostgreSQL pushdown predicate
+    AND c.account_status = 'ACTIVE'
+GROUP BY 
+    c.customer_id
+LIMIT 100;
+</code></pre>
+<p>This corrected query reduces the input scan from **250,0</p>
+</body>
+</html>

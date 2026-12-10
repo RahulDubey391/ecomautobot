@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Trino & Federated Lakehouse Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<p>This module delivers battle-tested production blueprints for enterprise Trino deployments. You will implement cross-engine federated joins across distributed object storage and transactional engines, configure bulletproof fault-tolerant execution (Tardigrade) with AWS S3 exchange spooling, deploy event-driven worker auto-scaling on Kubernetes using KEDA and Trino JMX metrics, and dissect distributed execution plans using low-level <code>EXPLAIN ANALYZE</code> teardowns.</p>
+<hr />
+<h2>1. Multi-Source Federated Join Architecture Blueprint</h2>
+<p>In a modern enterprise lakehouse, analytical queries regularly bridge slow-changing corporate master data, high-velocity clickstream event logs, and operational transactional records. Trino acts as the zero-copy compute plane unifying these heterogeneous engines.</p>
+<h3>Enterprise Scenario</h3>
+<p>We must join:
+1. <strong>Fact Table (Clickstream Events):</strong> Apache Iceberg backed by AWS S3 (<code>lakehouse_iceberg.events.page_views</code>).
+2. <strong>Dimension Table (User Profiles &amp; Marketing Attribution):</strong> Delta Lake backed by Azure ADLS Gen2 / AWS S3 (<code>lakehouse_delta.marketing.attribution_profiles</code>).
+3. <strong>Operational Core Data (Live Billing &amp; Account Tiers):</strong> PostgreSQL database (<code>oltp_core.public.accounts</code>).</p>
+<pre><code>                    +-----------------------------------+
+                    |         Client / BI Tool          |
+                    +-----------------+-----------------+
+                                      |
+                                      | Distributed SQL Query
+                                      v
+                    +-----------------------------------+
+                    |     Trino Distributed Cluster     |
+                    |     (Coordinator + Dynamic)       |
+                    +----+------------+------------+----+
+                         |            |            |
+         Catalog: Iceberg|     Catalog: Delta      | Catalog: PostgreSQL
+                         |            |            |
+                         v            v            v
+                 +------------+ +------------+ +------------+
+                 |  AWS S3    | | Azure ADLS | | PostgreSQL |
+                 | (Iceberg)  | |  (Delta)   | |  (RDS/OLTP)|
+                 +------------+ +------------+ +------------+
+</code></pre>
+<h3>Production Catalog Configurations</h3>
+<p>Save these files within your Trino <code>/etc/trino/catalog/</code> directory:</p>
+<h4><code>lakehouse_iceberg.properties</code></h4>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.file-format=PARQUET
+iceberg.catalog.type=glue
+hive.metastore.glue.region=us-east-1
+iceberg.max-partitions-per-writer=100
+iceberg.security=read_only
+fs.native-s3.enabled=true
+s3.region=us-east-1
+s3.endpoint=https://s3.us-east-1.amazonaws.com
+s3.max-connections=500
+s3.socket-connect-timeout=5s
+s3.socket-read-timeout=15s
+# Optimization: Enable dynamic partition pruning &amp; pushdown
+iceberg.dynamic-filtering.enabled=true
+iceberg.compression-codec=ZSTD
+</code></pre>
+<h4><code>lakehouse_delta.properties</code></h4>
+<pre><code class="language-properties">connector.name=delta_lake
+delta.metadata.cache-ttl=10m
+hive.metastore=glue
+hive.metastore.glue.region=us-east-1
+fs.native-s3.enabled=true
+s3.region=us-east-1
+delta.max-partitions-per-writer=100
+delta.enable-non-concurrent-writes=false
+# Optimization: Read parity settings
+delta.query-partition-filter-required=false
+delta.dynamic-filtering.enabled=true
+</code></pre>
+<h4><code>oltp_core.properties</code></h4>
+<pre><code class="language-properties">connector.name=postgresql
+connection-url=jdbc:postgresql://aurora-pg-cluster.internal.net:5432/core_banking
+connection-user=trino_read_replica
+connection-password=k8s-vault-injected-credential
+case-insensitive-name-matching=true
+# Split management &amp; connection pooling
+postgresql.experimental.split-manager.split-size=65536
+connection.pool.enabled=true
+connection.pool.max-idle=16
+connection.pool.max-size=64
+connection.pool.min-idle=8
+</code></pre>
+<h3>Optimized Cross-Engine SQL Blueprint</h3>
+<p>This query computes 30-day user engagement correlated with subscription tiers and marketing attribution. It executes dynamic filtering on Iceberg, filters Delta on projection-pruned partition boundaries, and parallelizes split fetches across the PostgreSQL JDBC boundary.</p>
+<pre><code class="language-sql">WITH billing_cohort AS (
+    -- Read from operational Postgres instance
+    SELECT 
+        account_id,
+        tier_level,
+        billing_status,
+        country_code
+    FROM oltp_core.public.accounts
+    WHERE billing_status = 'ACTIVE'
+      AND created_at &gt;= TIMESTAMP '2023-01-01 00:00:00 UTC'
+),
+marketing_segments AS (
+    -- Read from Delta Lake table
+    SELECT 
+        user_uuid,
+        account_id,
+        acquisition_channel,
+        campaign_id
+    FROM lakehouse_delta.marketing.attribution_profiles
+    WHERE platform = 'web'
+),
+event_metrics AS (
+    -- Read from Iceberg fact table using Dynamic Filtering pushdown
+    SELECT 
+        e.user_uuid,
+        COUNT(e.event_id) AS total_engagements,
+        SUM(e.view_duration_ms) / 1000.0 AS engagement_duration_sec,
+        MAX(e.event_timestamp) AS last_active_timestamp
+    FROM lakehouse_iceberg.events.page_views e
+    WHERE e.partition_date &gt;= CURRENT_DATE - INTERVAL '30' DAY
+    GROUP BY e.user_uuid
+)
+SELECT 
+    b.tier_level,
+    b.country_code,
+    m.acquisition_channel,
+    COUNT(DISTINCT m.user_uuid) AS active_subscribers,
+    SUM(e.total_engagements) AS aggregate_engagements,
+    ROUND(AVG(e.engagement_duration_sec), 2) AS mean_engagement_sec
+FROM billing_cohort b
+JOIN marketing_segments m 
+    ON b.account_id = m.account_id
+JOIN event_metrics e 
+    ON m.user_uuid = e.user_uuid
+GROUP BY 
+    b.tier_level,
+    b.country_code,
+    m.acquisition_channel
+ORDER BY 
+    aggregate_engagements DESC;
+</code></pre>
+<h3>Performance Tuning Checklist for Cross-Engine Federation</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Optimization Area</th>
+<th style="text-align: left;">Directive / Property</th>
+<th style="text-align: left;">Operational Rationale</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Join Distribution</strong></td>
+<td style="text-align: left;"><code>SET SESSION join_distribution_type = 'AUTOMATIC';</code></td>
+<td style="text-align: left;">Lets the Cost-Based Optimizer (CBO) choose between <code>BROADCAST</code> and <code>PARTITIONED</code> based on table statistics.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Dynamic Filtering</strong></td>
+<td style="text-align: left;"><code>SET SESSION enable_dynamic_filtering = true;</code></td>
+<td style="text-align: left;">Intercepts dynamic filter IDs on the probe side of the Iceberg scan to minimize object storage scan throughput.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RDBMS Pushdown</strong></td>
+<td style="text-align: left;"><code>postgresql.experimental.split-manager.split-size=65536</code></td>
+<td style="text-align: left;">Prevents a single worker thread from bottlenecking PostgreSQL; parallelizes JDBC reads across primary key bounds.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Projection Pruning</strong></td>
+<td style="text-align: left;">Explicit columns in CTEs; avoid <code>SELECT *</code></td>
+<td style="text-align: left;">Prevents scanning Parquet/ORC row groups in Iceberg/Delta that contain unused payload or JSON metadata columns.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Connector Limits</strong></td>
+<td style="text-align: left;"><code>SET SESSION oltp_core.query_pushdown_enabled = true;</code></td>
+<td style="text-align: left;">Ensures filters like <code>billing_status = 'ACTIVE'</code> execute directly within the PostgreSQL database engine.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Fault-Tolerant Execution (Tardigrade Engine) with S3 Spooling</h2>
+<p>Trino's default pipelined memory execution model drops queries if any single worker fails. The Fault-Tolerant Execution (FTE) architecture replaces pipelined exchange states with durable spooled checkpoints on object storage. If a worker is terminated by AWS EC2 Spot eviction or a Kubernetes OOMKilled signal, Trino replays only the failed task without restarting the entire multi-hour query.</p>
+<pre><code>Pipelined Engine (Default):
+[Worker 1] ---&gt; In-Memory Pipeline (HTTP) ---&gt; [Worker 2]  (Failure = Query Abortion)
+
+Fault-Tolerant Execution Engine (Tardigrade):
+[Worker 1] ---&gt; Spool Stage Checkpoint ---&gt; [AWS S3 Spool Bucket]
+                                                    |
+                                   (Worker Failure In Stage 2)
+                                                    v
+                               [Re-scheduled Worker 3 Reads from S3]
+</code></pre>
+<h3>Coordinator Configuration: <code>config.properties</code></h3>
+<p>Append these directives to the Trino Coordinator <code>config.properties</code>:</p>
+<pre><code class="language-properties"># Fault-Tolerant Engine Activation
+retry-policy=TASK
+query.low-memory-killer.enabled=false
+
+# Task Retry Limits
+fault-tolerant-execution-task-memory=8GB
+fault-tolerant-execution-max-task-split-count=512
+fault-tolerant-execution-arbitrary-hash-aggregate-lossy-limit=10000000
+query.remote-task.max-error-duration=15m
+exchange.retry-count=5
+
+# Intermediate Data Spooling Policy
+exchange.data-encoding=LZ4
+exchange.max-buffer-size=256MB
+exchange.sink-buffers-per-partition=2
+</code></pre>
+<h3>Spooling Configuration: <code>exchange-manager.properties</code></h3>
+<p>Create the dedicated exchange manager file at <code>/etc/trino/exchange-manager.properties</code>:</p>
+<pre><code class="language-properties">exchange-manager.name=filesystem
+exchange.base-directories=s3://production-lakehouse-spool-us-east-1/trino-exchanges/
+
+# AWS Native S3 Engine for Spool Storage
+fs.native-s3.enabled=true
+s3.region=us-east-1
+s3.endpoint=https://s3.us-east-1.amazonaws.com
+s3.max-connections=1000
+s3.socket-connect-timeout=10s
+s3.socket-read-timeout=30s
+
+# Storage Pruning &amp; Cleanup
+exchange.s3.delete-on-successful-query=true
+exchange.s3.directory-listing-batch-size=1000
+exchange.s3.async-write.buffer-size=32MB
+exchange.s3.async-write.max-concurrency=16
+</code></pre>
+<h3>AWS S3 Lifecycle Expiration Rule</h3>
+<p>To guarantee zero dead-byte accumulation if a coordinator catastrophically terminates before finishing cleanup routines, apply this AWS CLI lifecycle configuration to the exchange bucket:</p>
+<pre><code class="language-json">{
+  &quot;Rules&quot;: [
+    {
+      &quot;ID&quot;: &quot;PruneTrinoExchangeFiles&quot;,
+      &quot;Prefix&quot;: &quot;trino-exchanges/&quot;,
+      &quot;Status&quot;: &quot;Enabled&quot;,
+      &quot;Expiration&quot;: {
+        &quot;Days&quot;: 1
+      },
+      &quot;AbortIncompleteMultipartUpload&quot;: {
+        &quot;DaysAfterInitiation&quot;: 1
+      }
+    }
+  ]
+}
+</code></pre>
+<pre><code class="language-bash">aws s3api put-bucket-lifecycle-configuration \
+    --bucket production-lakehouse-spool-us-east-1 \
+    --lifecycle-configuration file://s3-lifecycle.json
+</code></pre>
+<h3>Operational Chaos Validation</h3>
+<p>Execute this test against a live cluster to verify non-stop query progression across worker loss:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+TRINO_HOST=&quot;trino-coordinator.lakehouse.internal&quot;
+QUERY=&quot;SELECT COUNT(*), AVG(e.view_duration_ms) FROM lakehouse_iceberg.events.page_views e CROSS JOIN lakehouse_delta.marketing.attribution_profiles GROUP BY e.device_type;&quot;
+
+echo &quot;Submitting long-running fault-tolerant query...&quot;
+trino --server &quot;http://${TRINO_HOST}:8080&quot; \
+      --catalog lakehouse_iceberg \
+      --schema events \
+      --execute &quot;${QUERY}&quot; &amp;
+QUERY_PID=$!
+
+sleep 25
+echo &quot;Simulating ungraceful infrastructure failure: Killing an active worker pod...&quot;
+RANDOM_WORKER_POD=$(kubectl get pods -n trino -l app=trino-worker -o jsonpath='{.items[0].metadata.name}')
+kubectl delete pod &quot;${RANDOM_WORKER_POD}&quot; -n trino --grace-period=0 --force
+
+echo &quot;Monitoring query survival...&quot;
+wait ${QUERY_PID}
+echo &quot;SUCCESS: Query completed to terminal execution state despite worker termination.&quot;
+</code></pre>
+<hr />
+<h2>3. Kubernetes Auto-Scaling Engine (EKS/GKE via KEDA &amp; Prometheus)</h2>
+<p>Production lakehouse workloads are inherently spiky. Instead of using generic CPU/Memory metrics (which cause erratic scaling spikes during garbage collection or cold reads), we use <strong>KEDA (Kubernetes Event-driven Autoscaling)</strong> targeting Trino Coordinator JMX metrics exported to Prometheus.</p>
+<pre><code>                        +----------------------+
+                        |  Prometheus Scraper  |
+                        +----------+-----------+
+                                   | Polls JMX
+                                   v
+                        +----------------------+
+                        |  Trino Coordinator   |
+                        |      (JMX MBean)     |
+                        +----------------------+
+                                   |
+    Active / Queued Split Metrics  |
+                                   v
+                        +----------------------+
+                        |    KEDA Operator     |
+                        +----------+-----------+
+                                   | Controls Replica Count
+                                   v
++-----------------------------------------------------------------------+
+|                       Worker Pods (StatefulSet)                       |
+|  [Worker 1]    [Worker 2]    [Worker 3]  ...  [Scale In / Scale Out]  |
++-----------------------------------------------------------------------+
+</code></pre>
+<h3>Trino Coordinator Prometheus Scrape Annotations</h3>
+<p>Ensure your coordinator deployment exposes JMX metrics via Prometheus annotations:</p>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trino-coordinator
+  namespace: trino
+spec:
+  replicas: 1
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: &quot;true&quot;
+        prometheus.io/port: &quot;8080&quot;
+        prometheus.io/path: &quot;/v1/jmx&quot;
+    spec:
+      containers:
+        - name: trino-coordinator
+          image: trinodb/trino:435
+          ports:
+            - containerPort: 8080
+              name: http
+</code></pre>
+<h3>Complete KEDA <code>ScaledObject</code> Blueprint</h3>
+<p>This production manifest scales Trino workers based on two primary signals:
+1. <code>queued_queries</code>: Indicates compute saturation where incoming requests wait for execution slots.
+2. <code>running_splits</code>: Indicates parallel task saturation across worker capacity.</p>
+<pre><code class="language-yaml">apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: trino-worker-autoscaler
+  namespace: trino
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: trino-worker
+  minReplicaCount: 8
+  maxReplicaCount: 120
+  pollingInterval: 15
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Percent
+              value: 50
+              periodSeconds: 15
+            - type: Pods
+              value: 16
+              periodSeconds: 15
+          selectPolicy: Max
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 10
+              periodSeconds: 60
+          selectPolicy: Min
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-k8s.monitoring.svc.cluster.local:9090
+        metricName: trino_execution_queued_queries
+        query: sum(trino_execution_query_manager_queued_queries{job=&quot;trino&quot;})
+        threshold: '5'
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-k8s.monitoring.svc.cluster.local:9090
+        metricName: trino_execution_running_splits
+        query: sum(trino_execution_query_manager_running_splits{job=&quot;trino&quot;})
+        threshold: '400'
+</code></pre>
+<h3>Graceful Scale-Down Lifecycle Script</h3>
+<p>When workers scale down, terminating a node mid-operation will corrupt in-flight pipelined streams. Implement this production <code>preStop</code> hook inside the <code>trino-worker</code> container spec to orchestrate graceful draining:</p>
+<pre><code class="language-yaml">lifecycle:
+  preStop:
+    exec:
+      command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          echo &quot;Initiating graceful worker decommissioning...&quot;
+          WORKER_IP=$(hostname -I | awk '{print $1}')
+
+          # Instruct coordinator to place worker into DRAINING state
+          curl -s -X PUT \
+               -H &quot;Content-Type: application/json&quot; \
+               &quot;http://trino-coordinator.trino.svc.cluster.local:8080/v1/cluster/worker/${WORKER_IP}/state&quot; \
+               -d '&quot;DRAINING&quot;'
+
+          # Poll until local tasks drop to zero
+          while true; do
+            ACTIVE_TASKS=$(curl -s &quot;http://127.0.0.1:8080/v1/task&quot; | grep -c '&quot;taskStatus&quot;:&quot;RUNNING&quot;' || true)
+            echo &quot;Current active running tasks: ${ACTIVE_TASKS}&quot;
+            if [ &quot;${ACTIVE_TASKS}&quot; -eq 0 ]; then
+              echo &quot;Worker completely drained. Safe to terminate pod.&quot;
+              break
+            fi
+            sleep 5
+          done
+</code></pre>
+<hr />
+<h2>4. Deep-Dive EXPLAIN &amp; EXPLAIN ANALYZE Execution Teardowns</h2>
+<p>Query planning optimizations decide whether your federated workload completes in 800 milliseconds or fails with an out-of-memory error after 45 minutes.</p>
+<h3>The Problematic Federated Query</h3>
+<p>We run a cross-join aggregation pairing an unpartitioned Delta attribution log with our Iceberg event records:</p>
+<pre><code class="language-sql">EXPLAIN ANALYZE
+SELECT 
+    p.campaign_id,
+    COUNT(e.event_id) AS total_events,
+    AVG(e.view_duration_ms) AS avg_duration
+FROM lakehouse_iceberg.events.page_views e
+JOIN lakehouse_delta.marketing.attribution_profiles p
+    ON e.user_uuid = p.user_uuid
+WHERE e.partition_date = DATE '2023-10-15'
+GROUP BY p.campaign_id;
+</code></pre>
+<h3>The Output: Raw <code>EXPLAIN ANALYZE</code> Output Dissection</h3>
+<pre><code class="language-text">Fragment 0 [SINGLE]
+    Output: [campaign_id, total_events, avg_duration]
+    Cost: CPU: 12.42ms, Memory: 1.05MB, Input: 200 rows (8.40KB), Output: 200 rows (8.40KB)
+    Output layout: [campaign_id, count, avg]
+    Output partitioning: SINGLE []
+    Stage Execution Strategy: UNGROUPED_EXECUTION
+    - Aggregate[FINAL][campaign_id] =&gt; [campaign_id:varchar, count:bigint, avg:double]
+            Cost: CPU: 8.20ms, Memory: 120.00KB
+            count := count(count_partial)
+            avg := avg(sum_duration, count_duration)
+        - LocalExchange[HASH][$hashvalue] (campaign_id) =&gt; [campaign_id:varchar, count_partial:bigint, sum_duration:bigint, count_duration:bigint, $hashvalue:bigint]
+                Cost: CPU: 4.22ms, Memory: 0B
+            - RemoteExchange[REPARTITION] =&gt; [campaign_id:varchar, count_partial:bigint, sum_duration:bigint, count_duration:bigint, $hashvalue_1:bigint]
+                    Cost: CPU: 0.00ns, Memory: 0B
+
+Fragment 1 [SOURCE]
+    Output: [campaign_id, count_partial, sum_duration, count_duration, $hashvalue_2]
+    Cost: CPU: 3.12s, Memory: 1.22GB, Input: 45,200,000 rows (4.12GB), Output: 200 rows (8.40KB)
+    Output layout: [campaign_id, count_partial, sum_duration, count_duration, $hashvalue_2]
+    Output partitioning: HASH [campaign_id]
+    Stage Execution Strategy: UNGROUPED_EXECUTION
+    - Aggregate[PARTIAL][campaign_id] =&gt; [campaign_id:varchar, count_partial:bigint, sum_duration:bigint, count_duration:bigint, $hashvalue_2:bigint]
+            Cost: CPU: 1.45s, Memory: 25.12MB
+            count_partial := count(event_id)
+            sum_duration := sum(view_duration_ms)
+            count_duration := count(view_duration_ms)
+        - InnerJoin[HASH][e.user_uuid = p.user_uuid] =&gt; [campaign_id:varchar, event_id:varchar, view_duration_ms:bigint]
+                Cost: CPU: 1.67s, Memory: 1.19GB
+                Distribution: REPLICATED
+                Dynamic Filtering: [p.user_uuid -&gt; [e.user_uuid]]
+            - ScanFilterProject[table = lakehouse_iceberg:events.page_views, dynamicFilter = {user_uuid IN DynamicFilter(user_uuid)}]
+                    Cost: CPU: 852.12ms, Memory: 0B, Input: 45,000,000 rows (3.91GB)
+                    user_uuid := user_uuid:varchar
+                    event_id := event_id:varchar
+                    view_duration_ms := view_duration_ms:bigint
+                    DPP status: ACTIVE, Dynamic filters applied: 1
+                    Input: 45000000 rows, 4194304000 bytes
+            - LocalExchange[BROADCAST] () =&gt; [user_uuid_3:varchar, campaign_id:varchar]
+                    Cost: CPU: 12.11ms, Memory: 0B
+                - RemoteExchange[REPLICATE] =&gt; [user_uuid_3:varchar, campaign_id:varchar]
+                        Cost: CPU: 5.43ms, Memory: 0B
+                    - ScanFilterProject[table = lakehouse_delta:marketing.attribution_profiles]
+                            Cost: CPU: 241.15ms, Memory: 0B, Input: 200,000 rows (15.20MB)
+                            user_uuid_3 := user_uuid:varchar
+                            campaign_id := campaign_id:varchar
+                            Input: 200000 rows, 15938400 bytes
+</code></pre>
+<h3>Forensic Teardown Analysis</h3>
+<h4>1. Dynamic Partition Pruning (DPP) &amp; Filter Pushdown Mechanics</h4>
+<p>Look closely at Fragment 1:</p>
+<pre><code class="language-text">ScanFilterProject[table = lakehouse_iceberg:events.page_views, dynamicFilter = {user_uuid IN DynamicFilter(user_uuid)}]
+DPP status: ACTIVE, Dynamic filters applied: 1
+</code></pre>
+<ul>
+<li><strong>What is happening:</strong> The Trino runtime created an in-memory bloom filter/hash set on the build side of the join (<code>lakehouse_delta:attribution_profiles</code>) during Stage 1 initialization.</li>
+<li><strong>Why it matters:</strong> It passed this filter set directly down to the storage scan of the probe side (<code>lakehouse_iceberg:page_views</code>). The Iceberg connector evaluates this dynamic filter at the manifest list and Parquet file statistics level (<code>lower_bounds</code>/<code>upper_bounds</code>). If an entire data file's user IDs fall outside the dynamic filter range, the storage read skips the Parquet footer entirely, preventing redundant network read throughput from AWS S3.</li>
+</ul>
+<h4>2. Join Distribution Decision: Replicated vs. Partitioned</h4>
+<p>Look at the distribution strategy within Fragment 1:</p>
+<pre><code class="language-text">- InnerJoin[HASH][e.user_uuid = p.user_uuid] =&gt; [campaign_id:varchar, event_id:varchar, view_duration_ms:bigint]
+        Distribution: REPLICATED
+</code></pre>
+<ul>
+<li><strong>The Mechanism:</strong> The CBO determined that <code>attribution_profiles</code> (200,000 rows, 15.20MB) was small enough to fit within the <code>join-max-broadcast-table-size</code> threshold (default: 100MB). Trino broadcasts the complete right-side table (<code>REPLICATED</code>) to <strong>all</strong> worker nodes executing tasks for Fragment 1.</li>
+<li><strong>The Tradeoff:</strong></li>
+<li><strong>When this is good:</strong> The probe side (<code>page_views</code>, 45,000,000 rows) does not need to be re-partitioned over the network. It stays local to the scanning workers, eliminating petabytes of cross-rack network shuffling.</li>
+<li><strong>When this is catastrophic:</strong> If Delta Lake statistics are missing (<code>ANALYZE</code> hasn't run), Trino may mistakenly broadcast an unpartitioned table of 50,000,000 rows to 100 workers, instantly consuming <code>50,000,000 * RowSize * 100</code> memory across the cluster, triggering high JVM GC pauses or <code>CLUSTER_OUT_OF_MEMORY</code> exceptions.</li>
+</ul>
+<h4>3. Stage 1 to Stage 0 Aggregation Bottlenecks</h4>
+<pre><code class="language-text">Fragment 0 [SINGLE]
+- Aggregate[FINAL][campaign_id] =&gt; [campaign_id:varchar, count:bigint, avg:double]
+    - RemoteExchange[REPARTITION]
+</code></pre>
+<ul>
+<li><strong>Performance Trap:</strong> Trino performs a <code>PARTIAL</code> aggregation on the workers in Fragment 1, reducing 45.2 million rows down to a local key set of 200 rows per worker. Then it performs a <code>FINAL</code> aggregation on a <code>SINGLE</code> coordinator or node.</li>
+<li><strong>Skew Vulnerability:</strong> If you group by high-cardinality keys (e.g., <code>user_uuid</code> instead of <code>campaign_id</code>), the worker partial aggregates provide almost zero compression. Millions of partially aggregated rows flush through the <code>RemoteExchange[REPARTITION]</code> step, overloading the network interface and skewing memory consumption on down-stream workers.</li>
+</ul>
+<hr />
+<h3>Remediation Playbook: Resolving Join &amp; Distribution Anti-Patterns</h3>
+<p>If your <code>EXPLAIN ANALYZE</code> shows skewed joins, failed broadcast estimates, or missing dynamic filtering, use this production matrix to enforce query plan stability:</p>
+<pre><code class="language-sql">-- 1. Override faulty broadcast join decisions when table statistics are stale
+SET SESSION join_distribution_type = 'PARTITIONED';
+
+-- 2. Force distributed hash aggregation if grouping cardinality exceeds worker limits
+SET SESSION dynamic_filtering_mode = 'DISTRIBUTED';
+
+-- 3. Increase dynamic filtering collection time if probe table reads begin prematurely
+SET SESSION dynamic_filtering_wait_time = '2s';
+
+-- 4. Enable spilled exchange storage during large unpartitioned sorts
+SET SESSION spill_enabled = true;
+SET SESSION join_spill_enabled = true;
+</code></pre>
+<h4>Verification Matrix</h4>
+<p>Run this query before and after applying session configurations to verify the planner changes:</p>
+<pre><code class="language-sql">SELECT 
+    stage_id, 
+    tasks, 
+    wall_time_millis, 
+    cpu_time_millis, 
+    processed_rows, 
+    processed_bytes, 
+    spilled_bytes
+FROM system.runtime.queries
+WHERE query_id = 'YOUR_QUERY_ID_HERE';
+</code></pre>
+<hr />
+<h2>5. End-to-End Enterprise Architecture Blueprint: Production Verification Suite</h2>
+<p>Verify all components from this module by running this automated health check suite. It validates catalog connectivity, dynamic filtering pushdown, fault-tolerant exchange spooling, and auto-scaler responsiveness.</p>
+<p>```bash</p>
+<h1>!/usr/bin/env bash</h1>
+<p>set -Eeuo pipefail</p>
+<p>TRINO_CLI="trino --server http://trino-coordinator.trino.svc.cluster.local:8080"
+LOG_PREFIX="[LAKEHOUSE-ENGINE-AUDIT]"</p>
+<p>echo "${LOG_PREFIX} Step 1: Validating Connector Connectivity..."
+catalogs=$(${TRINO_CLI} --execute "SHOW CATALOGS" | tr -d '"')</p>
+<p>for required_catalog in "lakehouse_iceberg" "lakehouse_delta" "oltp_core"; do
+    if echo "${catalogs}" | grep -q "^${required_catalog}$"; then
+        echo "${LOG_PREFIX} [OK] Catalog ${required_catalog} is fully mounted."
+    else
+        echo "${LOG_PREFIX} [CRITICAL] Catalog ${required_catalog} NOT found."
+        exit 1
+    fi
+done</p>
+<p>echo "${LOG_PREFIX} Step 2: Validating Object Storage Dynamic Filter Pushdown..."
+PLAN_CHECK=$(${TRINO_CLI} --catalog lakehouse_iceberg --schema events --execute "
+    EXPLAIN 
+    SELECT COUNT(e.event_id) 
+    FROM lakehouse_iceberg.events.page_views e 
+    JOIN lakehouse_delta.marketing.attribution_profiles m 
+      ON e.user_uuid = m.user_uuid 
+    WHERE e.partition_date &gt;= CURRENT_DATE - INTERVAL '1' DAY;
+")</p>
+<p>if echo "${PLAN_CHECK}" | grep -q "DynamicFilter"; then
+    echo "${LOG_PREFIX} [OK] Dynamic Filtering pushdown confirmed present in plan."
+else
+    echo "${LOG_PREFIX}</p>
+</body>
+</html>

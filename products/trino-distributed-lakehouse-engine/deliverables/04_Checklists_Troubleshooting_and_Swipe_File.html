@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Trino & Federated Lakehouse Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<h2>1. Pre-Production &amp; High-Concurrency Cluster Audit Checklist</h2>
+<p>Run this audit rubric prior to promoting any Trino cluster to production or when certifying an existing cluster for high concurrency (&gt;100 active queries, &gt;500 connected BI sessions).</p>
+<h3>1.1 Cluster Verification Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Audit Domain</th>
+<th style="text-align: left;">Parameter / Verification Target</th>
+<th style="text-align: left;">Strict Production Threshold</th>
+<th style="text-align: left;">Validation Command / Telemetry Check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>OS &amp; Kernel</strong></td>
+<td style="text-align: left;">Network MTU &amp; Interface Buffers</td>
+<td style="text-align: left;">MTU = 9000 (Jumbo Frames on VPC/LAN); <code>net.core.somaxconn &gt;= 4096</code></td>
+<td style="text-align: left;"><code>cat /sys/class/net/eth0/mtu</code>; <code>sysctl net.core.somaxconn</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>OS &amp; Kernel</strong></td>
+<td style="text-align: left;">File Descriptors &amp; Process Limits</td>
+<td style="text-align: left;"><code>nofile &gt;= 1048576</code>, <code>nproc &gt;= 524288</code></td>
+<td style="text-align: left;"><code>su -s /bin/bash trino -c "ulimit -n &amp;&amp; ulimit -u"</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>OS &amp; Kernel</strong></td>
+<td style="text-align: left;">Virtual Memory &amp; Swappiness</td>
+<td style="text-align: left;"><code>vm.swappiness = 0</code>, <code>vm.max_map_count &gt;= 1048576</code></td>
+<td style="text-align: left;"><code>sysctl vm.swappiness vm.max_map_count</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JVM Runtime</strong></td>
+<td style="text-align: left;">Garbage Collection Strategy</td>
+<td style="text-align: left;">G1GC, Region Size: 32MB, Initiating Heap Occupancy: 40%</td>
+<td style="text-align: left;"><code>jcmd $(pgrep -f trino) VM.flags \| grep -E 'UseG1GC\|G1HeapRegionSize'</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JVM Runtime</strong></td>
+<td style="text-align: left;">Memory Alignment &amp; Page Sizes</td>
+<td style="text-align: left;">HugePages disabled (<code>never</code>), Transparent HugePages disabled</td>
+<td style="text-align: left;"><code>cat /sys/kernel/mm/transparent_hugepage/enabled</code> must be <code>[never]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Coordinator</strong></td>
+<td style="text-align: left;">Internal HTTP Thread Pool</td>
+<td style="text-align: left;">Minimum 500 threads for HTTP/REST transport</td>
+<td style="text-align: left;">Review <code>http-server.threads.max</code> in <code>config.properties</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Coordinator</strong></td>
+<td style="text-align: left;">Heartbeat Failure Detection</td>
+<td style="text-align: left;">Heartbeat interval: 500ms; Max failure duration: 30s</td>
+<td style="text-align: left;"><code>failure-detector.warmup-interval=30s</code>, <code>failure-detector.heartbeat-interval=500ms</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Worker Fleet</strong></td>
+<td style="text-align: left;">Node Homogeneity</td>
+<td style="text-align: left;">Symmetric RAM/vCPU allocations across all workers</td>
+<td style="text-align: left;">Trino CLI: <code>SELECT count(DISTINCT node_version), count(DISTINCT regexp_replace(node_id, '-.*', '')) FROM system.runtime.nodes;</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Fabric</strong></td>
+<td style="text-align: left;">Dynamic Catalog Read Buffers</td>
+<td style="text-align: left;"><code>parquet.max-read-block-size=16MB</code>, <code>parquet.optimized-reader.enabled=true</code></td>
+<td style="text-align: left;">Trino CLI: <code>SHOW SESSION LIKE '%parquet%';</code></td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Production Configuration Profiles</h3>
+<h4>Coordinator <code>jvm.config</code></h4>
+<pre><code class="language-text">-server
+-Xmx96G
+-Xms96G
+-XX:+UseG1GC
+-XX:G1HeapRegionSize=32M
+-XX:+ExplicitGCInvokesConcurrent
+-XX:+ExitOnOutOfMemoryError
+-XX:+UseGCOverheadLimit
+-XX:G1ReservePercent=15
+-XX:InitiatingHeapOccupancyPercent=40
+-XX:G1MixedGCCountTarget=8
+-XX:G1MixedGCLiveThresholdPercent=85
+-Djdk.attach.allowAttachSelf=true
+-Djdk.nio.maxCachedBufferSize=2097152
+-XX:+UnlockDiagnosticVMOptions
+-XX:+GuaranteedSafepointInterval=0
+-XX:+PreserveFramePointer
+-XX:+HeapDumpOnOutOfMemoryError
+-XX:HeapDumpPath=/var/log/trino/traces/coordinator-oom.hprof
+</code></pre>
+<h4>Coordinator <code>config.properties</code></h4>
+<pre><code class="language-properties">coordinator=true
+node-scheduler.include-coordinator=false
+http-server.http.port=8080
+http-server.threads.max=1000
+http-server.threads.min=100
+discovery.thrift.client.max-threads=500
+
+query.max-stage-count=200
+query.max-execution-time=2h
+query.max-planning-time=10m
+query.max-run-time=4h
+query.max-history=500
+
+query.client.timeout=5m
+failure-detector.heartbeat-interval=500ms
+failure-detector.threshold=0.3
+failure-detector.exponential-decay-alpha=0.5
+
+# Memory Allocation Base Rules (Node RAM = 128G, Heap = 96G)
+query.max-memory=2TB
+query.max-total-memory=4TB
+query.max-memory-per-node=64GB
+query.max-total-memory-per-node=72GB
+memory.heap-headroom-per-node=24GB
+
+node-scheduler.min-candidates=10
+node-scheduler.network-topology=flat
+exchange.client-threads=64
+exchange.concurrent-request-multiplier=3
+exchange.max-buffer-size=1GB
+exchange.max-response-size=64MB
+</code></pre>
+<h4>Worker <code>config.properties</code></h4>
+<pre><code class="language-properties">coordinator=false
+http-server.http.port=8080
+http-server.threads.max=1000
+http-server.threads.min=64
+
+# Worker Memory Balance (Heap = 96G)
+query.max-memory-per-node=64GB
+query.max-total-memory-per-node=72GB
+memory.heap-headroom-per-node=24GB
+
+# Transport Optimization
+exchange.client-threads=64
+exchange.concurrent-request-multiplier=3
+exchange.max-buffer-size=1GB
+exchange.max-response-size=64MB
+
+# Task Concurrency Architecture
+task.concurrency=16
+task.http-response-threads=100
+task.http-timeout-threads=10
+task.info-update-interval=200ms
+task.max-partial-aggregation-memory=128MB
+task.max-worker-threads=64
+task.min-drivers=32
+
+# Dynamic Local Spilling
+experimental.spill-enabled=true
+experimental.spiller-spill-path=/mnt/fast-nvme/trino/spill
+experimental.max-spill-per-node=2TB
+experimental.query-max-spill-per-node=500GB
+experimental.spill-compression-codec=LZ4
+experimental.spill-encryption-enabled=false
+</code></pre>
+<hr />
+<h2>2. OOM, Memory Allocation &amp; Split Failure Runbook</h2>
+<h3>2.1 Diagnostic Decision Tree</h3>
+<pre><code>                       Query Failure / Alert Triggered
+                                     │
+                 ┌───────────────────┴───────────────────┐
+                 ▼                                       ▼
+       Cluster Level Failure                   Query-Specific Failure
+                 │                                       │
+      ┌──────────┴──────────┐                 ┌──────────┴──────────┐
+      ▼                     ▼                 ▼                     ▼
+Node Heartbeat Loss    Coordinator Crash   EXCEEDED_MEMORY_LIMIT  PAGE_TRANSPORT_TIMEOUT
+ (Worker Disappeared)   (OOM Killer)          (Query Aborted)        (Split Failure)
+      │                     │                 │                     │
+      ▼                     ▼                 ▼                     ▼
+[Check Case A]        [Check Case B]    [Check Case C]        [Check Case D]
+</code></pre>
+<hr />
+<h3>2.2 Case A: Worker Node Lost Heartbeat (<code>SERVER_SHUTTING_DOWN</code> or <code>WORKER_TIMEOUT</code>)</h3>
+<h4>Root Cause Signature</h4>
+<p>Operating System OOM-Killer terminated the Trino process because native memory, JVM overhead, and cgroup allocations exceeded the container or host memory cap.</p>
+<h4>Immediate Forensic Commands</h4>
+<pre><code class="language-bash"># 1. Identify dmesg OOM kill entries on the dead worker node
+dmesg -T | grep -E -i 'oom[-_]killer|killed process'
+
+# 2. Extract journalctl crash logs around the termination timestamp
+journalctl -u trino --since &quot;30 minutes ago&quot; --no-pager | tail -n 200
+
+# 3. Compute JVM Headroom Viability
+# (Physical RAM - JVM - Direct Allocations = Available CGroup Headroom)
+cat &lt;&lt; 'EOF' &gt; /tmp/memory_audit.sh
+#!/usr/bin/env bash
+PID=$(pgrep -f &quot;io.trino.server.TrinoServer&quot;)
+if [ -z &quot;$PID&quot; ]; then echo &quot;Trino is not running&quot;; exit 1; fi
+
+RSS=$(ps -o rss= -p $PID | awk '{print $1/1024 &quot; MB&quot;}')
+VM_PEAK=$(grep VmPeak /proc/$PID/status | awk '{print $2/1024 &quot; MB&quot;}')
+CGROUP_LIMIT=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2&gt;/dev/null || cat /sys/fs/cgroup/memory.max)
+CGROUP_USAGE=$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2&gt;/dev/null || cat /sys/fs/cgroup/memory.current)
+
+echo &quot;Process RSS: $RSS&quot;
+echo &quot;Virtual Peak: $VM_PEAK&quot;
+echo &quot;Cgroup Limit: $((CGROUP_LIMIT / 1024 / 1024)) MB&quot;
+echo &quot;Cgroup Usage: $((CGROUP_USAGE / 1024 / 1024)) MB&quot;
+EOF
+chmod +x /tmp/memory_audit.sh &amp;&amp; /tmp/memory_audit.sh
+</code></pre>
+<h4>Remediation Protocol</h4>
+<ol>
+<li>Calculate required headroom:
+   $$\text{Headroom} = \text{Physical Memory} - \text{Heap Size (-Xmx)}$$
+   The calculated headroom <strong>must</strong> be $\ge 25\%$ of physical memory when running off-heap heavy connectors (such as the Iceberg native Parquet decoders or the Delta Standalone engine).</li>
+<li>Adjust the system memory budget:
+   If Physical RAM = <code>128GB</code>, set <code>-Xmx96GB</code>, and set <code>memory.heap-headroom-per-node=24GB</code>.</li>
+<li>If using Kubernetes/EKS, set the container memory request equal to the limit to prevent host-level memory overcommit, and assign a 10% delta between the container limit and the JVM target:
+   $$\text{Limit} = 128\text{GiB}, \quad \text{JVM Xmx} = 110\text{GiB}$$</li>
+</ol>
+<hr />
+<h3>2.3 Case B: Coordinator Out of Memory (<code>OutOfMemoryError: Java heap space</code>)</h3>
+<h4>Root Cause Signature</h4>
+<p>The Coordinator tracks split metadata, query planning ASTs, and dynamic filter summaries in heap space. When thousands of tiny files are scanned across federated catalogs, coordinator heap degrades.</p>
+<h4>Immediate Forensic Commands</h4>
+<pre><code class="language-bash"># Capture live thread dumps to detect lock contention on SplitAssigner
+jstack -l $(pgrep -f trino) &gt; /tmp/coordinator_stuck_threads.tdump
+
+# Extract objects consuming top heap space without triggering a stop-the-world dump
+jmap -histo:live $(pgrep -f trino) | head -n 30
+</code></pre>
+<h4>Remediation Protocol</h4>
+<ol>
+<li>Restrict concurrent query execution and split allocation depth:
+   <code>properties
+   # Add to coordinator config.properties:
+   node-scheduler.max-splits-per-node=100
+   node-scheduler.max-pending-splits-per-task=10
+   experimental.iterative-optimizer-timeout=30s</code></li>
+<li>Disable Coordinator split tracking bloat:
+   <code>properties
+   # Prevent multi-catalog schemas with 100k+ partitions from exhausting heap:
+   catalog.management=static
+   metadata.cache-ttl=10m
+   metadata.cache-missing=false
+   metadata.cache-maximum-size=50000</code></li>
+</ol>
+<hr />
+<h3>2.4 Case C: Query Level OOM (<code>EXCEEDED_MEMORY_LIMIT</code>)</h3>
+<h4>Root Cause Signature</h4>
+<p>A single query crossed <code>query.max-memory-per-node</code> or cluster-wide <code>query.max-memory</code> during a distributed hash join, wide aggregation, or skewed window function.</p>
+<h4>Immediate Query Forensic Script</h4>
+<p>Run against the Trino Coordinator through the CLI:</p>
+<pre><code class="language-sql">SELECT 
+    query_id,
+    state,
+    error_type,
+    error_name,
+    memory_pool,
+    total_planning_time_ms,
+    analysis_time_ms,
+    stage_gc_statistics,
+    failed_tasks,
+    query
+FROM system.runtime.queries
+WHERE query_id = 'YOUR_FAILED_QUERY_ID_HERE';
+</code></pre>
+<p>Extract the peak memory consumer operator across all stages:</p>
+<pre><code class="language-sql">SELECT 
+    stage_id,
+    operator_type,
+    execution_time_ms,
+    cardinality,
+    user_memory_bytes,
+    peak_memory_bytes,
+    spilled_bytes
+FROM system.runtime.tasks
+WHERE query_id = 'YOUR_FAILED_QUERY_ID_HERE'
+ORDER BY peak_memory_bytes DESC
+LIMIT 10;
+</code></pre>
+<h4>Remediation Protocol</h4>
+<ol>
+<li>Modify join ordering to ensure the smaller table acts as the build side (right side of join):
+   <code>sql
+   SET SESSION join_distribution_type = 'AUTOMATIC';
+   SET SESSION join_reordering_strategy = 'COST_BASED';</code></li>
+<li>If the join keys are heavily skewed, enable skewed join optimization:
+   <code>sql
+   SET SESSION optimize_skewed_joins = true;
+   SET SESSION skewed_join_threshold = '100MB';</code></li>
+<li>Enable query-level intermediate spilling:
+   <code>sql
+   SET SESSION spill_enabled = true;
+   SET SESSION task_spill_memory_threshold = '4GB';</code></li>
+</ol>
+<hr />
+<h3>2.5 Case D: Split Transport Failures (<code>PAGE_TRANSPORT_TIMEOUT</code> / <code>PAGE_TRANSPORT_ERROR</code>)</h3>
+<h4>Root Cause Signature</h4>
+<p>Workers fail to pull generated intermediate pages across the cluster interconnect within <code>exchange.http-client.idle-timeout</code> (typically 30s), triggered by prolonged Garbage Collection pauses or saturated network rings.</p>
+<h4>Diagnostic Log Search</h4>
+<p>On the downstream Worker:</p>
+<pre><code class="language-text">io.trino.operator.PageTransportTimeoutException: Expected to receive page from http://10.240.12.84:8080/v1/task/... for query 20241024_... within 30.00s
+</code></pre>
+<h4>Remediation Checklist</h4>
+<ol>
+<li>Inspect the source IP for long GC freezes:
+   <code>bash
+   # On node 10.240.12.84
+   grep "GC pause" /var/log/trino/launcher.log | awk '{print $NF}' | sort -n | tail -n 20</code></li>
+<li>If pause times exceed 2 seconds:
+   Increase the GC region size and lower maximum pause-time targets in <code>jvm.config</code>:
+   <code>text
+   -XX:MaxGCPauseMillis=200
+   -XX:InitiatingHeapOccupancyPercent=35</code></li>
+<li>Scale up buffer exchange thresholds in <code>config.properties</code>:
+   <code>properties
+   exchange.http-client.idle-timeout=120s
+   exchange.http-client.connect-timeout=30s
+   exchange.http-client.max-error-duration=2m</code></li>
+</ol>
+<hr />
+<h2>3. Pushdown Predicate Verification Scripts &amp; Explain Plan Suite</h2>
+<p>Predicate pushdown and column projection are the single most significant drivers of query performance in federated environments. When a predicate fails to push down into Iceberg, Delta Lake, or an external OLTP database (e.g., PostgreSQL), the engine defaults to a full table scan, consuming all network and worker memory bandwidth.</p>
+<h3>3.1 Explain Plan Audit Pattern</h3>
+<p>To guarantee pushdown is fully realized across heterogeneous connectors, execute:</p>
+<pre><code class="language-sql">EXPLAIN (TYPE DISTRIBUTED, FORMAT TEXT)
+SELECT 
+    c.customer_key,
+    c.name,
+    o.order_key,
+    o.total_price,
+    p.transaction_status
+FROM iceberg.core_finance.customer c
+JOIN delta.sales_mart.orders o 
+    ON c.customer_key = o.customer_key
+JOIN postgresql.billing.payments p 
+    ON o.order_key = p.order_id
+WHERE c.registration_date &gt;= DATE '2024-01-01'
+  AND o.order_status = 'COMPLETED'
+  AND p.transaction_status = 'SETTLED'
+  AND p.created_at &gt;= TIMESTAMP '2024-01-01 00:00:00 UTC';
+</code></pre>
+<h4>Plan Audit Checklist (Pass/Fail Criteria)</h4>
+<pre><code>[PASS] ScanFilterProject: Contains partition key filtering and dynamic filter application.
+       Look for: &quot;dynamicFilterAssignments&quot;, &quot;Input: [..., partition_date:date]&quot;
+[PASS] TableScan (Connector: iceberg): Evaluated predicates inside pushdown metadata.
+       Look for: &quot;estimates: ... {rows: X (small number)}&quot;
+[PASS] Connector (postgresql): Predicate fully folded into the remote query string.
+       Look for: &quot;Remote Query: SELECT ... WHERE transaction_status = 'SETTLED'&quot;
+[FAIL] Filter operator explicitly present *ABOVE* the ScanFilterProject for partition columns.
+       Indicates Trino pulled all rows and evaluated the predicate locally in engine memory.
+[FAIL] Remote Query missing WHERE clause entirely on external RDBMS engines.
+</code></pre>
+<hr />
+<h3>3.2 Automated Pushdown Auditing Script (<code>verify_pushdown.py</code>)</h3>
+<p>This production-ready Python script continuously or systematically executes queries, inspects the underlying query execution graph, and issues a non-zero exit code if partition pruning, column projection, or connector predicate pushdown fails.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Trino Pushdown Predicate and Projection Validator
+Usage: python3 verify_pushdown.py --host trino.internal.domain --port 8080 --catalog iceberg --schema default
+&quot;&quot;&quot;
+
+import argparse
+import json
+import re
+import sys
+from trino.dbapi import connect
+from trino.auth import BasicAuthentication
+
+
+class PushdownValidator:
+    def __init__(self, host, port, user, catalog, schema, password=None):
+        auth = BasicAuthentication(user, password) if password else None
+        self.conn = connect(
+            host=host,
+            port=port,
+            user=user,
+            catalog=catalog,
+            schema=schema,
+            auth=auth,
+            http_scheme=&quot;https&quot; if password else &quot;http&quot;
+        )
+        self.cursor = self.conn.cursor()
+
+    def run_explain_json(self, query: str) -&gt; dict:
+        explain_query = f&quot;EXPLAIN (TYPE DISTRIBUTED, FORMAT JSON) {query}&quot;
+        self.cursor.execute(explain_query)
+        rows = self.cursor.fetchall()
+        # Trino returns a single row containing the raw JSON plan string
+        return json.loads(rows[0][0])
+
+    def assert_no_full_table_scans(self, node: dict, failures: list):
+        &quot;&quot;&quot;Recursively traversers plan tree to identify unpushed predicates on scans.&quot;&quot;&quot;
+        node_type = node.get(&quot;name&quot;, &quot;&quot;)
+        identifier = node.get(&quot;identifier&quot;, &quot;&quot;)
+
+        # Target Scan nodes across all connectors
+        if &quot;Scan&quot; in node_type or &quot;TableScan&quot; in identifier:
+            details = node.get(&quot;details&quot;, &quot;&quot;)
+            descriptor = node.get(&quot;descriptor&quot;, {})
+
+            # Check for lack of filtering predicates in the Scan descriptor
+            # If a scan targets an Iceberg or Delta table without partition/range pushdown
+            raw_text = json.dumps(node)
+            if &quot;TableScan&quot; in node_type:
+                # Look for evidence that pushdown was omitted
+                if &quot;pushedDownDownConstraint&quot; not in raw_text and &quot;constraint&quot; not in raw_text:
+                    failures.append({
+                        &quot;node_id&quot;: node.get(&quot;id&quot;),
+                        &quot;issue&quot;: f&quot;TableScan without pushed down constraints: {identifier}&quot;,
+                        &quot;details&quot;: details
+                    })
+
+        # Process child nodes recursively
+        for child in node.get(&quot;children&quot;, []):
+            self.assert_no_full_table_scans(child, failures)
+
+    def validate_federated_query(self, query: str):
+        print(f&quot;[*] Auditing query:\n{query.strip()}\n&quot;)
+        plan_root = self.run_explain_json(query)
+
+        failures = []
+        self.assert_no_full_table_scans(plan_root, failures)
+
+        if failures:
+            print(&quot;[!] CRITICAL: Pushdown Audit Failed! Detected non-pushdown scans:&quot;)
+            for fail in failures:
+                print(f&quot;  - Node [{fail['node_id']}]: {fail['issue']}&quot;)
+            return False
+        else:
+            print(&quot;[+] PASS: All storage and federated endpoints utilize active pushdown.&quot;)
+            return True
+
+
+if __name__ == &quot;__main__&quot;:
+    parser = argparse.ArgumentParser(description=&quot;Audit Trino Query Execution Plan for Pushdowns.&quot;)
+    parser.add_argument(&quot;--host&quot;, required=True)
+    parser.add_argument(&quot;--port&quot;, type=int, default=8080)
+    parser.add_argument(&quot;--user&quot;, default=&quot;audit-bot&quot;)
+    parser.add_argument(&quot;--catalog&quot;, default=&quot;system&quot;)
+    parser.add_argument(&quot;--schema&quot;, default=&quot;runtime&quot;)
+    parser.add_argument(&quot;--password&quot;, default=None)
+
+    args = parser.parse_args()
+
+    # Test query demonstrating federated validation across Iceberg, Delta, and Postgres
+    AUDIT_QUERY = &quot;&quot;&quot;
+        SELECT 
+            i.order_id,
+            d.customer_name,
+            p.payment_status
+        FROM iceberg.sales.orders i
+        JOIN delta.customer_hub.customers d 
+            ON i.customer_id = d.customer_id
+        JOIN postgresql.public.payments p 
+            ON i.order_id = p.order_ref
+        WHERE i.order_date &gt;= DATE '2024-06-01'
+          AND d.region = 'EMEA'
+          AND p.payment_status = 'CAPTURED'
+    &quot;&quot;&quot;
+
+    validator = PushdownValidator(
+        host=args.host,
+        port=args.port,
+        user=args.user,
+        catalog=args.catalog,
+        schema=args.schema,
+        password=args.password
+    )
+
+    success = validator.validate_federated_query(AUDIT_QUERY)
+    if not success:
+        sys.exit(1)
+    sys.exit(0)
+</code></pre>
+<hr />
+<h2>4. Cost Governance, Resource Groups &amp; Tagging Swipe File</h2>
+<p>Multi-tenant clusters require programmatic resource fencing. Without explicit Resource Groups, a single poorly formulated ad-hoc aggregation can consume 100% of the worker memory pool, killing sub-second SLA executive dashboards.</p>
+<h3>4.1 Production-Ready <code>resource-groups.json</code></h3>
+<p>This configuration establishes strict isolation tiers:
+- <strong>System / Ingestion Pipelines:</strong> Guaranteed execution slots, aggressive query-level limits.
+- <strong>Executive BI / Interactive Dashboards:</strong> High concurrency, zero queuing, strict timeout caps.
+- <strong>Ad-Hoc / Data Science:</strong> Heavy queuing, aggressive CPU limits, auto-cancellation of expensive multi-hour scans.</p>
+<pre><code class="language-json">{
+  &quot;rootGroups&quot;: [
+    {
+      &quot;name&quot;: &quot;global&quot;,
+      &quot;softMemoryLimit&quot;: &quot;90%&quot;,
+      &quot;hardConcurrencyLimit&quot;: 200,
+      &quot;maxQueued&quot;: 1000,
+      &quot;schedulingPolicy&quot;: &quot;fair&quot;,
+      &quot;subGroups&quot;: [
+        {
+          &quot;name&quot;: &quot;system&quot;,
+          &quot;softMemoryLimit&quot;: &quot;20%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 10,
+          &quot;maxQueued&quot;: 50,
+          &quot;schedulingPolicy&quot;: &quot;query_priority&quot;
+        },
+        {
+          &quot;name&quot;: &quot;bi_dashboards&quot;,
+          &quot;softMemoryLimit&quot;: &quot;40%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 80,
+          &quot;maxQueued&quot;: 200,
+          &quot;schedulingPolicy&quot;: &quot;weighted_fair&quot;,
+          &quot;jmxExport&quot;: true,
+          &quot;subGroups&quot;: [
+            {
+              &quot;name&quot;: &quot;executive_sla&quot;,
+              &quot;softMemoryLimit&quot;: &quot;25%&quot;,
+              &quot;hardConcurrencyLimit&quot;: 40,
+              &quot;maxQueued&quot;: 100,
+              &quot;schedulingWeight&quot;: 3,
+              &quot;perQueryLimits&quot;: {
+                &quot;executionTimeLimit&quot;: &quot;15s&quot;,
+                &quot;totalMemoryLimit&quot;: &quot;64GB&quot;
+              }
+            },
+            {
+              &quot;name&quot;: &quot;standard_reporting&quot;,
+              &quot;softMemoryLimit&quot;: &quot;15%&quot;,
+              &quot;hardConcurrencyLimit&quot;: 40,
+              &quot;maxQueued&quot;: 100,
+              &quot;schedulingWeight&quot;: 1,
+              &quot;perQueryLimits&quot;: {
+                &quot;executionTimeLimit&quot;: &quot;60s&quot;,
+                &quot;totalMemoryLimit&quot;: &quot;128GB&quot;
+              }
+            }
+          ]
+        },
+        {
+          &quot;name&quot;: &quot;etl_pipeline&quot;,
+          &quot;softMemoryLimit&quot;: &quot;30%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 20,
+          &quot;maxQueued&quot;: 500,
+          &quot;schedulingPolicy&quot;: &quot;fifo&quot;,
+          &quot;perQueryLimits&quot;: {
+            &quot;executionTimeLimit&quot;: &quot;3h&quot;,
+            &quot;totalMemoryLimit&quot;: &quot;512GB&quot;
+          }
+        },
+        {
+          &quot;name&quot;: &quot;adhoc_analysts&quot;,
+          &quot;softMemoryLimit&quot;: &quot;10%&quot;,
+          &quot;hardConcurrencyLimit&quot;: 10,
+          &quot;maxQueued&quot;: 100,
+          &quot;schedulingPolicy&quot;: &quot;fair&quot;,
+          &quot;perQueryLimits&quot;: {
+            &quot;executionTimeLimit&quot;: &quot;10m&quot;,
+            &quot;totalMemoryLimit&quot;: &quot;64GB&quot;
+          }
+        }
+      ]
+    }
+  ],
+  &quot;selectors&quot;: [
+    {
+      &quot;user&quot;: &quot;trino-admin|system-pipeline&quot;,
+      &quot;group&quot;: &quot;global.system&quot;
+    },
+    {
+      &quot;source&quot;: &quot;.*(superset|tableau|powerbi|looker).*&quot;,
+      &quot;clientTags&quot;: [&quot;.*executive.*&quot;],
+      &quot;group&quot;: &quot;global.bi_dashboards.executive_sla&quot;
+    },
+    {
+      &quot;source&quot;: &quot;.*(superset|tableau|powerbi|looker).*&quot;,
+      &quot;group&quot;: &quot;global.bi_dashboards.standard_reporting&quot;
+    },
+    {
+      &quot;source&quot;: &quot;.*(airflow|dbt|dagster).*&quot;,
+      &quot;group&quot;: &quot;global.etl_pipeline&quot;
+    },
+    {
+      &quot;group&quot;: &quot;global.adhoc_analysts&quot;
+    }
+  ],
+  &quot;cpuQuotaPeriod&quot;: &quot;1h&quot;
+}
+</code></pre>
+<p>Link this file in <code>etc/config.properties</code>:</p>
+<pre><code class="language-properties">resource-groups.configuration-manager=file
+resource-groups.config-file=etc/resource-groups.json
+</code></pre>
+<hr />
+<h3>4.2 Automated Session Properties Configuration (<code>session-property-managers.json</code>)</h3>
+<p>Enforce hardware execution limits automatically at the session layer based on client source and catalogs accessed. This prevents ad-hoc users from running broadcast joins over trillion-row tables.</p>
+<pre><code class="language-json">[
+  {
+    &quot;user&quot;: &quot;.*&quot;,
+    &quot;source&quot;: &quot;.*(dbt|airflow).*&quot;,
+    &quot;sessionProperties&quot;: {
+      &quot;join_distribution_type&quot;: &quot;PARTITIONED&quot;,
+      &quot;query_max_run_time&quot;: &quot;3h&quot;,
+      &quot;scale_writers&quot;: &quot;true&quot;
+    }
+  },
+  {
+    &quot;source&quot;: &quot;.*(tableau|powerbi).*&quot;,
+    &quot;sessionProperties&quot;: {
+      &quot;join_distribution_type&quot;: &quot;AUTOMATIC&quot;,
+      &quot;query_max_execution_time&quot;: &quot;30s&quot;,
+      &quot;pushdown_subfields_enabled&quot;: &quot;true&quot;
+    }
+  },
+  {
+    &quot;user&quot;: &quot;.*analyst.*&quot;,
+    &quot;sessionProperties&quot;: {
+      &quot;query_max_execution_time&quot;: &quot;5m&quot;,
+      &quot;join_reordering_strategy&quot;: &quot;COST_BASED&quot;,
+      &quot;spill_enabled&quot;: &quot;false&quot;
+    }
+  }
+]
+</code></pre>
+<p>Link this file in <code>etc/config.properties</code>:</p>
+<pre><code class="language-properties">session-property-managers.config-file=etc/session-property-managers.json
+</code></pre>
+<hr />
+<h3>4.3 Cost Attribution &amp; Allocation Telemetry Exporter</h3>
+<p>Run this aggregation query against Trino’s internal metadata via scheduled tasks to export cost-allocation matrices (CPU hours, spilled bytes, and memory footprint) to your centralized FinOps warehouse or Prometheus/Grafana pipeline.</p>
+<p>```sql
+-- Production FinOps Cost-Attribution Extract
+-- Slices exact compute attribution by User, Source Engine, and Client Tags
+WITH raw_metrics AS (
+    SELECT 
+        query_id,
+        user,
+        source,
+        ARRAY_JOIN(client_tags, ',') AS tags,
+        resource_group_id[1] AS root_resource_group,
+        ARRAY_JOIN(resource_group_id, '.') AS full_resource_group,
+        cpu_time_ms / 1000.0 AS cpu_time_seconds,
+        wall_time_ms / 1000.0 AS wall_time_seconds,
+        peak_user_memory_bytes / (1024.0 * 1024.0 * 1024.0) AS peak_user_memory_gb,
+        cumulative_user_memory,
+        spilled_data_bytes / (1024.0 * 1024.0 * 1024.0) AS spilled_data_gb,
+        total_bytes / (1024.0 * 1024.0 * 1024.0) AS scanned_gb,
+        total_rows AS scanned_rows,
+        error_name,
+        error_type,
+        created,
+        "end"
+    FROM system.runtime.queries
+    WHERE created &gt;= CURRENT_TIMESTAMP - INTERVAL '1' DAY
+)
+SELECT 
+    DATE_TRUNC('hour', created) AS window_hour,
+    user,
+    source,
+    tags,
+    full_resource_group,
+    COUNT(query_id) AS total_queries_executed,
+    COUNT(CASE WHEN error_name IS NOT NULL THEN 1 END) AS failed_queries,
+    ROUND(SUM(cpu_time_seconds) / 3600.0, 4) AS total_cpu_core_hours,
+    ROUND(AVG(peak_user_memory_gb), 2) AS avg_peak_memory_gb,
+    ROUND(MAX(peak_user_memory_gb), 2) AS max_peak_memory_gb,
+    ROUND(SUM(scanned_gb), 2) AS total_scanned_data_gb,
+    ROUND(SUM(spilled_data_gb), 2) AS total_spilled_gb,
+    -- Enterprise Chargeback Calculation (Formula: CPU Core Hour * Rate + Scanned Storage Factor)
+    -- Sample baseline rates: $0.045 per Core</p>
+</body>
+</html>
