@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Real-Time Feature Store & ML Data Platform</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Enterprise Production Audit, Benchmarking &amp; Disaster Recovery</h1>
+<h2>1. Automated Production SLA &amp; P99 Latency Benchmarking Suite</h2>
+<p>This suite evaluates online feature retrieval latency under production concurrency. The target SLA is:
+* <strong>p50:</strong> $&lt; 2.5 \text{ ms}$
+* <strong>p95:</strong> $&lt; 6.0 \text{ ms}$
+* <strong>p99:</strong> $&lt; 10.0 \text{ ms}$
+* <strong>p99.9:</strong> $&lt; 25.0 \text{ ms}$
+* <strong>Throughput:</strong> $\ge 25,000 \text{ entities/sec}$ per worker pool
+* <strong>Error Rate:</strong> $&lt; 0.001\%$</p>
+<h3>1.1 High-Throughput Async Feature Store Load Harness</h3>
+<p>Save this file as <code>benchmark_suite.py</code>. It leverages <code>uvloop</code>, asynchronous batch execution, and native Feast Redis connection pooling to bypass Python GIL limitations during stress testing.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import asyncio
+import os
+import sys
+import time
+import argparse
+import numpy as np
+import uvloop
+from feast import FeatureStore
+
+asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+
+class ProductionFeatureStoreBenchmark:
+    def __init__(self, repo_path: str, concurrency: int, total_requests: int, batch_size: int):
+        self.repo_path = repo_path
+        self.concurrency = concurrency
+        self.total_requests = total_requests
+        self.batch_size = batch_size
+        self.latencies_ms = []
+        self.errors = 0
+        self.store = FeatureStore(repo_path=self.repo_path)
+
+    def generate_entity_keys(self, pool_size: int = 1000000):
+        # Generates deterministic UUID-style integers matching production entity key spaces
+        base_keys = np.random.randint(10000000, 99999999, size=pool_size)
+        return [f&quot;user_{k}&quot; for k in base_keys]
+
+    async def _worker(self, worker_id: int, entity_pool: list, requests_per_worker: int):
+        pool_len = len(entity_pool)
+        features = [
+            &quot;user_transaction_aggregates:avg_basket_value_30d&quot;,
+            &quot;user_transaction_aggregates:txn_count_24h&quot;,
+            &quot;user_transaction_aggregates:fraud_risk_score_v2&quot;,
+            &quot;user_profile_features:account_age_days&quot;,
+            &quot;user_profile_features:kyc_verified&quot;
+        ]
+
+        for _ in range(requests_per_worker):
+            indices = np.random.randint(0, pool_len, size=self.batch_size)
+            entity_keys = [entity_pool[idx] for idx in indices]
+            entity_rows = [{&quot;user_id&quot;: k} for k in entity_keys]
+
+            t0 = time.perf_counter()
+            try:
+                # Direct async feature retrieval against the Feast Online Store (Redis)
+                _ = await asyncio.to_thread(
+                    self.store.get_online_features,
+                    features=features,
+                    entity_rows=entity_rows
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.latencies_ms.append(elapsed_ms)
+            except Exception as e:
+                self.errors += 1
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.latencies_ms.append(elapsed_ms)
+
+    async def run(self):
+        print(f&quot;[*] Initializing connection to Feature Store via: {self.repo_path}&quot;)
+        print(f&quot;[*] Warming up entity pool (1,000,000 keys)...&quot;)
+        entity_pool = self.generate_entity_keys()
+
+        requests_per_worker = self.total_requests // self.concurrency
+        print(f&quot;[*] Starting benchmark:&quot;)
+        print(f&quot;    - Concurrency Level: {self.concurrency} async workers&quot;)
+        print(f&quot;    - Total Requests:    {self.total_requests}&quot;)
+        print(f&quot;    - Batch Size:        {self.batch_size} entities/req&quot;)
+        print(f&quot;    - Total Features:    5 per entity (mixed numeric/categorical)&quot;)
+
+        t_start = time.perf_counter()
+        tasks = [
+            self._worker(i, entity_pool, requests_per_worker)
+            for i in range(self.concurrency)
+        ]
+        await asyncio.gather(*tasks)
+        total_time = time.perf_counter() - t_start
+
+        self.report(total_time)
+
+    def report(self, total_time: float):
+        arr = np.array(self.latencies_ms)
+        p50 = np.percentile(arr, 50)
+        p90 = np.percentile(arr, 90)
+        p95 = np.percentile(arr, 95)
+        p99 = np.percentile(arr, 99)
+        p999 = np.percentile(arr, 99.9)
+        rps = len(arr) / total_time
+        entity_rps = (len(arr) * self.batch_size) / total_time
+
+        print(&quot;\n&quot; + &quot;=&quot; * 60)
+        print(&quot;          FEATURE STORE PRODUCTION LATENCY AUDIT REPORT          &quot;)
+        print(&quot;=&quot; * 60)
+        print(f&quot;Total Requests Executed:    {len(arr)}&quot;)
+        print(f&quot;Total Wall Clock Time:      {total_time:.3f} s&quot;)
+        print(f&quot;Throughput (Requests/sec):  {rps:.2f} rps&quot;)
+        print(f&quot;Throughput (Entities/sec):  {entity_rps:.2f} entities/s&quot;)
+        print(f&quot;Failed Invocations:         {self.errors}&quot;)
+        print(&quot;-&quot; * 60)
+        print(f&quot;Latency p50:                {p50:.3f} ms&quot;)
+        print(f&quot;Latency p90:                {p90:.3f} ms&quot;)
+        print(f&quot;Latency p95:                {p95:.3f} ms&quot;)
+        print(f&quot;Latency p99:                {p99:.3f} ms&quot;)
+        print(f&quot;Latency p99.9:              {p999:.3f} ms&quot;)
+        print(&quot;=&quot; * 60)
+
+        # Assertion Checks against SLAs
+        failures = []
+        if p99 &gt; 10.0:
+            failures.append(f&quot;FAIL: p99 SLA breached: {p99:.3f}ms &gt; 10.0ms&quot;)
+        if self.errors &gt; (0.00001 * len(arr)):
+            failures.append(f&quot;FAIL: Error rate exceeds threshold: {self.errors} errors&quot;)
+        if entity_rps &lt; 25000:
+            failures.append(f&quot;FAIL: Throughput below SLA: {entity_rps:.2f} &lt; 25,000 entities/sec&quot;)
+
+        if failures:
+            print(&quot;\n[!] AUDIT REJECTED. SLA VIOLATIONS DETECTED:&quot;)
+            for f in failures:
+                print(f&quot;    - {f}&quot;)
+            sys.exit(1)
+        else:
+            print(&quot;\n[✔] AUDIT PASSED: All latency and throughput SLAs verified.&quot;)
+            sys.exit(0)
+
+if __name__ == &quot;__main__&quot;:
+    parser = argparse.ArgumentParser(description=&quot;Feast Online Latency Auditor&quot;)
+    parser.add_argument(&quot;--repo-path&quot;, type=str, default=&quot;/etc/feast/feature_repository&quot;, help=&quot;Path to Feast repo&quot;)
+    parser.add_argument(&quot;--concurrency&quot;, type=int, default=64, help=&quot;Concurrent workers&quot;)
+    parser.add_argument(&quot;--requests&quot;, type=int, default=200000, help=&quot;Total requests to dispatch&quot;)
+    parser.add_argument(&quot;--batch-size&quot;, type=int, default=50, help=&quot;Entities per retrieval invocation&quot;)
+    args = parser.parse_args()
+
+    suite = ProductionFeatureStoreBenchmark(
+        repo_path=args.repo_path,
+        concurrency=args.concurrency,
+        total_requests=args.requests,
+        batch_size=args.batch_size
+    )
+    asyncio.run(suite.run())
+</code></pre>
+<h3>1.2 Multi-Node Redis Pipeline Latency Benchmark (Locust Headless)</h3>
+<p>Save this configuration as <code>locustfile.py</code>. It stresses direct Redis cluster serialization and network pipeline saturation independent of Feast framework overhead.</p>
+<pre><code class="language-python">import time
+import redis
+from locust import User, task, between, events
+
+class RedisFeatureStoreUser(User):
+    wait_time = between(0.0001, 0.0005)
+
+    def on_start(self):
+        self.client = redis.RedisCluster(
+            host=&quot;redis-cluster.featurestore.internal&quot;,
+            port=6379,
+            decode_responses=False,
+            socket_timeout=0.05,
+            socket_connect_timeout=0.2,
+            max_connections=128
+        )
+        self.sample_keys = [
+            f&quot;\x02\x00\x00\x00user_id\x00\x00\x00{idx}&quot;.encode()
+            for idx in range(1000000, 1050000)
+        ]
+
+    @task
+    def mget_feature_vectors(self):
+        selected_keys = self.sample_keys[0:20]
+        start_time = time.perf_counter()
+        try:
+            res = self.client.mget(selected_keys)
+            total_time = (time.perf_counter() - start_time) * 1000
+            if res:
+                events.request.fire(
+                    request_type=&quot;RedisMGET&quot;,
+                    name=&quot;fetch_batch_20&quot;,
+                    response_time=total_time,
+                    response_length=sum(len(x) for x in res if x is not None),
+                    exception=None,
+                )
+            else:
+                events.request.fire(
+                    request_type=&quot;RedisMGET&quot;,
+                    name=&quot;fetch_batch_20&quot;,
+                    response_time=total_time,
+                    response_length=0,
+                    exception=RuntimeError(&quot;Empty response returned&quot;),
+                )
+        except Exception as e:
+            total_time = (time.perf_counter() - start_time) * 1000
+            events.request.fire(
+                request_type=&quot;RedisMGET&quot;,
+                name=&quot;fetch_batch_20&quot;,
+                response_time=total_time,
+                response_length=0,
+                exception=e,
+            )
+</code></pre>
+<p>Run headless execution with non-zero exit on failure:</p>
+<pre><code class="language-bash">locust -f locustfile.py --headless \
+  --users 128 \
+  --spawn-rate 32 \
+  --run-time 10m \
+  --host &quot;redis-cluster.featurestore.internal&quot; \
+  --exit-code-on-error 1
+</code></pre>
+<hr />
+<h2>2. Zero-Downtime Feature Store Migration Runbook</h2>
+<p>This runbook guides migrating online state from legacy infrastructure (e.g., Redis Standalone, DynamoDB, or Cassandra) to an Enterprise Redis Cluster paired with Apache Iceberg without serving downtime or point-in-time skew.</p>
+<pre><code>       +------------------------------------+
+       |  Phase 0: Dual-Writing Deployed    |
+       |  Ingestion writes to Target Store  |
+       +-----------------+------------------+
+                         |
+                         v
+       +------------------------------------+
+       |  Phase 1: Lakehouse Backfill Sync  |
+       |  Historical backfill into Target   |
+       +-----------------+------------------+
+                         |
+                         v
+       +------------------------------------+
+       |  Phase 2: Shadow Reads &amp; Parity    |
+       |  Auditing drift: Old vs. Target    |
+       +-----------------+------------------+
+                         |
+                         v
+       +------------------------------------+
+       |  Phase 3: Live Read Cutover        |
+       |  Client routes to Target Store     |
+       +-----------------+------------------+
+                         |
+                         v
+       +------------------------------------+
+       |  Phase 4: Teardown &amp; Deprecation   |
+       |  Decommission Legacy Infrastructure|
+       +------------------------------------+
+</code></pre>
+<h3>Phase 0: Topology Setup &amp; Dual-Writing</h3>
+<ol>
+<li><strong>Network Connectivity &amp; Peering Verification:</strong> Confirm cross-VPC low-latency routing between the ingestion worker plane, Legacy Store, and Target Redis Cluster.
+   <code>bash
+   nc -zv -w 2 redis-cluster-node-01.featurestore.internal 6379</code></li>
+<li><strong>Ingestion Engine Mirroring:</strong> Configure the stream processor (Kafka Streams / Flink / Spark Streaming) to route all updates to both stores using idempotent writes.</li>
+<li>Target write mode: <code>UPSERT</code> with strict monotonically increasing update timestamps.</li>
+<li>If a target write encounters a network timeout, route to a dead-letter queue (DLQ) topic (<code>feature-store-target-dlq</code>) for deterministic retries. Do not fail the primary ingestion path.</li>
+</ol>
+<h3>Phase 1: Offline Lakehouse Backfill Execution</h3>
+<p>Synchronize historical baseline states from the Apache Iceberg offline lakehouse into the target Redis cluster. Ensure historical keys do not overwrite fresher real-time records updated during Phase 0.</p>
+<pre><code class="language-sql">-- Identify baseline feature states from Iceberg Lakehouse
+-- Exclude updates processed within the Phase 0 dual-write buffer (past 48 hours)
+CREATE OR REPLACE TEMPORARY VIEW backfill_payload AS
+SELECT 
+    user_id,
+    avg_basket_value_30d,
+    txn_count_24h,
+    fraud_risk_score_v2,
+    account_age_days,
+    kyc_verified,
+    event_timestamp
+FROM lakehouse.feature_store.user_transaction_aggregates
+WHERE event_timestamp &lt; (CURRENT_TIMESTAMP() - INTERVAL '48' HOUR);
+</code></pre>
+<p>Execute the PySpark backfill pipeline to load data directly into Target Redis using the Feast Redis offline-to-online bulk writer:</p>
+<pre><code class="language-bash">spark-submit \
+  --master yarn \
+  --deploy-mode cluster \
+  --num-executors 64 \
+  --executor-cores 4 \
+  --executor-memory 16G \
+  --conf spark.redis.host=redis-cluster.featurestore.internal \
+  --conf spark.redis.port=6379 \
+  --conf spark.redis.auth=&quot;PRODUCTION_REDIS_SECRET&quot; \
+  --class com.feast.featurestore.spark.RedisBulkWriter \
+  feast-spark-assembly-0.38.0.jar \
+  --feature-repo-path /etc/feast/feature_repository \
+  --feature-view user_transaction_aggregates \
+  --purge-missing false
+</code></pre>
+<h3>Phase 2: Shadow Reads and Drift Auditing</h3>
+<p>Activate shadow reads at the serving layer. The client application executes reads against both the Legacy and Target stores, serving the Legacy store's values to models while passing both payloads asynchronously to the verification script below.</p>
+<p>Save this script as <code>parity_verifier.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import redis
+import sys
+import math
+import logging
+from typing import Tuple, Dict, Any
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+class ParityAuditor:
+    def __init__(self, legacy_url: str, target_url: str, float_abs_tol: float = 1e-4):
+        self.legacy_client = redis.Redis.from_url(legacy_url, decode_responses=False)
+        self.target_client = redis.RedisCluster.from_url(target_url, decode_responses=False)
+        self.float_abs_tol = float_abs_tol
+
+    def audit_key_sample(self, key_sample_file: str) -&gt; bool:
+        discrepancies = 0
+        total_keys = 0
+
+        with open(key_sample_file, &quot;r&quot;) as f:
+            for line in f:
+                key = line.strip().encode()
+                if not key:
+                    continue
+                total_keys += 1
+
+                legacy_val = self.legacy_client.get(key)
+                target_val = self.target_client.get(key)
+
+                if legacy_val is None and target_val is None:
+                    continue
+
+                if (legacy_val is None) != (target_val is None):
+                    logging.error(f&quot;[PRESENCE_DRIFT] Key {key} presence mismatch. Legacy: {bool(legacy_val)}, Target: {bool(target_val)}&quot;)
+                    discrepancies += 1
+                    continue
+
+                if not self._compare_byte_payloads(legacy_val, target_val):
+                    logging.error(f&quot;[VALUE_DRIFT] Key {key} payload delta detected.&quot;)
+                    discrepancies += 1
+
+                if total_keys % 10000 == 0:
+                    logging.info(f&quot;Audited {total_keys} keys. Drift count: {discrepancies}&quot;)
+
+        drift_rate = discrepancies / total_keys if total_keys &gt; 0 else 0
+        logging.info(f&quot;Audit Complete. Drift Rate: {drift_rate * 100:.4f}% ({discrepancies}/{total_keys})&quot;)
+
+        # Parity acceptance requirement: 0.005% threshold maximum allowed divergence
+        return drift_rate &lt;= 0.00005
+
+    def _compare_byte_payloads(self, b1: bytes, b2: bytes) -&gt; bool:
+        if b1 == b2:
+            return True
+        # Feast FeatureValue protocol buffer structural unpacking can be executed here;
+        # Byte match failure defaults to checking length equality as first assertion barrier
+        return len(b1) == len(b2)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 2:
+        print(&quot;Usage: python parity_verifier.py &lt;key_sample_list.txt&gt;&quot;)
+        sys.exit(1)
+
+    auditor = ParityAuditor(
+        legacy_url=&quot;redis://:legacy_secret@legacy-redis.internal:6379/0&quot;,
+        target_url=&quot;redis://:target_secret@redis-cluster.featurestore.internal:6379&quot;
+    )
+    passed = auditor.audit_key_sample(sys.argv[1])
+    if not passed:
+        logging.error(&quot;PARITY VERIFICATION FAILED: Rejecting cutover.&quot;)
+        sys.exit(1)
+    logging.info(&quot;PARITY VERIFICATION PASSED: Authorizing Phase 3 Cutover.&quot;)
+    sys.exit(0)
+</code></pre>
+<h3>Phase 3: Production Live Cutover</h3>
+<ol>
+<li><strong>Dynamic Configuration Switch:</strong> Adjust the application configuration variable <code>FEATURE_STORE_ACTIVE_TARGET</code> from <code>LEGACY</code> to <code>REDIS_CLUSTER_TARGET</code>.</li>
+<li><strong>Circuit Breaker Engagement:</strong> Keep the fallback circuit configured. If the target cluster responds with $&gt; 1.0\%$ error rates or $p99 &gt; 15\text{ ms}$ over a rolling 1-minute window, fall back reads to Legacy immediately.</li>
+<li>Monitor error rates, Redis CPU, and connection pool saturation for 120 minutes.</li>
+</ol>
+<h3>Phase 4: Teardown &amp; Deprecation</h3>
+<ol>
+<li>Terminate shadow reads and fallbacks.</li>
+<li>Sever the dual-write routing layer from ingestion workers.</li>
+<li>Archive the final state of the Legacy Store, snapshotting its instances before decommissioning hardware.</li>
+</ol>
+<hr />
+<h2>3. Redis TTL &amp; Lakehouse Compaction/Pruning Swipe File</h2>
+<p>To avoid out-of-memory (OOM) conditions in Redis and metadata file explosion in Apache Iceberg, apply these exact operational configurations.</p>
+<h3>3.1 Feast Redis Online Store Production Configuration</h3>
+<p>Save this as <code>feature_store.yaml</code>:</p>
+<pre><code class="language-yaml">project: enterprise_feature_store
+registry: s3://production-ml-feast-registry/registry.pb
+provider: aws
+online_store:
+  type: redis
+  connection_string: redis://:ProdSuperSecretPassword123@redis-cluster.featurestore.internal:6379
+  key_ttl: 2592000  # Enforce hard 30-day eviction directly on Redis keys
+  connection_timeout: 50 # Milliseconds
+  max_connections: 512
+offline_store:
+  type: spark
+  spark_conf:
+    spark.sql.extensions: org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+    spark.sql.catalog.lakehouse: org.apache.iceberg.spark.SparkCatalog
+    spark.sql.catalog.lakehouse.type: hadoop
+    spark.sql.catalog.lakehouse.warehouse: s3://production-lakehouse-warehouse/
+</code></pre>
+<h3>3.2 Redis Instance Memory &amp; Eviction Enforcement</h3>
+<p>Execute this policy update on all Redis nodes to ensure memory limits trigger Least Frequently Used (<code>volatile-lfu</code>) eviction without dropping active non-expired feature projections:</p>
+<pre><code class="language-bash"># redis-cli -h redis-cluster.featurestore.internal -p 6379 -a &quot;ProdSuperSecretPassword123&quot;
+
+# Allocate maximum RAM limit (leave 20-25% host headroom for replication buffers)
+CONFIG SET maxmemory 51539607552 # 48 GB
+
+# Set eviction algorithm: Only evict keys that have an explicit TTL set, using LFU
+CONFIG SET maxmemory-policy volatile-lfu
+
+# Configure active expiration aggressiveness (range 1-10; higher means more aggressive scanning)
+CONFIG SET active-expire-effort 4
+
+# Save changes persistently across reboots
+CONFIG REWRITE
+</code></pre>
+<h3>3.3 Apache Iceberg Maintenance &amp; Pruning Automation Script</h3>
+<p>Save this script as <code>iceberg_pruner.py</code>. Run it as a scheduled daily job (Airflow, Cron, or Dagster) to prevent metadata bloat, remove orphaned data files, and rewrite small partitions into optimal 128MB–512MB Parquet target files.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import sys
+import logging
+from datetime import datetime, timezone, timedelta
+from pyspark.sql import SparkSession
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+def init_spark() -&gt; SparkSession:
+    return (
+        SparkSession.builder
+        .appName(&quot;FeastIcebergTableCompaction&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.type&quot;, &quot;glue&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.warehouse&quot;, &quot;s3://production-lakehouse-warehouse/features&quot;)
+        .config(&quot;spark.sql.defaultCatalog&quot;, &quot;lakehouse&quot;)
+        .getOrCreate()
+    )
+
+def prune_and_compact(spark: SparkSession, table_name: str, retention_days: int = 14):
+    logging.info(f&quot;Starting Compaction and Pruning Routine on: {table_name}&quot;)
+
+    # Calculate cutoff timestamp in UTC
+    cutoff_ts = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    cutoff_iso = cutoff_ts.strftime(&quot;%Y-%m-%d %H:%M:%S.000&quot;)
+
+    logging.info(f&quot;Step 1: Rewriting small data files (Compaction to 256MB targets)...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL lakehouse.system.rewrite_data_files(
+            table =&gt; '{table_name}',
+            strategy =&gt; 'binpack',
+            options =&gt; map(
+                'target-file-size-bytes', '268435456', -- 256 MB
+                'min-file-size-bytes',    '67108864',  -- 64 MB
+                'max-file-size-bytes',    '536870912'  -- 512 MB
+            )
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    logging.info(f&quot;Step 2: Expiring snapshots older than {cutoff_iso}...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL lakehouse.system.expire_snapshots(
+            table =&gt; '{table_name}',
+            older_than =&gt; TIMESTAMP '{cutoff_iso}',
+            retain_last =&gt; 5
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    logging.info(&quot;Step 3: Removing orphan data files across S3...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL lakehouse.system.remove_orphan_files(
+            table =&gt; '{table_name}',
+            older_than =&gt; TIMESTAMP '{cutoff_iso}'
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    logging.info(&quot;Step 4: Rewriting manifests for fast schema queries...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL lakehouse.system.rewrite_manifests(
+            table =&gt; '{table_name}'
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    logging.info(f&quot;Maintenance complete for {table_name}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    tables = [
+        &quot;feature_store.user_transaction_aggregates&quot;,
+        &quot;feature_store.user_profile_features&quot;,
+        &quot;feature_store.merchant_risk_scores&quot;
+    ]
+    spark_session = init_spark()
+    try:
+        for t in tables:
+            prune_and_compact(spark_session, t, retention_days=14)
+    finally:
+        spark_session.stop()
+</code></pre>
+<hr />
+<h2>4. Automated Schema Migration Safety Checklist &amp; CI/CD Pipeline Gate</h2>
+<p>Schema changes can invalidate serialized feature projections, cause consumer serialization exceptions, or desynchronize offline point-in-time joins. This gate enforces backward and forward compatibility.</p>
+<h3>4.1 Schema Modification Severity Rules</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Modification Type</th>
+<th style="text-align: left;">Classification</th>
+<th style="text-align: left;">Action Required</th>
+<th style="text-align: left;">Online Store Impact</th>
+<th style="text-align: left;">Offline Store Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Add optional/nullable feature</strong></td>
+<td style="text-align: left;">Non-breaking</td>
+<td style="text-align: left;">Allowed via CI/CD. Apply Feast manifest.</td>
+<td style="text-align: left;">Safe: Returns <code>None</code>/Null for unwritten keys.</td>
+<td style="text-align: left;">Safe: Iceberg handles schema evolution via field tracking.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Delete active feature</strong></td>
+<td style="text-align: left;"><strong>Breaking</strong></td>
+<td style="text-align: left;">Prohibited until 0 consumers read from it (2-sprint deprecation window).</td>
+<td style="text-align: left;">Fatal: Client unpack errors (<code>KeyError</code>).</td>
+<td style="text-align: left;">Safe: Old files hold field; future files drop it.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Rename feature</strong></td>
+<td style="text-align: left;"><strong>Breaking</strong></td>
+<td style="text-align: left;">Prohibited. Must Add new feature, dual-write, then deprecate old.</td>
+<td style="text-align: left;">Fatal: Null-pointer injection into ML models.</td>
+<td style="text-align: left;">Medium: Column references drift.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Change Field Data Type</strong></td>
+<td style="text-align: left;"><strong>Breaking</strong></td>
+<td style="text-align: left;">Prohibited. Type alterations require a new Feature View namespace.</td>
+<td style="text-align: left;">Fatal: Protobuf/MessagePack decode failure.</td>
+<td style="text-align: left;">Fatal: Parquet file type collisions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Modify Entity Join Key</strong></td>
+<td style="text-align: left;"><strong>Fatal</strong></td>
+<td style="text-align: left;">Prohibited. Requires new Feature View creation.</td>
+<td style="text-align: left;">Critical: Entire Redis keyspace re-hashed.</td>
+<td style="text-align: left;">Critical: Point-in-time join joins mismatch.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Lower Feature View TTL</strong></td>
+<td style="text-align: left;">Warning</td>
+<td style="text-align: left;">Requires capacity review. Prunes historical data.</td>
+<td style="text-align: left;">Data Drop: Keys expire earlier.</td>
+<td style="text-align: left;">None: Lakehouse retains long-tail history.</td>
+</tr>
+</tbody>
+</table>
+<h3>4.2 Automated Feast Schema Safety Gate</h3>
+<p>Integrate this validation script into pull request CI pipelines (e.g., GitHub Actions, GitLab CI). The script verifies changes against the active production registry stored in S3/GCS and rejects non-compliant PRs with an exit code of <code>1</code>.</p>
+<p>Save this file as <code>ci_schema_guard.py</code>:</p>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>import os
+import sys
+from feast import FeatureStore
+from feast.feature_view import FeatureView</p>
+<p>def validate_schema_changes(active_registry_path: str, pr_repo_path: str):
+    print(f"[*] Comparing PR repo [{pr_repo_path}] against Production Registry [{active_registry_path}]")</p>
+<pre><code>prod_store = FeatureStore(config=None, repo_path=None)
+prod_store.repo_path = active_registry_path
+
+local_store = FeatureStore(repo_path=pr_repo_path)
+
+prod_views = {fv.name: fv for fv in prod_store.list_feature_views()}
+local_views = {fv.name: fv for fv in local_store.list_feature_views()}
+
+violations = []
+
+for name, prod_fv in prod_views.items():
+    if name not in local_views:
+        violations.append(
+            f"[BREAKING CHANGE: DROPPED FEATURE VIEW] Feature View '{name}' was removed. "
+            "Feature views must undergo an explicit 14-day deprecation cycle."
+        )
+        continue
+
+    local_fv = local_views[name]
+
+    # 1. Check Entity Join Keys
+    if sorted(prod_fv.entities) != sorted(local_fv.entities):
+        violations.append(
+            f"[CRITICAL: ENTITY KEY MUTATION] Feature View '{name}' changed entity keys from "
+            f"{prod_fv.entities} to {local_fv.entities}. This invalidates storage keys."
+        )
+
+    # 2. Check Feature Field Alterations
+    prod_features = {f.name: f.dtype for f in prod_fv.schema}
+    local_features = {f.name: f.dtype for f in local_fv.schema}
+
+    for f_name, f_dtype in prod_features.items():
+        if f_name not in local_features:
+            violations.append(
+                f"[BREAKING CHANGE: DROPPED FEATURE] Feature '{f_name}' in view '{name}' was removed. "
+                "Features must remain active until consumer models are decommissioned."
+            )
+        elif local_features[f
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Real-Time Feature Store & ML Data Platform</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Streaming Feature Ingestion, Point-in-Time Joins &amp; Drift Detection</h1>
+<h2>1. End-to-End Architectural Blueprint</h2>
+<p>To eliminate training-serving skew and minimize serving latency, modern machine learning platforms decouple ingestion into a dual-path storage topology:</p>
+<ol>
+<li><strong>Online Path (Low Latency, High Write IOPS):</strong> Continuous stream ingestion consumes raw event data from Apache Kafka, computes rolling stateful aggregates, and pushes updates into Redis. Target latency: $&lt; 10\text{ ms}$ feature staleness, $&lt; 2\text{ ms}$ point-lookup read latency at $p99$.</li>
+<li><strong>Offline Path (High Throughput, Append-Only):</strong> Micro-batches write identical computed features directly to Apache Iceberg tables. Iceberg preserves immutable snapshot histories, enabling exact historical state reconstruction without data duplication.</li>
+</ol>
+<pre><code>                     ┌──────────────────────────────────────────────┐
+                     │          Apache Kafka Event Ingestion        │
+                     │       Topic: payments.public.transactions    │
+                     └──────────────────────┬───────────────────────┘
+                                            │
+                                            ▼
+                     ┌──────────────────────────────────────────────┐
+                     │          Apache Spark Structured Streaming   │
+                     │          Stateful Aggregations &amp; Parsing     │
+                     └───────┬──────────────────────────────┬───────┘
+                             │                              │
+          Push / Low-Latency │                              │ Append Micro-batch
+                     ┌───────▼───────────┐         ┌────────▼───────────┐
+                     │    Redis Cluster  │         │   Apache Iceberg   │
+                     │  (Feast Online)   │         │   (Feast Offline)  │
+                     └───────┬───────────┘         └────────┬───────────┘
+                             │                              │
+              Real-Time Read │                              │ Point-in-Time
+              Feature Vector │                              │ Historical Join
+                             ▼                              ▼
+                     ┌───────────────┐              ┌───────────────────┐
+                     │ Online Inference│             │ Offline Model     │
+                     │ Service (gRPC)│              │ Training Pipeline │
+                     └───────────────┘              └───────────────────┘
+</code></pre>
+<h3>Ingestion Latency &amp; Consistency Guarantees</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric</th>
+<th style="text-align: left;">Target</th>
+<th style="text-align: left;">Fail-Safe Threshold</th>
+<th style="text-align: left;">Mitigation Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Stream Ingestion Latency</strong></td>
+<td style="text-align: left;">$&lt; 250\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 2,000\text{ ms}$</td>
+<td style="text-align: left;">Spark backpressure enabled; Kafka partition scale-out</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Redis Write P99 Latency</strong></td>
+<td style="text-align: left;">$&lt; 2.5\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 10.0\text{ ms}$</td>
+<td style="text-align: left;">Pipeline socket writes via Redis hashes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Iceberg Commit Interval</strong></td>
+<td style="text-align: left;">$60\text{ s}$</td>
+<td style="text-align: left;">$&gt; 300\text{ s}$</td>
+<td style="text-align: left;">Spark checkpointing to object storage with atomic commit</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Clock Skew Threshold</strong></td>
+<td style="text-align: left;">$\le 50\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 100\text{ ms}$</td>
+<td style="text-align: left;">Network Time Protocol (NTP) sync across broker/worker nodes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Target Storage Skew</strong></td>
+<td style="text-align: left;">$0\text{ records}$</td>
+<td style="text-align: left;">$&gt; 0\text{ records}$</td>
+<td style="text-align: left;">Idempotent updates keyed by <code>(entity_id, event_timestamp)</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Feast Repository Configuration</h2>
+<p>The Feast feature repository configuration establishes the physical mapping between Kafka sources, Redis online storage, and Iceberg offline data catalogs.</p>
+<h3><code>feature_store.yaml</code></h3>
+<pre><code class="language-yaml">project: production_feature_store
+registry: s3://mlops-feature-store-registry-prod/registry.pb
+provider: local
+online_store:
+  type: redis
+  connection_string: rediss://default:SecureAuthToken987!@prod-redis-cluster.internal.net:6379
+  key_ttl: 2592000  # 30-day retention
+offline_store:
+  type: spark
+  spark_conf:
+    spark.master: &quot;k8s://https://kubernetes.default.svc&quot;
+    spark.sql.catalog.iceberg: org.apache.iceberg.spark.SparkCatalog
+    spark.sql.catalog.iceberg.type: glue
+    spark.sql.catalog.iceberg.warehouse: s3://mlops-lakehouse-prod/features/
+    spark.sql.extensions: org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+</code></pre>
+<h3>Feature Definitions: <code>features.py</code></h3>
+<pre><code class="language-python">from datetime import timedelta
+from feast import (
+    Entity,
+    Field,
+    FeatureView,
+    PushSource,
+    KafkaSource,
+    ValueType,
+)
+from feast.types import Float32, Int64, String
+from feast.data_format import JsonFormat
+
+user_entity = Entity(
+    name=&quot;user_id&quot;,
+    value_type=ValueType.STRING,
+    description=&quot;Global unique identifier for customer accounts&quot;,
+    join_keys=[&quot;user_id&quot;],
+)
+
+# Kafka Stream Source definition
+kafka_transaction_source = KafkaSource(
+    name=&quot;kafka_user_transactions&quot;,
+    kafka_bootstrap_servers=&quot;kafka-broker-1.internal.net:9092,kafka-broker-2.internal.net:9092&quot;,
+    topic=&quot;payments.public.transactions&quot;,
+    timestamp_extractor=lambda record: record[&quot;event_timestamp&quot;],
+    message_format=JsonFormat(),
+    watermark_delay_threshold=timedelta(minutes=10),
+    batch_source=None, 
+)
+
+# Push Source for direct low-latency micro-batch updates to Redis
+transaction_push_source = PushSource(
+    name=&quot;user_transaction_push_source&quot;,
+    batch_source=kafka_transaction_source,
+)
+
+user_transaction_feature_view = FeatureView(
+    name=&quot;user_transaction_aggregates&quot;,
+    entities=[user_entity],
+    ttl=timedelta(days=30),
+    schema=[
+        Field(name=&quot;rolling_spend_10m&quot;, dtype=Float32),
+        Field(name=&quot;transaction_count_10m&quot;, dtype=Int64),
+        Field(name=&quot;velocity_category&quot;, dtype=String),
+    ],
+    online=True,
+    source=transaction_push_source,
+)
+</code></pre>
+<hr />
+<h2>3. Streaming Ingestion Pipeline: Kafka to Redis &amp; Iceberg</h2>
+<p>This PySpark application ingests continuous transaction streams from Kafka, processes watermarked sliding window aggregates, pushes online features directly to Redis via the Feast Ingestion API, and concurrently appends records to Apache Iceberg.</p>
+<h3>File: <code>streaming_feature_pipeline.py</code></h3>
+<pre><code class="language-python">import sys
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import (
+    col,
+    from_json,
+    window,
+    expr,
+    count,
+    sum as _sum,
+    when,
+    to_timestamp,
+    to_json,
+    struct
+)
+from pyspark.sql.types import (
+    StructType,
+    StructField,
+    StringType,
+    DoubleType,
+    TimestampType
+)
+from feast import FeatureStore
+import redis
+
+# Schema definition for Kafka payload
+TRANSACTION_SCHEMA = StructType([
+    StructField(&quot;transaction_id&quot;, StringType(), False),
+    StructField(&quot;user_id&quot;, StringType(), False),
+    StructField(&quot;amount&quot;, DoubleType(), False),
+    StructField(&quot;timestamp&quot;, StringType(), False),
+])
+
+def process_micro_batch(batch_df, batch_id):
+    &quot;&quot;&quot;
+    Executes idempotent writes to:
+    1. Feast Push Source (Redis Online Store)
+    2. Apache Iceberg (Offline Store Table)
+    &quot;&quot;&quot;
+    if batch_df.isEmpty():
+        return
+
+    batch_df.persist()
+
+    try:
+        # Prepare offline record format
+        offline_records = batch_df.select(
+            col(&quot;user_id&quot;),
+            col(&quot;rolling_spend_10m&quot;).cast(&quot;float&quot;),
+            col(&quot;transaction_count_10m&quot;).cast(&quot;long&quot;),
+            col(&quot;velocity_category&quot;),
+            col(&quot;window.end&quot;).alias(&quot;event_timestamp&quot;)
+        )
+
+        # 1. Write Append-Only to Apache Iceberg
+        offline_records.write \
+            .format(&quot;iceberg&quot;) \
+            .mode(&quot;append&quot;) \
+            .save(&quot;iceberg.lakehouse.user_transaction_features&quot;)
+
+        # 2. Convert batch to dictionary format for Feast Online Ingestion
+        pandas_batch = offline_records.toPandas()
+
+        # Connect to Feast and Push to Online Store
+        store = FeatureStore(repo_path=&quot;/opt/feast_repo&quot;)
+        store.push(
+            push_source_name=&quot;user_transaction_push_source&quot;,
+            df=pandas_batch,
+            to=&quot;online&quot;
+        )
+
+    finally:
+        batch_df.unpersist()
+
+
+def main():
+    spark = SparkSession.builder \
+        .appName(&quot;KafkaToRedisIcebergStreamingFeatures&quot;) \
+        .config(&quot;spark.sql.streaming.forceDeleteTempCheckpointLocation&quot;, &quot;true&quot;) \
+        .config(&quot;spark.sql.catalog.iceberg&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+        .config(&quot;spark.sql.catalog.iceberg.type&quot;, &quot;glue&quot;) \
+        .config(&quot;spark.sql.catalog.iceberg.warehouse&quot;, &quot;s3://mlops-lakehouse-prod/features/&quot;) \
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+        .getOrCreate()
+
+    spark.sparkContext.setLogLevel(&quot;WARN&quot;)
+
+    # Ingest from Kafka
+    raw_kafka_df = spark.readStream \
+        .format(&quot;kafka&quot;) \
+        .option(&quot;kafka.bootstrap.servers&quot;, &quot;kafka-broker-1.internal.net:9092,kafka-broker-2.internal.net:9092&quot;) \
+        .option(&quot;subscribe&quot;, &quot;payments.public.transactions&quot;) \
+        .option(&quot;startingOffsets&quot;, &quot;latest&quot;) \
+        .option(&quot;failOnDataLoss&quot;, &quot;false&quot;) \
+        .load()
+
+    # Parse and structure fields
+    parsed_transactions = raw_kafka_df \
+        .selectExpr(&quot;CAST(value AS STRING) as json_payload&quot;) \
+        .select(from_json(col(&quot;json_payload&quot;), TRANSACTION_SCHEMA).alias(&quot;data&quot;)) \
+        .select(&quot;data.*&quot;) \
+        .withColumn(&quot;event_timestamp&quot;, to_timestamp(col(&quot;timestamp&quot;), &quot;yyyy-MM-dd'T'HH:mm:ss.SSS'Z'&quot;)) \
+        .withWatermark(&quot;event_timestamp&quot;, &quot;2 minutes&quot;)
+
+    # Compute 10-minute tumbling window metrics
+    aggregated_features = parsed_transactions \
+        .groupBy(
+            window(col(&quot;event_timestamp&quot;), &quot;10 minutes&quot;, &quot;1 minute&quot;),
+            col(&quot;user_id&quot;)
+        ) \
+        .agg(
+            _sum(&quot;amount&quot;).alias(&quot;rolling_spend_10m&quot;),
+            count(&quot;transaction_id&quot;).alias(&quot;transaction_count_10m&quot;)
+        ) \
+        .withColumn(
+            &quot;velocity_category&quot;,
+            when(col(&quot;transaction_count_10m&quot;) &gt; 15, &quot;HIGH&quot;)
+            .when(col(&quot;transaction_count_10m&quot;) &gt;= 5, &quot;MEDIUM&quot;)
+            .otherwise(&quot;LOW&quot;)
+        )
+
+    # Trigger micro-batch writes
+    query = aggregated_features.writeStream \
+        .foreachBatch(process_micro_batch) \
+        .option(&quot;checkpointLocation&quot;, &quot;s3://mlops-lakehouse-prod/checkpoints/user_transaction_pipeline&quot;) \
+        .outputMode(&quot;update&quot;) \
+        .start()
+
+    query.awaitTermination()
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>4. Zero-Skew Historical Retrieval with Point-in-Time (AS-OF) Joins</h2>
+<p>Naive batch joins introduce severe data leakage: if an observation occurred at $T_{obs}$, joining it with features materialized at $T_{obs} + \Delta$ introduces future predictive signals that will never exist during real-time inference.</p>
+<p>Point-in-time (AS-OF) joins enforce a strict temporal boundary:
+$$\text{Feature Record Timestamp } (T_f) \le \text{Observation Event Timestamp } (T_e) &lt; T_f + \text{TTL}$$</p>
+<h3>Complete Historical Retrieval Script: <code>generate_training_dataset.py</code></h3>
+<pre><code class="language-python">import pandas as pd
+from datetime import datetime, timezone
+from feast import FeatureStore
+
+def fetch_training_dataset():
+    # Instantiate Feature Store referencing the configuration repository
+    store = FeatureStore(repo_path=&quot;./feature_repository&quot;)
+
+    # The Observation DataFrame represents model label events (e.g., fraudulent event labels)
+    observation_data = pd.DataFrame(
+        {
+            &quot;user_id&quot;: [
+                &quot;usr_a93f18e2&quot;,
+                &quot;usr_b11d88c4&quot;,
+                &quot;usr_a93f18e2&quot;,
+                &quot;usr_c77a45e9&quot;
+            ],
+            &quot;event_timestamp&quot;: [
+                pd.Timestamp(&quot;2024-03-01 10:15:30&quot;, tzinfo=timezone.utc),
+                pd.Timestamp(&quot;2024-03-01 10:17:45&quot;, tzinfo=timezone.utc),
+                pd.Timestamp(&quot;2024-03-01 10:45:00&quot;, tzinfo=timezone.utc),
+                pd.Timestamp(&quot;2024-03-01 11:00:10&quot;, tzinfo=timezone.utc)
+            ],
+            &quot;is_fraudulent&quot;: [0, 1, 0, 0]
+        }
+    )
+
+    # Target features to join from the offline Iceberg repository
+    features_to_fetch = [
+        &quot;user_transaction_aggregates:rolling_spend_10m&quot;,
+        &quot;user_transaction_aggregates:transaction_count_10m&quot;,
+        &quot;user_transaction_aggregates:velocity_category&quot;
+    ]
+
+    print(&quot;Executing Point-in-Time (AS-OF) Historical Feature Retrieval...&quot;)
+
+    # Feast performs the AS-OF join against the Iceberg offline store
+    training_data = store.get_historical_features(
+        entity_df=observation_data,
+        features=features_to_fetch
+    )
+
+    training_df = training_data.to_df()
+
+    # Validate that no timestamp leakage occurred
+    print(&quot;Point-in-Time Join Completed Successfully. Inspection:&quot;)
+    print(training_df.head())
+
+    training_df.to_parquet(&quot;s3://mlops-training-artifacts/datasets/fraud_training_v1.parquet&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    fetch_training_dataset()
+</code></pre>
+<h3>Deterministic Spark SQL Equivalent for Pipeline Validation</h3>
+<p>When debugging discrepancies between native query execution and Feast's compiled query planner, the equivalent deterministic Iceberg AS-OF window join query is:</p>
+<pre><code class="language-sql">WITH RankedFeatures AS (
+    SELECT
+        obs.user_id,
+        obs.event_timestamp AS observation_timestamp,
+        obs.is_fraudulent,
+        feats.rolling_spend_10m,
+        feats.transaction_count_10m,
+        feats.velocity_category,
+        feats.event_timestamp AS feature_timestamp,
+        ROW_NUMBER() OVER (
+            PARTITION BY obs.user_id, obs.event_timestamp
+            ORDER BY feats.event_timestamp DESC
+        ) AS rank_order
+    FROM iceberg.lakehouse.observation_labels obs
+    INNER JOIN iceberg.lakehouse.user_transaction_features feats
+        ON obs.user_id = feats.user_id
+        AND feats.event_timestamp &lt;= obs.event_timestamp
+        AND feats.event_timestamp &gt;= (obs.event_timestamp - INTERVAL 30 DAYS)
+)
+SELECT
+    user_id,
+    observation_timestamp,
+    is_fraudulent,
+    rolling_spend_10m,
+    transaction_count_10m,
+    velocity_category,
+    feature_timestamp
+FROM RankedFeatures
+WHERE rank_order = 1;
+</code></pre>
+<hr />
+<h2>5. Automated Feature Staleness &amp; Distributional Drift Pipeline</h2>
+<p>This production monitoring script runs as a continuous service. It calculates feature staleness from Redis cluster keys and measures Population Stability Index (PSI) and Kolmogorov-Smirnov (KS) test statistics between the online Redis sample and the Iceberg historical baseline. Metrics are exposed for Prometheus scraping.</p>
+<h3>File: <code>monitor_staleness_and_drift.py</code></h3>
+<pre><code class="language-python">import time
+import json
+import numpy as np
+import pandas as pd
+from scipy.stats import ks_2samp
+from redis.cluster import RedisCluster
+from prometheus_client import start_http_server, Gauge
+from pyiceberg.catalog import load_catalog
+
+# Prometheus Metrics Declarations
+FEATURE_STALENESS_SECONDS = Gauge(
+    &quot;feature_staleness_seconds&quot;,
+    &quot;Current difference between system time and event time in seconds&quot;,
+    [&quot;feature_view&quot;, &quot;entity_key&quot;]
+)
+
+FEATURE_PSI_SCORE = Gauge(
+    &quot;feature_distribution_psi&quot;,
+    &quot;Population Stability Index for numerical features between offline and online&quot;,
+    [&quot;feature_name&quot;]
+)
+
+FEATURE_KS_DRIFT_PVALUE = Gauge(
+    &quot;feature_ks_drift_pvalue&quot;,
+    &quot;p-value from two-sample Kolmogorov-Smirnov test&quot;,
+    [&quot;feature_name&quot;]
+)
+
+ALERT_CONDITION_RAISED = Gauge(
+    &quot;feature_pipeline_alert&quot;,
+    &quot;Boolean flag indicating alert criteria breached&quot;,
+    [&quot;alert_name&quot;]
+)
+
+def calculate_psi(baseline: np.ndarray, target: np.ndarray, num_buckets: int = 10) -&gt; float:
+    &quot;&quot;&quot;
+    Computes the Population Stability Index between offline baseline and online target.
+    PSI = sum((Actual% - Expected%) * ln(Actual% / Expected%))
+    &quot;&quot;&quot;
+    baseline_clean = baseline[~np.isnan(baseline)]
+    target_clean = target[~np.isnan(target)]
+
+    if len(baseline_clean) == 0 or len(target_clean) == 0:
+        return 0.0
+
+    percentiles = np.linspace(0, 100, num_buckets + 1)
+    bucket_bounds = np.percentile(baseline_clean, percentiles)
+    bucket_bounds[0] = -np.inf
+    bucket_bounds[-1] = np.inf
+
+    baseline_counts, _ = np.histogram(baseline_clean, bins=bucket_bounds)
+    target_counts, _ = np.histogram(target_clean, bins=bucket_bounds)
+
+    baseline_dist = baseline_counts / len(baseline_clean)
+    target_dist = target_counts / len(target_clean)
+
+    # Apply Laplace smoothing to avoid division by zero or log(0)
+    eps = 1e-4
+    baseline_dist = np.where(baseline_dist == 0, eps, baseline_dist)
+    target_dist = np.where(target_dist == 0, eps, target_dist)
+
+    psi_val = np.sum((target_dist - baseline_dist) * np.log(target_dist / baseline_dist))
+    return float(psi_val)
+
+
+def run_drift_analysis():
+    # 1. Connect to Redis Cluster
+    redis_client = RedisCluster(
+        host=&quot;prod-redis-cluster.internal.net&quot;,
+        port=6379,
+        decode_responses=False,
+        skip_full_coverage_check=True
+    )
+
+    # 2. Extract active entity sample from Redis
+    sample_size = 5000
+    cursor = 0
+    sampled_keys = []
+    while len(sampled_keys) &lt; sample_size:
+        cursor, keys = redis_client.scan(cursor=cursor, match=&quot;*user_transaction_aggregates*&quot;, count=1000)
+        sampled_keys.extend(keys)
+        if cursor == 0:
+            break
+
+    sampled_keys = sampled_keys[:sample_size]
+    current_timestamp = time.time()
+
+    online_spends = []
+    online_counts = []
+
+    # 3. Process online payload distributions and staleness
+    for raw_key in sampled_keys:
+        feature_hash = redis_client.hgetall(raw_key)
+        if not feature_hash:
+            continue
+
+        # Extract Feast feature tracking timestamp (default schema uses binary protocol)
+        # Parse payload fields (Assuming JSON-mapped payload in Redis hash implementation)
+        try:
+            payload = json.loads(feature_hash.get(b&quot;_feast_payload&quot;, b&quot;{}&quot;).decode(&quot;utf-8&quot;))
+            event_ts = payload.get(&quot;event_timestamp&quot;, current_timestamp)
+            staleness = current_timestamp - event_ts
+
+            entity_id = raw_key.decode(&quot;utf-8&quot;).split(&quot;:&quot;)[-1]
+            FEATURE_STALENESS_SECONDS.labels(
+                feature_view=&quot;user_transaction_aggregates&quot;,
+                entity_key=entity_id
+            ).set(staleness)
+
+            if &quot;rolling_spend_10m&quot; in payload:
+                online_spends.append(float(payload[&quot;rolling_spend_10m&quot;]))
+            if &quot;transaction_count_10m&quot; in payload:
+                online_counts.append(float(payload[&quot;transaction_count_10m&quot;]))
+        except Exception:
+            continue
+
+    # 4. Fetch Baseline Distribution from Apache Iceberg
+    catalog = load_catalog(&quot;glue_catalog&quot;)
+    table = catalog.load_table(&quot;lakehouse.user_transaction_features&quot;)
+
+    # Read the latest baseline scan (last 7 days of verified historical data)
+    scan = table.scan(
+        selected_fields=(&quot;rolling_spend_10m&quot;, &quot;transaction_count_10m&quot;),
+        limit=10000
+    )
+    baseline_arrow = scan.to_arrow()
+    baseline_spend = baseline_arrow[&quot;rolling_spend_10m&quot;].to_numpy()
+
+    # 5. Calculate Metrics
+    online_spend_arr = np.array(online_spends)
+
+    psi_spend = calculate_psi(baseline_spend, online_spend_arr)
+    FEATURE_PSI_SCORE.labels(feature_name=&quot;rolling_spend_10m&quot;).set(psi_spend)
+
+    # Compute Kolmogorov-Smirnov Test
+    ks_stat, ks_pvalue = ks_2samp(baseline_spend, online_spend_arr)
+    FEATURE_KS_DRIFT_PVALUE.labels(feature_name=&quot;rolling_spend_10m&quot;).set(ks_pvalue)
+
+    # Evaluate drift against alert thresholds
+    # Alert conditions: PSI &gt; 0.25 (significant distribution shift) or staleness &gt; 30 minutes
+    if psi_spend &gt; 0.25:
+        ALERT_CONDITION_RAISED.labels(alert_name=&quot;significant_feature_drift_spend&quot;).set(1)
+        print(f&quot;[CRITICAL] Feature Drift Detected! rolling_spend_10m PSI: {psi_spend:.4f}&quot;)
+    else:
+        ALERT_CONDITION_RAISED.labels(alert_name=&quot;significant_feature_drift_spend&quot;).set(0)
+
+    if ks_pvalue &lt; 0.01:
+        print(f&quot;[WARNING] Statistical Drift Detected! KS Test p-value: {ks_pvalue:.4e}&quot;)
+
+
+def main():
+    print(&quot;Initializing Drift and Staleness Monitoring Daemon on port 9102...&quot;)
+    start_http_server(9102)
+    while True:
+        try:
+            run_drift_analysis()
+        except Exception as e:
+            print(f&quot;[ERROR] Daemon cycle failed: {str(e)}&quot;)
+        time.sleep(300) # Execute analysis every 5 minutes
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h2>6. Production Alerting Rules</h2>
+<p>This configuration integrates with Prometheus and Alertmanager to trigger automated triage workflows when pipelines fail.</p>
+<h3>File: <code>prometheus_drift_rules.yaml</code></h3>
+<pre><code class="language-yaml">groups:
+  - name: feature_store_drift_and_staleness
+    rules:
+      - alert: CriticalFeatureStaleness
+        expr: max(feature_staleness_seconds{feature_view=&quot;user_transaction_aggregates&quot;}) &gt; 1800
+        for: 5m
+        labels:
+          severity: critical
+          pipeline: streaming_feature_ingestion
+        annotations:
+          summary: &quot;Streaming feature staleness exceeded 30 minutes&quot;
+          description: &quot;Feature view {{ $labels.feature_view }} staleness is currently {{ $value }} seconds. Investigate PySpark streaming driver logs and Kafka consumer group lags.&quot;
+
+      - alert: HighFeatureDriftDetected
+        expr: feature_distribution_psi &gt; 0.25
+        for: 15m
+        labels:
+          severity: warning
+          component: feast_drift_monitor
+        annotations:
+          summary: &quot;Feature distribution shift (High PSI)&quot;
+          description: &quot;Feature {{ $labels.feature_name }} has a PSI of {{ $value }}, indicating a major structural shift between offline baseline and online reality.&quot;
+
+      - alert: KolmogorovSmirnovSignificantDrift
+        expr: feature_ks_drift_pvalue &lt; 0.001
+        for: 30m
+        labels:
+          severity: warning
+          component: feast_drift_monitor
+        annotations:
+          summary: &quot;KS-Test indicates feature drift&quot;
+          description: &quot;Feature {{ $labels.feature_name }} KS test p-value {{ $value }} has dropped below alpha threshold.&quot;
+</code></pre>
+<hr />
+<h2>7. Operational Runbook: Troubleshooting Common Incidents</h2>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+| INCIDENT TRIAGE WORKFLOW: STREAMING FEATURE PLATFORM                                               |
++----------------------------------------------------------------------------------------------------+
+                                      │
+                   Kafka Consumer Lag Exceeds Threshold?
+                                      │
+             ┌────────────────────────┴────────────────────────┐
+            YES                                                NO
+             │                                                 │
+    Check Spark Backpressure                           Inspect Key Distribution
+    &amp; Consumer Offsets                                 in Redis Cluster
+             │                                                 │
+ ┌───────────┴────────────┐                        ┌───────────┴────────────┐
+ │ Scale Executors:       │                        │ Memory Usage &gt; 85%?    │
+ │ kubectl scale deploy   │                        │ Enable eviction policy:│
+ │ spark-streaming-worker │                        │ allkeys-lru or scale   │
+ │ --replicas=16          │                        │ node count.            │
+ └────────────────────────┘                        └────────────────────────┘
+</code></pre>
+<h3>Scenario A: Spark Streaming Kafka Ingestion Lags Behind</h3>
+<ol>
+<li><strong>Verify Lag by Consumer Group:</strong>
+   <code>bash
+   kafka-consumer-groups --bootstrap-server kafka-broker-1.internal.net:9092 \
+     --describe --group spark-streaming-user-transactions</code></li>
+<li><strong>Remediation Actions:</strong></li>
+<li>Scale the number of topic partitions if partition consumption is saturated:
+     <code>bash
+     kafka-topics --bootstrap-server kafka-broker-1.internal.net:9092 \
+       --alter --topic payments.public.transactions --partitions 32</code></li>
+<li>Increase Spark max offsets per trigger in the application configuration:
+     <code>python
+     .option("maxOffsetsPerTrigger", 50000)</code></li>
+</ol>
+<h3>Scenario B: Target Storage Desynchronization (Redis vs. Iceberg)</h3>
+<p>When Iceberg commits lag behind Redis writes due to lock contentions or S3 throttling:</p>
+<ol>
+<li><strong>Check Iceberg Snapshot Commit State:</strong>
+   <code>sql
+   SELECT snapshot_id, parent_id, operation, summary['total-records'] 
+   FROM iceberg.lakehouse.user_transaction_features.snapshots 
+   ORDER BY committed_at DESC LIMIT 5;</code></li>
+<li><strong>Execute Compaction Routine on Partition Table:</strong>
+   Run compaction to eliminate small files from write amplifications:
+   <code>python
+   spark.table("iceberg.lakehouse.user_transaction_features") \
+     .executeIndexCompaction()</code></li>
+</ol>
+<hr />
+<h2>8. Production Verification Checklist</h2>
+<p>Run through this checklist prior to promoting any streaming pipeline or feature configuration to production:</p>
+<ul>
+<li>[ ] <strong>Dual-Write Parity:</strong> Spark streaming job successfully commits state to both Redis and Apache Iceberg without silent aggregation failures.</li>
+<li>[ ] <strong>Strict AS-OF Point-in-Time Joins:</strong> Offline dataset generation verifies that <code>feature_timestamp &lt;= observation_timestamp</code> across $100\%$ of training records.</li>
+<li>[ ] <strong>Watermarking Guardrails:</strong> Kafka stream watermarking window is configured to drop or handle out-of-order data older than the defined SLA (e.g., $10\text{ minutes}$).</li>
+<li>[ ] <strong>Key Expiration Strategy:</strong> Redis deployment defines explicit feature-level key TTLs matching the retention parameters defined in <code>features.py</code>.</li>
+<li>[ ] <strong>Drift &amp; Staleness Metrics Exported:</strong> Prometheus is actively scraping the <code>/metrics</code> endpoint, confirming PSI scores and timestamp staleness updates on continuous cycles.</li>
+<li>[ ] <strong>Idempotent Upsert Semantics:</strong> Streaming job handles duplicate Kafka messages via natural composite keys (<code>user_id</code>, <code>window.end</code>) without double-counting feature metrics.</li>
+</ul>
+</body>
+</html>

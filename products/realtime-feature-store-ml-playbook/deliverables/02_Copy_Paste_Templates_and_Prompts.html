@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Real-Time Feature Store & ML Data Platform</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Feast Definitions, Schema Registry &amp; IaC Blueprints</h1>
+<p>This deliverable provides ready-to-run configurations, infrastructure-as-code manifests, and automated prompt workflows for deploying a real-time feature platform. The stack integrates <strong>Feast</strong>, <strong>Redis Cluster</strong> (as the low-latency online store), and <strong>Apache Iceberg</strong> (as the offline historical store with point-in-time correctness).</p>
+<hr />
+<h2>1. Production Feast Architecture Configuration</h2>
+<h3>1.1 Complete <code>feature_store.yaml</code></h3>
+<p>This configuration connects a high-throughput Redis Cluster online store to an Apache Iceberg lakehouse catalog managed via an S3-compatible object store (AWS S3 or MinIO) and Iceberg REST Catalog.</p>
+<pre><code class="language-yaml">project: fraud_detection_platform
+registry: data/registry.db
+provider: local
+online_store:
+  type: redis
+  connection_string: redis-node-01.internal.net:6379,redis-node-02.internal.net:6379,redis-node-03.internal.net:6379
+  key_ttl: 2592000 # 30 days retention
+  connection_timeout: 50 # milliseconds
+  max_connections: 500
+  ssl: false
+offline_store:
+  type: iceberg
+  catalog_type: rest
+  catalog_url: http://iceberg-catalog.internal.net:8181
+  warehouse: s3a://lakehouse-warehouse/iceberg/
+  s3_endpoint: http://minio.internal.net:9000
+  s3_access_key_id: minioadmin
+  s3_secret_access_key: miniopassword123
+  s3_path_style_access: true
+flags:
+  alpha_features: false
+</code></pre>
+<hr />
+<h3>1.2 Enterprise Feature Definitions (<code>features.py</code>)</h3>
+<p>This file implements an enterprise fraud detection domain containing:
+- <strong>Entities</strong>: User and Merchant.
+- <strong>Batch Sources</strong>: Direct Apache Iceberg tables.
+- <strong>Push Sources</strong>: Stream-ingested real-time transaction events.
+- <strong>Standard Feature Views</strong>: Ingesting batch features with predefined TTLs.
+- <strong>Push Feature Views</strong>: Real-time sliding window features pushed from Kafka/Flink.
+- <strong>On-Demand Feature Views (ODFV)</strong>: In-memory transformation for calculating interaction risk scores dynamically at request time.</p>
+<pre><code class="language-python">from datetime import timedelta
+from feast import (
+    Entity,
+    Field,
+    FeatureView,
+    PushFeatureView,
+    PushMode,
+    ValueType,
+    BatchSource,
+)
+from feast.types import Float32, Int64, String
+from feast.on_demand_feature_view import on_demand_feature_view
+from feast.infra.offline_stores.contrib.iceberg_offline_store.iceberg_source import (
+    IcebergSource,
+)
+import pandas as pd
+
+# ==========================================
+# 1. ENTITY DEFINITIONS
+# ==========================================
+user_entity = Entity(
+    name=&quot;user_id&quot;,
+    value_type=ValueType.INT64,
+    description=&quot;Global unique customer account identifier&quot;,
+    join_keys=[&quot;user_id&quot;],
+)
+
+merchant_entity = Entity(
+    name=&quot;merchant_id&quot;,
+    value_type=ValueType.STRING,
+    description=&quot;Unique merchant processor identifier&quot;,
+    join_keys=[&quot;merchant_id&quot;],
+)
+
+# ==========================================
+# 2. OFFLINE DATA SOURCES (APACHE ICEBERG)
+# ==========================================
+user_profile_iceberg_source = IcebergSource(
+    name=&quot;user_profile_iceberg_source&quot;,
+    table=&quot;lakehouse.fraud.user_historical_profiles&quot;,
+    timestamp_field=&quot;event_timestamp&quot;,
+    created_timestamp_column=&quot;created_timestamp&quot;,
+    date_partition_column=&quot;event_date&quot;,
+    catalog_name=&quot;rest&quot;,
+)
+
+merchant_risk_iceberg_source = IcebergSource(
+    name=&quot;merchant_risk_iceberg_source&quot;,
+    table=&quot;lakehouse.fraud.merchant_daily_metrics&quot;,
+    timestamp_field=&quot;event_timestamp&quot;,
+    created_timestamp_column=&quot;created_timestamp&quot;,
+    date_partition_column=&quot;event_date&quot;,
+    catalog_name=&quot;rest&quot;,
+)
+
+# ==========================================
+# 3. STREAM/PUSH DATA SOURCES
+# ==========================================
+user_stream_push_source = PushSource(
+    name=&quot;user_streaming_push_source&quot;,
+    batch_source=user_profile_iceberg_source,
+)
+
+# ==========================================
+# 4. FEATURE VIEWS
+# ==========================================
+# Batch Offline/Online Store Feature View
+merchant_risk_fv = FeatureView(
+    name=&quot;merchant_risk_features&quot;,
+    entities=[merchant_entity],
+    ttl=timedelta(days=90),
+    schema=[
+        Field(name=&quot;chargeback_rate_30d&quot;, dtype=Float32),
+        Field(name=&quot;declined_transaction_count_7d&quot;, dtype=Int64),
+        Field(name=&quot;merchant_category_risk_score&quot;, dtype=Float32),
+    ],
+    online=True,
+    source=merchant_risk_iceberg_source,
+    tags={&quot;domain&quot;: &quot;fraud&quot;, &quot;tier&quot;: &quot;tier-1&quot;},
+)
+
+# Real-Time Push Feature View (Stream Updates to Redis &amp; Iceberg)
+user_realtime_metrics_fv = PushFeatureView(
+    name=&quot;user_realtime_metrics&quot;,
+    entities=[user_entity],
+    ttl=timedelta(days=7),
+    schema=[
+        Field(name=&quot;failed_login_count_1h&quot;, dtype=Int64),
+        Field(name=&quot;rolling_spend_velocity_24h&quot;, dtype=Float32),
+        Field(name=&quot;country_transition_risk&quot;, dtype=Float32),
+    ],
+    online=True,
+    push_mode=PushMode.ONLINE_AND_OFFLINE,
+    source=user_stream_push_source,
+    tags={&quot;domain&quot;: &quot;telemetry&quot;, &quot;streaming&quot;: &quot;kafka_push&quot;},
+)
+
+# ==========================================
+# 5. ON-DEMAND FEATURE VIEW (IN-MEMORY)
+# ==========================================
+@on_demand_feature_view(
+    sources=[user_realtime_metrics_fv, merchant_risk_fv],
+    schema=[
+        Field(name=&quot;spend_to_chargeback_risk_ratio&quot;, dtype=Float32),
+        Field(name=&quot;high_risk_transaction_flag&quot;, dtype=Int64),
+    ],
+)
+def transaction_risk_interaction_v1(inputs: pd.DataFrame) -&gt; pd.DataFrame:
+    df = pd.DataFrame()
+
+    # Safe computation guarding against division by zero
+    epsilon = 0.0001
+    chargeback_component = inputs[&quot;chargeback_rate_30d&quot;] + epsilon
+    df[&quot;spend_to_chargeback_risk_ratio&quot;] = (
+        inputs[&quot;rolling_spend_velocity_24h&quot;] / chargeback_component
+    ).astype(&quot;float32&quot;)
+
+    # Combined heuristic signal
+    high_risk = (
+        (inputs[&quot;failed_login_count_1h&quot;] &gt; 3) | 
+        (inputs[&quot;merchant_category_risk_score&quot;] &gt; 0.85) |
+        (inputs[&quot;country_transition_risk&quot;] &gt; 0.70)
+    ).astype(&quot;int64&quot;)
+
+    df[&quot;high_risk_transaction_flag&quot;] = high_risk
+    return df
+</code></pre>
+<hr />
+<h2>2. Docker Compose Sandbox Environment</h2>
+<p>This environment provides a local, self-contained, enterprise sandbox:
+- <strong>MinIO</strong>: High-performance S3 API storage for Iceberg.
+- <strong>REST Catalog</strong>: Apache Iceberg Catalog server.
+- <strong>Redis Cluster / Sentinel Node</strong>: Pre-configured low-latency serving cache.
+- <strong>Feast Feature Server</strong>: REST endpoint exposing online features.</p>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2023-10-16T04-13-43Z
+    container_name: feature-store-minio
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: miniopassword123
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address &quot;:9001&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;curl&quot;, &quot;-f&quot;, &quot;http://localhost:9000/minio/health/live&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  create-bucket:
+    image: minio/mc:RELEASE.2023-10-14T01-44-22Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      mc alias set localminio http://minio:9000 minioadmin miniopassword123;
+      mc mb --ignore-existing localminio/lakehouse-warehouse;
+      exit 0;
+      &quot;
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:0.6.0
+    container_name: feature-store-iceberg-rest
+    depends_on:
+      - create-bucket
+    ports:
+      - &quot;8181:8181&quot;
+    environment:
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=miniopassword123
+      - AWS_REGION=us-east-1
+      - CATALOG_WAREHOUSE=s3a://lakehouse-warehouse/iceberg/
+      - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+      - CATALOG_S3_ENDPOINT=http://minio:9000
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: feature-store-redis
+    command: [&quot;redis-server&quot;, &quot;--save&quot;, &quot;&quot;, &quot;--appendonly&quot;, &quot;yes&quot;, &quot;--maxmemory&quot;, &quot;512mb&quot;, &quot;--maxmemory-policy&quot;, &quot;noeviction&quot;, &quot;--protected-mode&quot;, &quot;no&quot;]
+    ports:
+      - &quot;6379:6379&quot;
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;redis-cli&quot;, &quot;ping&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  feast-feature-server:
+    image: python:3.10-slim
+    container_name: feature-store-feast-server
+    depends_on:
+      redis:
+        condition: service_healthy
+      iceberg-rest:
+        condition: service_started
+    working_dir: /opt/feast
+    environment:
+      - FEAST_USAGE=False
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=miniopassword123
+      - AWS_DEFAULT_REGION=us-east-1
+      - S3_ENDPOINT_URL=http://minio:9000
+    volumes:
+      - ./feast_repo:/opt/feast
+    ports:
+      - &quot;6566:6566&quot;
+    command: &gt;
+      /bin/bash -c &quot;
+      pip install --no-cache-dir feast[redis]==0.38.0 pyiceberg==0.6.0 s3fs==2023.10.0 pandas pyarrow fastapi uvicorn &amp;&amp;
+      feast apply &amp;&amp;
+      feast serve -h 0.0.0.0 -p 6566
+      &quot;
+
+volumes:
+  minio_data:
+  redis_data:
+</code></pre>
+<hr />
+<h2>3. Production Redis Online Store Tuning</h2>
+<p>To support P99 retrieval latencies sub-10ms at 50,000+ Queries Per Second (QPS), apply this tuned <code>redis.conf</code> and client connection parameters.</p>
+<h3>3.1 Hardened Low-Latency <code>redis.conf</code></h3>
+<pre><code class="language-ini"># NETWORK AND THREADING
+bind 0.0.0.0
+port 6379
+tcp-backlog 65536
+timeout 0
+tcp-keepalive 300
+io-threads 4
+io-threads-do-reads yes
+
+# MEMORY MANAGEMENT
+maxmemory 34359738368 # 32 GB
+maxmemory-policy volatile-lru
+maxmemory-samples 10
+active-defrag-ignore-bytes 100mb
+active-defrag-threshold-lower 10
+active-defrag-threshold-upper 30
+active-defrag-cycle-min 5
+active-defrag-cycle-max 50
+
+# LATENCY AND BUFFER TUNING
+client-output-buffer-limit normal 0 0 0
+client-output-buffer-limit replica 1024mb 256mb 60
+client-output-buffer-limit pubsub 32mb 8mb 60
+hz 50
+dynamic-hz yes
+
+# PERSISTENCE (HYBRID OPTIMIZATION: AOF WITH HIGH EFFICIENCY)
+save &quot;&quot;
+appendonly yes
+appendfilename &quot;appendonly.aof&quot;
+appendfsync everysec
+no-appendfsync-on-rewrite yes
+auto-aof-rewrite-percentage 100
+auto-aof-rewrite-min-size 64mb
+
+# KERNEL INTERACTION
+slowlog-log-slower-than 10000 # 10 milliseconds
+slowlog-max-len 1024
+latency-monitor-threshold 15
+</code></pre>
+<h3>3.2 High-Throughput Python Connection Pool Initialization</h3>
+<p>Use this pattern within feature serving gateways to avoid socket starvation, thread contention, and connection leakages:</p>
+<pre><code class="language-python">import redis
+from redis.cluster import RedisCluster, ClusterConnectionPool
+from redis.connection import ConnectionPool
+
+def get_redis_online_client(is_cluster: bool = False, cluster_nodes: list = None, host: str = &quot;127.0.0.1&quot;, port: int = 6379):
+    &quot;&quot;&quot;
+    Instantiates an enterprise-grade Redis connection pool configured for 
+    high-concurrency, low-latency Feast online lookups.
+    &quot;&quot;&quot;
+    if is_cluster:
+        if not cluster_nodes:
+            raise ValueError(&quot;cluster_nodes must be defined for Cluster Mode&quot;)
+        return RedisCluster(
+            startup_nodes=cluster_nodes,
+            max_connections=1000,
+            socket_timeout=0.030,          # 30ms socket read/write timeout
+            socket_connect_timeout=0.010,  # 10ms connect timeout
+            socket_keepalive=True,
+            health_check_interval=10,
+            decode_responses=False         # Keep raw bytes for Feast deserialization
+        )
+
+    # Standalone or Sentinel-fronted Instance
+    pool = ConnectionPool(
+        host=host,
+        port=port,
+        db=0,
+        max_connections=500,
+        socket_timeout=0.030,
+        socket_connect_timeout=0.010,
+        socket_keepalive=True,
+        health_check_interval=10,
+        retry_on_timeout=True
+    )
+    return redis.Redis(connection_pool=pool)
+</code></pre>
+<hr />
+<h2>4. Iceberg Offline Warehouse Integration &amp; PIT Join Engine</h2>
+<h3>4.1 PyIceberg Table Initialization DDL</h3>
+<p>Run this initialization script once to generate the partitioned Apache Iceberg table for the offline store.</p>
+<pre><code class="language-python">from pyiceberg.catalog.rest import RestCatalog
+from pyiceberg.schema import Schema
+from pyiceberg.types import (
+    TimestampType,
+    IntegerType,
+    LongType,
+    FloatType,
+    StringType,
+    NestedField,
+)
+from pyiceberg.partitioning import PartitionSpec, PartitionField
+from pyiceberg.transforms import DayTransform
+
+catalog = RestCatalog(
+    &quot;rest&quot;,
+    uri=&quot;http://localhost:8181&quot;,
+    warehouse=&quot;s3a://lakehouse-warehouse/iceberg/&quot;,
+    s3_endpoint=&quot;http://localhost:9000&quot;,
+    s3_access_key_id=&quot;minioadmin&quot;,
+    s3_secret_access_key=&quot;miniopassword123&quot;,
+)
+
+schema = Schema(
+    NestedField(field_id=1, name=&quot;user_id&quot;, field_type=LongType(), required=True),
+    NestedField(field_id=2, name=&quot;event_timestamp&quot;, field_type=TimestampType(), required=True),
+    NestedField(field_id=3, name=&quot;created_timestamp&quot;, field_type=TimestampType(), required=True),
+    NestedField(field_id=4, name=&quot;failed_login_count_1h&quot;, field_type=LongType(), required=False),
+    NestedField(field_id=5, name=&quot;rolling_spend_velocity_24h&quot;, field_type=FloatType(), required=False),
+    NestedField(field_id=6, name=&quot;country_transition_risk&quot;, field_type=FloatType(), required=False),
+    NestedField(field_id=7, name=&quot;device_fingerprint&quot;, field_type=StringType(), required=False),
+)
+
+partition_spec = PartitionSpec(
+    PartitionField(
+        source_id=2, 
+        field_id=1000, 
+        transform=DayTransform(), 
+        name=&quot;event_date&quot;
+    )
+)
+
+catalog.create_namespace_if_not_exists(&quot;lakehouse.fraud&quot;)
+
+table = catalog.create_table(
+    identifier=&quot;lakehouse.fraud.user_historical_profiles&quot;,
+    schema=schema,
+    partition_spec=partition_spec,
+    properties={
+        &quot;write.format.default&quot;: &quot;parquet&quot;,
+        &quot;write.parquet.compression-codec&quot;: &quot;zstd&quot;,
+        &quot;write.parquet.compression-level&quot;: &quot;7&quot;,
+        &quot;history.expire.max-snapshot-age-ms&quot;: &quot;604800000&quot;, # 7 days
+    }
+)
+print(&quot;Successfully provisioned Iceberg table: lakehouse.fraud.user_historical_profiles&quot;)
+</code></pre>
+<hr />
+<h3>4.2 Exact Point-in-Time Historical Feature Retrieval Script</h3>
+<p>This production training extraction script executes an AS-OF join across user and merchant dimensions, guaranteeing zero data leakage for model training.</p>
+<pre><code class="language-python">import os
+import pandas as pd
+from datetime import datetime, timezone
+from feast import FeatureStore
+
+def fetch_training_dataset_asof(
+    observation_frame: pd.DataFrame, 
+    repo_path: str = &quot;./feast_repo&quot;
+) -&gt; pd.DataFrame:
+    &quot;&quot;&quot;
+    Executes a point-in-time correct join (AS-OF join) against the Iceberg offline store.
+    Guarantees that feature timestamps strictly precede observation timestamps (No Data Leakage).
+
+    :param observation_frame: DataFrame containing ['user_id', 'merchant_id', 'timestamp', 'label']
+    :param repo_path: Path containing feature_store.yaml
+    :return: Materialized DataFrame containing labels alongside point-in-time features.
+    &quot;&quot;&quot;
+    # Enforce timezone awareness
+    if observation_frame[&quot;timestamp&quot;].dt.tz is None:
+        observation_frame[&quot;timestamp&quot;] = observation_frame[&quot;timestamp&quot;].dt.tz_localize(&quot;UTC&quot;)
+    else:
+        observation_frame[&quot;timestamp&quot;] = observation_frame[&quot;timestamp&quot;].dt.tz_convert(&quot;UTC&quot;)
+
+    store = FeatureStore(repo_path=repo_path)
+
+    features_to_fetch = [
+        &quot;merchant_risk_features:chargeback_rate_30d&quot;,
+        &quot;merchant_risk_features:declined_transaction_count_7d&quot;,
+        &quot;merchant_risk_features:merchant_category_risk_score&quot;,
+        &quot;user_realtime_metrics:failed_login_count_1h&quot;,
+        &quot;user_realtime_metrics:rolling_spend_velocity_24h&quot;,
+        &quot;user_realtime_metrics:country_transition_risk&quot;,
+    ]
+
+    print(f&quot;Triggering PIT extraction for {len(observation_frame)} observation rows...&quot;)
+
+    # get_historical_features guarantees Point-In-Time evaluation
+    training_data = store.get_historical_features(
+        entity_df=observation_frame,
+        features=features_to_fetch
+    )
+
+    # Materialize to Pandas DataFrame directly from distributed backend
+    output_df = training_data.to_df()
+
+    print(f&quot;Extraction complete. Shape: {output_df.shape}&quot;)
+    return output_df
+
+if __name__ == &quot;__main__&quot;:
+    # Test Payload: Simulation of label events received down the pipe
+    driver_df = pd.DataFrame(
+        {
+            &quot;user_id&quot;: [100021, 100022, 100023],
+            &quot;merchant_id&quot;: [&quot;m_4992&quot;, &quot;m_8812&quot;, &quot;m_4992&quot;],
+            &quot;timestamp&quot;: [
+                datetime(2023, 11, 15, 10, 30, 0, tzinfo=timezone.utc),
+                datetime(2023, 11, 16, 14, 15, 0, tzinfo=timezone.utc),
+                datetime(2023, 11, 17, 9, 0, 0, tzinfo=timezone.utc),
+            ],
+            &quot;is_fraud_label&quot;: [0, 1, 0]
+        }
+    )
+
+    training_dataset = fetch_training_dataset_asof(driver_df)
+    print(training_dataset.head())
+</code></pre>
+<hr />
+<h2>5. Production Prompts for Feast Definition &amp; Pipeline Generation</h2>
+<h3>5.1 System Prompt: Automatic Feast Definition Generator</h3>
+<p>Use this prompt within LLM coding tools (Claude Artifacts, OpenAI Custom GPTs, Cursor) to convert raw transactional SQL schemas directly into correct Feast definitions.</p>
+<pre><code class="language-text">You are an expert Data Engineer specializing in real-time Feature Store architectures using Feast, Apache Iceberg, and Redis.
+
+Your task is to convert raw SQL schema definitions or data dictionary documentation into fully functional, production-ready Feast (v0.38+) Python definitions.
+
+### CONSTRAINTS &amp; CODING STANDARDS:
+1. Always define explicit entities using `feast.Entity` with explicit `join_keys` and `value_type`.
+2. Map SQL data types to `feast.types`:
+   - BIGINT / INT8 -&gt; Int64
+   - INT / INTEGER -&gt; Int32
+   - FLOAT / DOUBLE / NUMERIC -&gt; Float32 / Float64
+   - VARCHAR / TEXT -&gt; String
+   - TIMESTAMP -&gt; Unix timestamp compatible with Feast
+3. Every feature source MUST use either `IcebergSource` or `BatchSource`.
+4. Separate features into standard `FeatureView` (for daily/batch aggregations) and `PushFeatureView` with `PushSource` (for transaction/real-time streaming updates).
+5. Specify an appropriate `ttl` duration based on feature churn (e.g., 1 day for streaming, 90 days for profile baselines).
+6. Implement safe On-Demand Feature Views (`@on_demand_feature_view`) whenever calculations combine entities (e.g., interaction metrics, velocity-over-historical ratios).
+7. Never emit dummy placeholders such as &quot;[insert here]&quot; or unspecified code snippets. Write 100% syntactically correct, executable Python code.
+
+### INPUT FORMAT:
+The user will provide:
+1. SQL Table DDL or JSON Schema representation.
+2. Latency tier requirements (Online-serving required: YES/NO).
+3. Primary entity key(s).
+
+### OUTPUT FORMAT:
+Produce a single executable Python module containing:
+- Imports
+- Entities
+- Sources
+- Feature Views
+- On-Demand Views
+</code></pre>
+<hr />
+<h3>5.2 System Prompt: PIT Leakage and Schema Drift Auditor</h3>
+<p>Use this prompt to audit Feast schema implementations and offline join code for temporal leakage and performance antipatterns.</p>
+<pre><code class="language-text">You are a Principal ML Systems Auditor specializing in time-series data infrastructure and point-in-time (PIT) correctness.
+
+Your job is to audit Feast configuration files, historical fetch code, and SQL source mappings to identify:
+1. Future Data Leakage: Look for timestamp definitions where events can be joined using timestamps generated AFTER the target label's occurrence.
+2. Timezone Ambiguity: Flag any usage of naive datetimes (`datetime.now()`) instead of explicitly localized UTC timestamps.
+3. Redis Serialization Bottlenecks: Identify feature view schemas containing overly wide fields (such as uncompressed text, nested arrays, high-cardinality strings) that degrade Redis deserialization.
+4. Schema Drift Vulnerabilities: Verify that `source.timestamp_field` and `source.created_timestamp_column` exist and correctly handle late-arriving records in Apache Iceberg.
+
+### AUDIT INSTRUCTIONS:
+Given the user's Feast definitions and retrieval pipelines:
+1. Flag any violation with a severity level: [CRITICAL], [HIGH], [MEDIUM], [LOW].
+2. Provide the concrete file and line/variable where the defect is found.
+3. Provide the exact code fix required to eliminate the issue.
+4. Conclude with a deterministic pass/fail readiness score for mission-critical ML pipelines.
+</code></pre>
+<hr />
+<h2>6. Production Deployment Readiness Checklist</h2>
+<p>Run through this operational verification matrix prior to promoting any Feast definitions and infrastructure to production.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Check Category</th>
+<th style="text-align: left;">Verification Step</th>
+<th style="text-align: left;">Pass Criteria</th>
+<th style="text-align: left;">Operational Remediation if Failing</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Online Storage</strong></td>
+<td style="text-align: left;">Validate Redis Cluster slot distribution</td>
+<td style="text-align: left;">All 16,384 hash slots allocated evenly across master nodes; zero cross-slot query patterns.</td>
+<td style="text-align: left;">Run <code>redis-cli --cluster rebalance</code> and verify compound keys utilize <code>{}</code> hash tags.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Online Storage</strong></td>
+<td style="text-align: left;">P99 Read Latency SLA Check</td>
+<td style="text-align: left;"><code>&lt; 10ms</code> response under concurrent load of 10,000 requests/sec.</td>
+<td style="text-align: left;">Increase Redis connection pool; enable <code>io-threads-do-reads</code>; optimize memory allocation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Offline Warehouse</strong></td>
+<td style="text-align: left;">Iceberg Manifest &amp; Metadata Cleanup</td>
+<td style="text-align: left;">Automated compaction and snapshot pruning jobs are active.</td>
+<td style="text-align: left;">Schedule <code>rewrite_data_files</code> and <code>expire_snapshots</code> via Spark or Trino cron jobs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Data Integrity</strong></td>
+<td style="text-align: left;">AS-OF Join Timezone Audit</td>
+<td style="text-align: left;">All timestamps ingested and queried have explicit UTC offsets.</td>
+<td style="text-align: left;">Add UTC assertion middleware in data validation transformations before entering Feast.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Schema Security</strong></td>
+<td style="text-align: left;">Zero-Downtime Schema Updates</td>
+<td style="text-align: left;">Modifying existing Feature Views requires explicit versioning (e.g., <code>user_features_v2</code>).</td>
+<td style="text-align: left;">Never alter field types in-place on existing views; instantiate new views and deprecate old ones.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Push Store Sync</strong></td>
+<td style="text-align: left;">Streaming Push Mode Verification</td>
+<td style="text-align: left;"><code>PushMode.ONLINE_AND_OFFLINE</code> synchronizes both Redis and Iceberg destinations.</td>
+<td style="text-align: left;">Confirm offline Parquet batches correctly land in Iceberg landing path within 15 minutes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Disaster Recovery</strong></td>
+<td style="text-align: left;">Redis Persistence &amp; Failover Validation</td>
+<td style="text-align: left;">Master crash promotes replica within 5 seconds without data loss.</td>
+<td style="text-align: left;">Verify Redis Sentinel <code>down-after-milliseconds</code> is set to 2000ms; verify replication offset parity.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>7. Automated Operational Testing Verification</h2>
+<p>Execute this automated integration test within your CI/CD pipeline to validate end-to-end synchronization between Redis and Apache Iceberg before deployments.</p>
+<p>```python
+import time
+import pytest
+import numpy as np
+import pandas as pd
+from datetime import datetime, timezone
+from feast import FeatureStore</p>
+<p>def test_feature_store_end_to_end_materialization():
+    """
+    Automated integration check ensuring feature push, 
+    online retrieval, and offline schema parity execute successfully.
+    """
+    store = FeatureStore(repo_path="./feast_repo")
+    user_id = 999999</p>
+<pre><code># 1. PUSH STREAMING UPDATE
+current_time = datetime.now(timezone.utc)
+sample_payload = pd.DataFrame(
+    {
+        "user_id": [user_id],
+        "failed_login_count_1h": [4],
+        "rolling_spend_velocity_24h": [1250.50],
+        "country_transition_risk": [0.85],
+        "event_timestamp": [current_time],
+        "created_timestamp": [current_time]
+    }
+)
+
+# Push to online store (Redis) directly
+store.push("user_streaming_push_source", sample_payload)
+
+# Allow 50ms for Redis write execution
+time.sleep(0.05)
+
+# 2. VERIFY ONLINE SERVING LATENCY &amp; VALUES
+start_time = time.perf_counter()
+features = store.get_online_features(
+    features=[
+        "user_realtime_metrics:failed_login_count_1h",
+        "user_realtime_metrics:rolling_spend_velocity_24h",
+        "user_realtime_metrics:country_transition_risk",
+    ],
+    entity_rows=[{"user_id": user_id}],
+).to_dict()
+latency_ms = (time.perf_counter() - start_time) * 1000
+
+assert latency_ms &lt; 20.0, f"SLA breached: Online feature lookup took {latency_ms:.2f}ms"
+assert features["failed_login_count_1h"][0] == 4
+assert np.isclose(features["rolling_spend_velocity_24h"][0], 1250.50)
+assert np.isclose(features["country_transition_risk"][0], 0.85)
+
+print(f"E2E Integration Test Passed. Online Lookup Latency: {latency_ms:.2f}ms")
+</code></pre>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    test_feature_store_end_to_end_materialization()</p>
+</body>
+</html>
