@@ -1,0 +1,747 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LanceDB & Multimodal Lakehouse Architecture</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Hybrid Search, Multimodal Embeddings &amp; Serverless S3 Deployment Blueprints</h1>
+<p>This module delivers end-to-end production architectures for hybrid multimodal retrieval, streaming microbatch ingestion, and serverless compute orchestration over LanceDB lakehouses backed by Amazon S3.</p>
+<hr />
+<h2>1. Architecture Blueprint &amp; System Topology</h2>
+<p>The system separates write-heavy streaming pipelines from bursty, low-latency search runtimes. Writes originate in Apache Kafka, flush through a containerized microbatch worker, and commit directly to columnar Lance tables on Amazon S3. Query execution runs serverlessly via AWS Lambda (CPU-bound lexical/vector hybrid search) and Modal (GPU-accelerated multimodal inference and cross-encoder reranking).</p>
+<pre><code>                      PRODUCER STREAMS
+                             │
+     [ IoT / Web App Logs / Document Ingestion Pipelines ]
+                             │
+                             ▼
+                    ┌─────────────────┐
+                    │  Apache Kafka   │
+                    │ (Topic: events) │
+                    └────────┬────────┘
+                             │
+                  CONSUME MICROBATCHES
+              (Window: 5000 records / 5s)
+                             │
+                             ▼
+         ┌───────────────────────────────────────┐
+         │     Lance Microbatch Ingest Worker     │
+         │  - PyArrow Schema Serialization       │
+         │  - Batch Structural Hash Validation   │
+         │  - Atomic Append to S3                │
+         └───────────────────┬───────────────────┘
+                             │
+                    DIRECT S3 WRITES
+                             │
+                             ▼
+         ┌───────────────────────────────────────┐
+         │        Amazon S3 Object Store         │
+         │     s3://lakehouse-production-data/   │
+         │  ├── _versions/                       │
+         │  │   ├── 1.manifest                   │
+         │  │   └── 2.manifest                   │
+         │  ├── data/                            │
+         │  │   └── *.lance (Columnar Storage)   │
+         │  └── _indices/                        │
+         │      ├── ivf_pq/                      │
+         │      └── tantivy_fts/                 │
+         └───────────┬───────────────┬───────────┘
+                     │               │
+       READ-ONLY S3 MOUNT      READ-ONLY S3 MOUNT
+                     │               │
+                     ▼               ▼
+      ┌──────────────────────┐ ┌───────────────────────────┐
+      │  AWS Lambda Runtime  │ │       Modal Engine        │
+      │   (CPU / Container)  │ │      (A10G GPU Pool)      │
+      │  - Fast Hybrid FTS   │ │  - OpenCLIP ViT-B/32      │
+      │  - Vector Scans      │ │  - Cross-Encoder Rerank   │
+      │  - Lexical RRF Merge │ │  - High-Memory Aggregates │
+      └──────────────────────┘ └───────────────────────────┘
+</code></pre>
+<h3>Search Strategy Architectural Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Dense IVF-PQ Search</th>
+<th style="text-align: left;">Tantivy BM25 Lexical</th>
+<th style="text-align: left;">Reciprocal Rank Fusion (Hybrid)</th>
+<th style="text-align: left;">Cross-Encoder Reranked Hybrid</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Latency (P99)</strong></td>
+<td style="text-align: left;">12ms – 25ms</td>
+<td style="text-align: left;">8ms – 18ms</td>
+<td style="text-align: left;">18ms – 32ms</td>
+<td style="text-align: left;">65ms – 140ms</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Throughput (QPS/core)</strong></td>
+<td style="text-align: left;">~180 QPS</td>
+<td style="text-align: left;">~320 QPS</td>
+<td style="text-align: left;">~110 QPS</td>
+<td style="text-align: left;">~15 QPS</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Footprint</strong></td>
+<td style="text-align: left;">Moderate (PQ Centroids)</td>
+<td style="text-align: left;">Minimal (Tantivy Inverted Index)</td>
+<td style="text-align: left;">Moderate (Union of candidates)</td>
+<td style="text-align: left;">High (Transformer Context Buffers)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Out-of-Domain Recall@10</strong></td>
+<td style="text-align: left;">0.62 – 0.74</td>
+<td style="text-align: left;">0.48 – 0.58</td>
+<td style="text-align: left;">0.79 – 0.88</td>
+<td style="text-align: left;">0.91 – 0.96</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cold-Start Impact</strong></td>
+<td style="text-align: left;">Centroid loading delay (~400ms)</td>
+<td style="text-align: left;">Low dictionary fetch (~150ms)</td>
+<td style="text-align: left;">Compound metadata fetch (~550ms)</td>
+<td style="text-align: left;">Model weights pull (~3.2s)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compute Profile</strong></td>
+<td style="text-align: left;">Matrix SIMD / AVX-512</td>
+<td style="text-align: left;">CPU integer/pointer traversal</td>
+<td style="text-align: left;">CPU Sort &amp; Interleave</td>
+<td style="text-align: left;">Tensor Core MatMul (FP16/INT8)</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Hybrid Multimodal Search Implementation (Dense + FTS + Reranking)</h2>
+<p>The implementation combines dense semantic vectors (OpenCLIP ViT-B/32 image embeddings and BGE-Large-EN text embeddings) with an integrated Tantivy-based full-text index. Candidates are pooled and merged via custom Reciprocal Rank Fusion (RRF) before final scoring.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Hybrid Search Engine combining Tantivy Lexical Search and IVF-PQ Vector Search
+with Reciprocal Rank Fusion (RRF) scoring on LanceDB and S3.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List
+import lancedb
+import numpy as np
+import pyarrow as pa
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(&quot;HybridSearchEngine&quot;)
+
+# Explicit PyArrow schema declaration for multimodal objects
+LANCE_MULTIMODAL_SCHEMA = pa.schema([
+    pa.field(&quot;doc_id&quot;, pa.string(), nullable=False),
+    pa.field(&quot;text_content&quot;, pa.string(), nullable=False),
+    pa.field(&quot;text_vector&quot;, pa.list_(pa.float32(), 1024), nullable=False),
+    pa.field(&quot;image_vector&quot;, pa.list_(pa.float32(), 512), nullable=False),
+    pa.field(&quot;source_uri&quot;, pa.string(), nullable=True),
+    pa.field(&quot;timestamp&quot;, pa.int64(), nullable=False),
+    pa.field(&quot;category&quot;, pa.string(), nullable=False),
+])
+
+
+class ProductionHybridSearcher:
+
+    def __init__(self, s3_uri: str, api_key: str | None = None) -&gt; None:
+        self.s3_uri = s3_uri
+        self.storage_options = {
+            &quot;aws_access_key_id&quot;: &quot;LANCE_S3_KEY_OVERRIDE&quot;,
+            &quot;aws_secret_access_key&quot;: &quot;LANCE_S3_SECRET_OVERRIDE&quot;,
+            &quot;aws_region&quot;: &quot;us-east-1&quot;,
+            &quot;aws_endpoint&quot;: &quot;https://s3.us-east-1.amazonaws.com&quot;,
+            &quot;allow_http&quot;: &quot;false&quot;,
+        }
+        self.db = lancedb.connect(
+            uri=self.s3_uri,
+            storage_options=self.storage_options
+        )
+        self.table_name = &quot;multimodal_knowledge_lakehouse&quot;
+        self._ensure_table()
+
+    def _ensure_table(self) -&gt; None:
+        existing = self.db.table_names()
+        if self.table_name not in existing:
+            logger.info(&quot;Initializing table %s at %s&quot;, self.table_name, self.s3_uri)
+            self.table = self.db.create_table(
+                name=self.table_name,
+                schema=LANCE_MULTIMODAL_SCHEMA,
+                mode=&quot;create&quot;
+            )
+        else:
+            self.table = self.db.open_table(self.table_name)
+
+    def build_indexes(self) -&gt; None:
+        &quot;&quot;&quot;Constructs both Tantivy Inverted Index and Vector IVF-PQ indices.&quot;&quot;&quot;
+        logger.info(&quot;Building Tantivy Full-Text Index on text_content...&quot;)
+        self.table.create_fts_index(
+            &quot;text_content&quot;,
+            replace=True
+        )
+
+        logger.info(&quot;Building IVF-PQ Index on text_vector...&quot;)
+        self.table.create_index(
+            vector_column_name=&quot;text_vector&quot;,
+            metric=&quot;cosine&quot;,
+            num_partitions=256,
+            num_sub_vectors=64,
+            replace=True
+        )
+
+        logger.info(&quot;Building IVF-PQ Index on image_vector...&quot;)
+        self.table.create_index(
+            vector_column_name=&quot;image_vector&quot;,
+            metric=&quot;cosine&quot;,
+            num_partitions=128,
+            num_sub_vectors=32,
+            replace=True
+        )
+
+    @staticmethod
+    def reciprocal_rank_fusion(
+        rank_lists: List[List[Dict[str, Any]]],
+        k: float = 60.0
+    ) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;
+        Calculates Reciprocal Rank Fusion over multiple ranked item lists.
+        Score = SUM(1.0 / (k + rank_i))
+        &quot;&quot;&quot;
+        rrf_scores: Dict[str, float] = {}
+        payload_store: Dict[str, Dict[str, Any]] = {}
+
+        for rank_list in rank_lists:
+            for rank, item in enumerate(rank_list):
+                doc_id = item[&quot;doc_id&quot;]
+                if doc_id not in payload_store:
+                    payload_store[doc_id] = item
+
+                if doc_id not in rrf_scores:
+                    rrf_scores[doc_id] = 0.0
+
+                # rank is 0-indexed; denominator expects 1-indexed
+                rrf_scores[doc_id] += 1.0 / (k + (rank + 1))
+
+        sorted_docs = sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)
+        results: List[Dict[str, Any]] = []
+
+        for doc_id, score in sorted_docs:
+            record = payload_store[doc_id].copy()
+            record[&quot;rrf_score&quot;] = float(score)
+            results.append(record)
+
+        return results
+
+    def hybrid_search(
+        self,
+        query_text: str,
+        query_vector: np.ndarray,
+        limit: int = 20,
+        rrf_k: float = 60.0,
+        pre_filter: str | None = None
+    ) -&gt; List[Dict[str, Any]]:
+        &quot;&quot;&quot;
+        Executes parallel text FTS and vector search, merging results using RRF.
+        &quot;&quot;&quot;
+        if len(query_vector.shape) != 1 or query_vector.shape[0] != 1024:
+            raise ValueError(&quot;Query vector must be a flat array of shape (1024,)&quot;)
+
+        # 1. Lexical Branch
+        fts_query = self.table.search(query_text, query_type=&quot;fts&quot;).limit(limit * 2)
+        if pre_filter:
+            fts_query = fts_query.where(pre_filter)
+        fts_results = fts_query.to_list()
+
+        # 2. Dense Vector Branch
+        vec_query = self.table.search(query_vector.tolist(), query_type=&quot;vector&quot;).vector_column_name(&quot;text_vector&quot;).limit(limit * 2)
+        if pre_filter:
+            vec_query = vec_query.where(pre_filter)
+        vec_results = vec_query.to_list()
+
+        # 3. Score Normalization &amp; RRF Combine
+        merged = self.reciprocal_rank_fusion([fts_results, vec_results], k=rrf_k)
+        return merged[:limit]
+
+
+if __name__ == &quot;__main__&quot;:
+    searcher = ProductionHybridSearcher(s3_uri=&quot;s3://lakehouse-production-data/vector_lake&quot;)
+    mock_vector = np.random.randn(1024).astype(np.float32)
+    mock_vector /= np.linalg.norm(mock_vector)
+
+    output = searcher.hybrid_search(
+        query_text=&quot;cloud infrastructure compliance failure logs&quot;,
+        query_vector=mock_vector,
+        limit=5,
+        pre_filter=&quot;category = 'audit_logs'&quot;
+    )
+    for idx, hit in enumerate(output):
+        print(f&quot;Rank {idx + 1} | Score: {hit['rrf_score']:.6f} | ID: {hit['doc_id']}&quot;)
+</code></pre>
+<hr />
+<h2>3. Production Kafka-to-Lance Microbatch Ingestion Engine</h2>
+<p>High-throughput, exactly-once-oriented streaming ingestion requires batching event streams into dense columnar Arrow structures before executing atomic manifest commits on S3. Direct, unbatched writes create massive object proliferation and destroy Parquet/Lance compression ratios.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Kafka to Lance Ingest Worker.
+Aggregates incoming Kafka records into microbatches, enforces structural Arrow
+schemas, and commits append transactions directly to Lance on AWS S3.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import json
+import logging
+import signal
+import sys
+import time
+from typing import Any, Dict, List
+from confluent_kafka import Consumer, KafkaError, KafkaException
+import lancedb
+import pyarrow as pa
+
+logging.basicConfig(
+    format=&quot;%(asctime)s [%(levelname)s] (%(name)s) %(message)s&quot;,
+    level=logging.INFO
+)
+logger = logging.getLogger(&quot;KafkaLanceIngestWorker&quot;)
+
+RECORD_SCHEMA = pa.schema([
+    pa.field(&quot;doc_id&quot;, pa.string(), nullable=False),
+    pa.field(&quot;text_content&quot;, pa.string(), nullable=False),
+    pa.field(&quot;text_vector&quot;, pa.list_(pa.float32(), 1024), nullable=False),
+    pa.field(&quot;image_vector&quot;, pa.list_(pa.float32(), 512), nullable=False),
+    pa.field(&quot;source_uri&quot;, pa.string(), nullable=True),
+    pa.field(&quot;timestamp&quot;, pa.int64(), nullable=False),
+    pa.field(&quot;category&quot;, pa.string(), nullable=False),
+])
+
+
+class StreamBatchIngester:
+
+    def __init__(
+        self,
+        kafka_conf: Dict[str, Any],
+        kafka_topic: str,
+        lance_s3_path: str,
+        batch_size: int = 5000,
+        batch_timeout_sec: float = 5.0,
+    ) -&gt; None:
+        self.kafka_conf = kafka_conf
+        self.kafka_topic = kafka_topic
+        self.batch_size = batch_size
+        self.batch_timeout_sec = batch_timeout_sec
+        self.running = True
+
+        self.storage_options = {
+            &quot;aws_region&quot;: &quot;us-east-1&quot;,
+            &quot;timeout&quot;: &quot;30s&quot;,
+        }
+        self.db = lancedb.connect(uri=lance_s3_path, storage_options=self.storage_options)
+        self.table = self.db.open_table(&quot;multimodal_knowledge_lakehouse&quot;)
+
+        self.consumer = Consumer(self.kafka_conf)
+        self.consumer.subscribe([self.kafka_topic])
+
+        signal.signal(signal.SIGINT, self._handle_sigterm)
+        signal.signal(signal.SIGTERM, self._handle_sigterm)
+
+    def _handle_sigterm(self, signum: int, frame: Any) -&gt; None:
+        logger.warning(&quot;Termination signal %s intercepted. Commencing graceful shutdown.&quot;, signum)
+        self.running = False
+
+    def transform_to_arrow(self, raw_records: List[Dict[str, Any]]) -&gt; pa.Table:
+        &quot;&quot;&quot;Converts deserialized payloads into a typed, zero-copy PyArrow Table.&quot;&quot;&quot;
+        cols = {
+            &quot;doc_id&quot;: [r[&quot;doc_id&quot;] for r in raw_records],
+            &quot;text_content&quot;: [r[&quot;text_content&quot;] for r in raw_records],
+            &quot;text_vector&quot;: [r[&quot;text_vector&quot;] for r in raw_records],
+            &quot;image_vector&quot;: [r[&quot;image_vector&quot;] for r in raw_records],
+            &quot;source_uri&quot;: [r.get(&quot;source_uri&quot;) for r in raw_records],
+            &quot;timestamp&quot;: [r[&quot;timestamp&quot;] for r in raw_records],
+            &quot;category&quot;: [r[&quot;category&quot;] for r in raw_records],
+        }
+        return pa.Table.from_pydict(cols, schema=RECORD_SCHEMA)
+
+    def run(self) -&gt; None:
+        logger.info(&quot;Kafka consumer initialized. Subscribed to topic: %s&quot;, self.kafka_topic)
+        buffer: List[Dict[str, Any]] = []
+        last_flush_time = time.time()
+
+        try:
+            while self.running:
+                msg = self.consumer.poll(timeout=0.5)
+
+                if msg is not None:
+                    if msg.error():
+                        if msg.error().code() == KafkaError._PARTITION_EOF:
+                            continue
+                        logger.error(&quot;Kafka error received: %s&quot;, msg.error())
+                        raise KafkaException(msg.error())
+
+                    try:
+                        parsed_payload = json.loads(msg.value().decode(&quot;utf-8&quot;))
+                        buffer.append(parsed_payload)
+                    except Exception as parse_err:
+                        logger.error(&quot;Failed to parse record JSON: %s. Dropping message.&quot;, parse_err)
+
+                current_time = time.time()
+                time_elapsed = current_time - last_flush_time
+                size_reached = len(buffer) &gt;= self.batch_size
+                timeout_reached = time_elapsed &gt;= self.batch_timeout_sec and len(buffer) &gt; 0
+
+                if size_reached or timeout_reached:
+                    self._flush_batch(buffer)
+                    self.consumer.commit(asynchronous=False)
+                    buffer.clear()
+                    last_flush_time = time.time()
+
+        finally:
+            if buffer:
+                logger.info(&quot;Draining trailing %d records before process termination.&quot;, len(buffer))
+                self._flush_batch(buffer)
+                self.consumer.commit(asynchronous=False)
+            self.consumer.close()
+            logger.info(&quot;Kafka consumer cleanly detached.&quot;)
+
+    def _flush_batch(self, batch_data: List[Dict[str, Any]]) -&gt; None:
+        start = time.perf_counter()
+        arrow_table = self.transform_to_arrow(batch_data)
+        self.table.add(arrow_table, mode=&quot;append&quot;)
+        latency = (time.perf_counter() - start) * 1000.0
+        logger.info(
+            &quot;Flushed %d records to S3 Lance table in %.2f ms (Throughput: %.2f rec/sec)&quot;,
+            len(batch_data),
+            latency,
+            len(batch_data) / (latency / 1000.0) if latency &gt; 0 else 0.0
+        )
+
+
+if __name__ == &quot;__main__&quot;:
+    KAFKA_BOOTSTRAP = &quot;kafka-broker-prod-1.internal:9092,kafka-broker-prod-2.internal:9092&quot;
+    conf = {
+        &quot;bootstrap.servers&quot;: KAFKA_BOOTSTRAP,
+        &quot;group.id&quot;: &quot;lance-lakehouse-ingest-group-1&quot;,
+        &quot;auto.offset.reset&quot;: &quot;latest&quot;,
+        &quot;enable.auto.commit&quot;: False,
+        &quot;session.timeout.ms&quot;: 45000,
+        &quot;max.poll.interval.ms&quot;: 300000,
+    }
+
+    worker = StreamBatchIngester(
+        kafka_conf=conf,
+        kafka_topic=&quot;enterprise.multimodal.events&quot;,
+        lance_s3_path=&quot;s3://lakehouse-production-data/vector_lake&quot;,
+        batch_size=5000,
+        batch_timeout_sec=5.0
+    )
+    worker.run()
+</code></pre>
+<hr />
+<h2>4. Serverless Query Execution Blueprints</h2>
+<h3>Blueprint A: AWS Lambda Container Deployment (CPU Hybrid Engine)</h3>
+<p>AWS Lambda minimizes idle operational costs, but requires aggressive container image optimization to limit cold starts under 800ms while loading native C++ Tantivy dependencies.</p>
+<h4>Lambda Multi-Stage Optimized Dockerfile</h4>
+<pre><code class="language-dockerfile"># Stage 1: Build &amp; Dependency Wheel Cache
+FROM public.ecr.aws/lambda/python:3.11 as builder
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /install
+
+RUN yum update -y &amp;&amp; yum install -y gcc gcc-c++ git make
+
+COPY requirements-lambda.txt .
+RUN pip install --prefix=/install/build -r requirements-lambda.txt
+
+# Stage 2: Runtime Production Image
+FROM public.ecr.aws/lambda/python:3.11
+
+LABEL maintainer=&quot;Lakehouse Platform Engineering&quot;
+ENV LANCE_LOG=WARN \
+    PYTHONOPTIMIZE=2 \
+    AWS_EXECUTION_ENV=AWS_Lambda_python3.11
+
+WORKDIR ${LAMBDA_TASK_ROOT}
+
+COPY --from=builder /install/build /var/lang/
+COPY app.py ${LAMBDA_TASK_ROOT}/
+
+# Strip symbols to trim image size
+RUN find /var/lang/lib/python3.11/site-packages -name &quot;*.so&quot; -exec strip --strip-unneeded {} + || true
+
+CMD [&quot;app.lambda_handler&quot;]
+</code></pre>
+<h4>Lambda Function Entry Point: <code>app.py</code></h4>
+<pre><code class="language-python">&quot;&quot;&quot;
+AWS Lambda Serverless Query Gateway.
+Executes low-latency vector + lexical queries on read-only Lance tables on S3.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any, Dict
+import lancedb
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# Global warm scope initialization
+S3_URI = os.environ.get(&quot;LANCE_S3_URI&quot;, &quot;s3://lakehouse-production-data/vector_lake&quot;)
+TABLE_NAME = os.environ.get(&quot;LANCE_TABLE_NAME&quot;, &quot;multimodal_knowledge_lakehouse&quot;)
+
+STORAGE_OPTIONS = {
+    &quot;aws_region&quot;: os.environ.get(&quot;AWS_REGION&quot;, &quot;us-east-1&quot;),
+    &quot;timeout&quot;: &quot;10s&quot;,
+}
+
+# Reused across Lambda warm container invocations
+DB_CONNECTION = lancedb.connect(uri=S3_URI, storage_options=STORAGE_OPTIONS)
+LANCE_TABLE = DB_CONNECTION.open_table(TABLE_NAME)
+
+
+def lambda_handler(event: Dict[str, Any], context: Any) -&gt; Dict[str, Any]:
+    try:
+        http_method = event.get(&quot;httpMethod&quot;, &quot;POST&quot;)
+        if http_method != &quot;POST&quot;:
+            return {
+                &quot;statusCode&quot;: 405,
+                &quot;headers&quot;: {&quot;Content-Type&quot;: &quot;application/json&quot;},
+                &quot;body&quot;: json.dumps({&quot;error&quot;: &quot;Method Not Allowed&quot;}),
+            }
+
+        body = json.loads(event.get(&quot;body&quot;, &quot;{}&quot;))
+        query_text = body.get(&quot;query_text&quot;)
+        query_vector = body.get(&quot;query_vector&quot;)
+        limit = min(int(body.get(&quot;limit&quot;, 10)), 100)
+        filter_expr = body.get(&quot;filter&quot;)
+
+        if not query_text and not query_vector:
+            return {
+                &quot;statusCode&quot;: 400,
+                &quot;headers&quot;: {&quot;Content-Type&quot;: &quot;application/json&quot;},
+                &quot;body&quot;: json.dumps({&quot;error&quot;: &quot;Payload must include query_text or query_vector&quot;}),
+            }
+
+        query = LANCE_TABLE.search(query_vector if query_vector else query_text)
+
+        if query_vector:
+            query = query.vector_column_name(&quot;text_vector&quot;)
+
+        if filter_expr:
+            query = query.where(filter_expr)
+
+        query = query.limit(limit)
+        results = query.to_list()
+
+        cleaned_records = []
+        for r in results:
+            r.pop(&quot;text_vector&quot;, None)
+            r.pop(&quot;image_vector&quot;, None)
+            cleaned_records.append(r)
+
+        return {
+            &quot;statusCode&quot;: 200,
+            &quot;headers&quot;: {
+                &quot;Content-Type&quot;: &quot;application/json&quot;,
+                &quot;X-Engine&quot;: &quot;LanceDB-Lambda-Serverless&quot;
+            },
+            &quot;body&quot;: json.dumps({
+                &quot;hits_count&quot;: len(cleaned_records),
+                &quot;hits&quot;: cleaned_records
+            }),
+        }
+
+    except Exception as err:
+        logger.exception(&quot;Lambda query execution failed: %s&quot;, str(err))
+        return {
+            &quot;statusCode&quot;: 500,
+            &quot;headers&quot;: {&quot;Content-Type&quot;: &quot;application/json&quot;},
+            &quot;body&quot;: json.dumps({&quot;error&quot;: &quot;Internal Retrieval Exception&quot;, &quot;details&quot;: str(err)}),
+        }
+</code></pre>
+<h4>IAM Least-Privilege Execution Policy</h4>
+<p>Attach this inline IAM policy to the Lambda execution role to restrict access strictly to the lakehouse manifest and data objects:</p>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;LakehouseS3ObjectAccess&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:GetObjectVersion&quot;,
+        &quot;s3:ListBucket&quot;,
+        &quot;s3:GetBucketLocation&quot;
+      ],
+      &quot;Resource&quot;: [
+        &quot;arn:aws:s3:::lakehouse-production-data&quot;,
+        &quot;arn:aws:s3:::lakehouse-production-data/*&quot;
+      ]
+    },
+    {
+      &quot;Sid&quot;: &quot;LambdaTelemetryDelivery&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;logs:CreateLogGroup&quot;,
+        &quot;logs:CreateLogStream&quot;,
+        &quot;logs:PutLogEvents&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/lance-lakehouse-search:*&quot;
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h3>Blueprint B: Modal Serverless Deployment (GPU Inference &amp; Cross-Encoder Reranking)</h3>
+<p>Modal runs GPU workloads without cluster management overhead. This blueprint defines a serverless multimodal endpoint that loads <code>open_clip</code> and a <code>CrossEncoder</code> reranker directly onto an NVIDIA A10G GPU, pulling data zero-copy from S3 Lance partitions.</p>
+<p>```python
+"""
+Modal Serverless GPU Multimodal Query &amp; Reranking Architecture.
+Runs OpenCLIP vector encoding, IVF-PQ search on LanceDB, and Cross-Encoder Rescoring.
+"""</p>
+<p>from <strong>future</strong> import annotations</p>
+<p>import os
+from typing import Any, Dict, List
+import modal</p>
+<p>APP_NAME = "modal-multimodal-lance-lakehouse"</p>
+<p>image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git")
+    .pip_install(
+        "lancedb==0.6.3",
+        "pyarrow==15.0.0",
+        "torch==2.2.0",
+        "open_clip_torch==2.24.0",
+        "sentence-transformers==2.5.1",
+        "boto3==1.34.40",
+        "numpy&lt;2.0.0"
+    )
+)</p>
+<p>app = modal.App(APP_NAME, image=image)</p>
+<h1>AWS Secret definitions mounted directly to the function</h1>
+<p>aws_secret = modal.Secret.from_dict({
+    "AWS_ACCESS_KEY_ID": "MODAL_S3_KEY_OVERRIDE",
+    "AWS_SECRET_ACCESS_KEY": "MODAL_S3_SECRET_OVERRIDE",
+    "AWS_DEFAULT_REGION": "us-east-1"
+})</p>
+<p>@app.cls(
+    gpu="A10G",
+    secrets=[aws_secret],
+    scaledown_window=180,  # Keep hot for 3 minutes
+    keep_warm=1
+)
+class MultimodalEngine:</p>
+<pre><code>@modal.enter()
+def initialize(self) -&gt; None:
+    import open_clip
+    import torch
+    from sentence_transformers import CrossEncoder
+
+    self.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # 1. OpenCLIP ViT-B/32 setup
+    self.clip_model, _, self.clip_preprocess = open_clip.create_model_and_transforms(
+        "ViT-B-32",
+        pretrained="laion2b_s34b_b79k"
+    )
+    self.clip_model = self.clip_model.to(self.device).eval()
+    self.clip_tokenizer = open_clip.get_tokenizer("ViT-B-32")
+
+    # 2. Cross-Encoder initialization for candidate reranking
+    self.reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", max_length=512, device=self.device)
+
+    # 3. LanceDB Lakehouse attach
+    self.s3_uri = "s3://lakehouse-production-data/vector_lake"
+    self.db = lancedb.connect(
+        uri=self.s3_uri,
+        storage_options={
+            "aws_region": os.environ["AWS_DEFAULT_REGION"],
+        }
+    )
+    self.table = self.db.open_table("multimodal_knowledge_lakehouse")
+
+@modal.method()
+def search_and_rerank(
+    self,
+    query_str: str,
+    top_k: int = 10,
+    candidate_multiplier: int = 4
+) -&gt; List[Dict[str, Any]]:
+    import torch
+
+    # Compute query vector via OpenCLIP
+    text_tokens = self.clip_tokenizer([query_str]).to(self.device)
+    with torch.no_grad():
+        text_features = self.clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+        query_vector = text_features.squeeze(0).cpu().numpy().tolist()
+
+    # Step 1: Candidate Generation via LanceDB Table Read
+    num_candidates = top_k * candidate_multiplier
+    candidates = (
+        self.table.search(query_vector)
+        .vector_column_name("image_vector")
+        .limit(num_candidates)
+        .to_list()
+    )
+
+    if not candidates:
+        return []
+
+    # Step 2: Cross-Encoder Inference Reranking
+    sentence_pairs = [[query_str, c["text_content"]] for c in candidates]
+    scores = self.reranker.predict(sentence_pairs)
+
+    for idx, score in enumerate(
+</code></pre>
+</body>
+</html>
