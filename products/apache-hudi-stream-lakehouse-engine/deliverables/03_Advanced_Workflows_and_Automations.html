@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Hudi & Stream Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Incremental CDC, Time Travel &amp; Schema Evolution</h1>
+<p>This module provides the complete architectural pattern and deployment artifacts for running an enterprise-grade Change Data Capture (CDC) lakehouse layer on Apache Hudi. The pipeline ingests row-level changes from operational databases via Debezium and Kafka, processes upserts and deletes into Hudi Merge-On-Read (MOR) tables using Hudi Streamer (formerly DeltaStreamer), handles multi-writer conflicts via Optimistic Concurrency Control (OCC), dynamically adapts to schema evolution, and orchestrates downstream micro-batch DAGs using incremental commit pulls.</p>
+<hr />
+<h2>1. End-to-End Ingestion Topology</h2>
+<p>The CDC stream flows from operational PostgreSQL instances into an S3/GCS/ADLS-backed Hudi Bronze Lakehouse, then incrementally triggers Silver/Gold aggregations.</p>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+|                                    OPERATIONAL LAYER                                               |
+|  +--------------------+           Logical Replication (pgoutput)                                  |
+|  | PostgreSQL Primary | ===================================================+                       |
+|  +--------------------+                                                    |                       |
++----------------------------------------------------------------------------|-----------------------+
+                                                                             v
++----------------------------------------------------------------------------------------------------+
+|                                      TRANSPORT LAYER                       |                       |
+|                                                     +------------------------------------+         |
+|                                                     | Debezium Kafka Connect Cluster     |         |
+|                                                     +------------------------------------+         |
+|                                                                    |                               |
+|                                                                    v                               |
+|                                                     +------------------------------------+         |
+|                                                     | Apache Kafka (JSON / Schema Reg.)  |         |
+|                                                     +------------------------------------+         |
++----------------------------------------------------------------------------|-----------------------+
+                                                                             v
++----------------------------------------------------------------------------------------------------+
+|                                    HUDI INGESTION &amp; STORAGE LAYER          |                       |
+|                                                                            v                       |
+|  +-------------------------------------+                +---------------------------------------+  |
+|  | AWS DynamoDB / Zookeeper Lock Store | &lt;============&gt; | Hudi Streamer (Spark Continuous)      |  |
+|  +-------------------------------------+   (Locking)    | - MOR Table Type                      |  |
+|                                                         | - PostgresDebeziumAvroPayload         |  |
+|                                                         | - Record-Level Bloom / Global Index   |  |
+|                                                         +---------------------------------------+  |
+|                                                                            |                       |
+|                                                                            v                       |
+|                                                         +---------------------------------------+  |
+|                                                         | Base Parquet Files + Delta Log (.log) |  |
+|                                                         | Hoodie Timeline (.hoodie/)            |  |
+|                                                         +---------------------------------------+  |
++----------------------------------------------------------------------------|-----------------------+
+                                                                             v
++----------------------------------------------------------------------------------------------------+
+|                                   INCREMENTAL DOWNSTREAM LAYER                                     |
+|                                                                                                    |
+|  +-------------------------------------+                +---------------------------------------+  |
+|  | Apache Airflow Commit Sensor        | -------------&gt; | PySpark Incremental Silver Transform  |  |
+|  +-------------------------------------+ (Poll Commits) | - hoodie.datasource.query.type = inc  |  |
+|                                                         +---------------------------------------+  |
++----------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>Debezium PostgreSQL Connector Configuration</h3>
+<p>Deploy this configuration to your Kafka Connect cluster via the REST API (<code>POST /connectors</code>) to stream raw WAL events with full pre- and post-images, correctly routing tombstone markers for Hudi CDC processing.</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;debezium-postgres-orders-source&quot;,
+  &quot;config&quot;: {
+    &quot;connector.class&quot;: &quot;io.debezium.connector.postgresql.PostgresConnector&quot;,
+    &quot;tasks.max&quot;: &quot;1&quot;,
+    &quot;plugin.name&quot;: &quot;pgoutput&quot;,
+    &quot;database.hostname&quot;: &quot;postgres-primary.production.internal&quot;,
+    &quot;database.port&quot;: &quot;5432&quot;,
+    &quot;database.user&quot;: &quot;cdc_debezium&quot;,
+    &quot;database.password&quot;: &quot;P@ssw0rdSecureProductionOnly!&quot;,
+    &quot;database.dbname&quot;: &quot;order_service&quot;,
+    &quot;database.server.name&quot;: &quot;pg_prod&quot;,
+    &quot;table.include.list&quot;: &quot;public.orders,public.order_line_items&quot;,
+    &quot;tombstones.on.delete&quot;: &quot;true&quot;,
+    &quot;decimal.handling.mode&quot;: &quot;double&quot;,
+    &quot;time.precision.mode&quot;: &quot;connect&quot;,
+    &quot;database.history.skip.unparseable.ddl&quot;: &quot;true&quot;,
+    &quot;slot.name&quot;: &quot;hudi_lakehouse_cdc_slot&quot;,
+    &quot;publication.name&quot;: &quot;hudi_lakehouse_publication&quot;,
+    &quot;publication.autocreate.mode&quot;: &quot;all_tables&quot;,
+
+    &quot;key.converter&quot;: &quot;io.confluent.connect.avro.AvroConverter&quot;,
+    &quot;key.converter.schema.registry.url&quot;: &quot;http://schema-registry.production.internal:8081&quot;,
+    &quot;value.converter&quot;: &quot;io.confluent.connect.avro.AvroConverter&quot;,
+    &quot;value.converter.schema.registry.url&quot;: &quot;http://schema-registry.production.internal:8081&quot;,
+
+    &quot;transforms&quot;: &quot;unwrap&quot;,
+    &quot;transforms.unwrap.type&quot;: &quot;io.debezium.transforms.ExtractNewRecordState&quot;,
+    &quot;transforms.unwrap.drop.tombstones&quot;: &quot;false&quot;,
+    &quot;transforms.unwrap.delete.handling.mode&quot;: &quot;rewrite&quot;,
+    &quot;transforms.unwrap.add.fields&quot;: &quot;op,table,source.ts_ms&quot;
+  }
+}
+</code></pre>
+<hr />
+<h2>2. Real-Time Ingestion Engine: Hudi Streamer</h2>
+<p>Hudi Streamer consumes CDC streams from Kafka and merges updates, inserts, and hard deletes into an existing Merge-On-Read (MOR) Hudi dataset.</p>
+<h3>Pipeline Configuration File: <code>kafka-source.properties</code></h3>
+<pre><code class="language-properties"># Kafka Consumer Configuration
+hoodie.streamer.source.kafka.topic=pg_prod.public.orders
+bootstrap.servers=kafka-broker-1.production.internal:9092,kafka-broker-2.production.internal:9092
+auto.offset.reset=earliest
+group.id=hudi_streamer_orders_cdc_group
+schema.registry.url=http://schema-registry.production.internal:8081
+
+# Key &amp; Payload Management
+hoodie.datasource.write.recordkey.field=order_id
+hoodie.datasource.write.partitionpath.field=order_date
+hoodie.datasource.write.precombine.field=__source_ts_ms
+hoodie.datasource.write.keygenerator.class=org.apache.hudi.keygen.TimestampBasedKeyGenerator
+
+# Timestamp-based Partitioning Configuration
+hoodie.deltastreamer.keygen.timebased.timestamp.type=EPOCHMILLISECONDS
+hoodie.deltastreamer.keygen.timebased.output.dateformat=yyyy/MM/dd
+hoodie.deltastreamer.keygen.timebased.timezone=UTC
+hoodie.deltastreamer.keygen.timebased.input.dateformat=yyyy-MM-dd HH:mm:ss
+
+# Payload Handling for Debezium CDC (Hard Deletes &amp; Updates)
+hoodie.datasource.write.payload.class=org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload
+
+# Compaction &amp; Write Performance Tuning
+hoodie.compact.inline=false
+hoodie.compact.schedule.inline=true
+hoodie.compact.inline.max.delta.commits=5
+hoodie.parquet.small.file.limit=104857600
+hoodie.parquet.max.file.size=134217728
+
+# Schema On Read &amp; Evolution Configs
+hoodie.schema.on.read.enable=true
+hoodie.datasource.write.reconcile.schema=true
+
+# Index Configuration (Record-level Lookup)
+hoodie.index.type=GLOBAL_BLOOM
+hoodie.bloom.index.update.partition.path=true
+</code></pre>
+<h3>Production <code>spark-submit</code> Ingestion Script</h3>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -eo pipefail
+
+SPARK_HOME=&quot;/opt/spark&quot;
+HUDI_UTILITIES_JAR=&quot;/opt/hudi/hudi-utilities-bundle_2.12-0.14.0.jar&quot;
+SPARK_AVRO_JAR=&quot;/opt/spark/jars/spark-avro_2.12-3.4.1.jar&quot;
+
+${SPARK_HOME}/bin/spark-submit \
+  --class org.apache.hudi.utilities.streamer.HoodieStreamer \
+  --master yarn \
+  --deploy-mode cluster \
+  --name &quot;hudi-streamer-orders-cdc&quot; \
+  --num-executors 12 \
+  --executor-cores 4 \
+  --executor-memory 16g \
+  --driver-memory 8g \
+  --driver-cores 4 \
+  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+  --conf spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension \
+  --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog \
+  --conf spark.streaming.stopGracefullyOnShutdown=true \
+  --conf spark.task.maxFailures=4 \
+  --conf spark.yarn.maxAppAttempts=2 \
+  --jars ${SPARK_AVRO_JAR} \
+  ${HUDI_UTILITIES_JAR} \
+  --table-type MERGE_ON_READ \
+  --source-class org.apache.hudi.utilities.sources.AvroKafkaSource \
+  --source-ordering-field __source_ts_ms \
+  --target-base-path s3a://lakehouse-bronze-production/hudi/orders \
+  --target-table orders \
+  --props file:///etc/hudi/conf/kafka-source.properties \
+  --schemaprovider-class org.apache.hudi.utilities.schema.SchemaRegistryProvider \
+  --continuous \
+  --min-sync-interval-seconds 60 \
+  --op UPSERT \
+  --enable-sync
+</code></pre>
+<hr />
+<h2>3. Schema Evolution Mechanics &amp; Governance</h2>
+<p>Hudi supports full Schema-on-Read capabilities powered by internal Avro/Parquet schema translation. </p>
+<h3>Schema Evolution Compatibility Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Schema Operation</th>
+<th style="text-align: left;">Avro Compatibility</th>
+<th style="text-align: left;">Parquet Impact</th>
+<th style="text-align: left;">Hudi Engine Action</th>
+<th style="text-align: left;">Backward Compatible</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Add Nullable Column</strong></td>
+<td style="text-align: left;">Full</td>
+<td style="text-align: left;">Metadata modification only</td>
+<td style="text-align: left;">Appends field with default/null to <code>.hoodie/*.schema</code></td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Add Non-Nullable Column</strong></td>
+<td style="text-align: left;">Incompatible</td>
+<td style="text-align: left;">Data rewrite required</td>
+<td style="text-align: left;">Rejected unless a concrete default is declared</td>
+<td style="text-align: left;">No</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Drop Column</strong></td>
+<td style="text-align: left;">Full</td>
+<td style="text-align: left;">Metadata column omit</td>
+<td style="text-align: left;">Removes field reference from internal schema</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Promote <code>int</code> to <code>long</code></strong></td>
+<td style="text-align: left;">Full</td>
+<td style="text-align: left;">Binary compatible promotion</td>
+<td style="text-align: left;">Read schema upcasts storage blocks on scan</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Promote <code>float</code> to <code>double</code></strong></td>
+<td style="text-align: left;">Full</td>
+<td style="text-align: left;">Binary compatible promotion</td>
+<td style="text-align: left;">Read schema upcasts storage blocks on scan</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Rename Column</strong></td>
+<td style="text-align: left;">Full (with alias)</td>
+<td style="text-align: left;">Requires metadata mapping</td>
+<td style="text-align: left;">Translates old name to new name during scan</td>
+<td style="text-align: left;">Yes (with config)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Change Column Type (Incompatible)</strong></td>
+<td style="text-align: left;">None</td>
+<td style="text-align: left;">Complete format mismatch</td>
+<td style="text-align: left;">Pipeline halts; requires blue/green table rewrite</td>
+<td style="text-align: left;">No</td>
+</tr>
+</tbody>
+</table>
+<h3>Operational DDL for Schema Evolution via Spark SQL</h3>
+<p>The following Spark SQL execution details how changes apply to existing Hudi tables without altering underlying physical files:</p>
+<pre><code class="language-sql">-- Configure session for Schema-on-Read
+SET spark.sql.catalog.spark_catalog = org.apache.spark.sql.hudi.catalog.HoodieCatalog;
+SET hoodie.schema.on.read.enable = true;
+
+-- 1. In-place Addition of Columns
+ALTER TABLE spark_catalog.default.orders 
+ADD COLUMNS (
+    loyalty_tier_id STRING AFTER customer_id,
+    discount_rate DOUBLE DEFAULT 0.0
+);
+
+-- 2. In-place Safe Type Promotion (int -&gt; bigint)
+ALTER TABLE spark_catalog.default.orders 
+ALTER COLUMN store_id TYPE BIGINT;
+
+-- 3. In-place Column Dropping
+ALTER TABLE spark_catalog.default.orders 
+DROP COLUMN internal_ledger_code;
+
+-- 4. In-place Column Renaming
+ALTER TABLE spark_catalog.default.orders 
+RENAME COLUMN legacy_tax TO tax_amount;
+</code></pre>
+<hr />
+<h2>4. Multi-Writer Optimistic Concurrency Control (OCC)</h2>
+<p>When multiple streaming or batch writers write to the same Hudi dataset (e.g., streaming writes along with backfill or deletion jobs), Hudi prevents data corruption through file-level conflict detection and distributed locking.</p>
+<pre><code>                           +------------------------------------------------+
+                           |           Distributed Lock Provider            |
+                           |       (AWS DynamoDB / Apache Zookeeper)        |
+                           +------------------------------------------------+
+                                       ^                        ^
+                       Acquires Lock   |                        |   Acquires Lock
+                       During Commit   |                        |   During Commit
+                                       |                        |
+            +--------------------------+----+              +----+---------------------------+
+            |                               |              |                                |
++-----------------------+       +----------------------+ +--------------------+  +----------------------+
+| Hudi Streamer Worker  |       | Conflict Validation: | | Batch Backfill Job |  | Conflict Validation: |
+| Writes: Partition B   |       | Check Intersecting   | | Writes: Partition  |  | Check Intersecting   |
+| (Commit: Instant 001) | ----&gt; | File Slices          | | B + C              |-&gt;| File Slices          |
++-----------------------+       | [Status: COMMITTED]  | | (Instant 002)      |  | [Status: CONFLICT]   |
+                                +----------------------+ +--------------------+  +----------------------+
+                                                                                            |
+                                                                                    Resolution Engine:
+                                                                                    Abort Instant 002
+                                                                                    &amp; Rollback Markers
+</code></pre>
+<h3>Complete DynamoDB Lock Configuration Block</h3>
+<p>Include these properties in all writer configurations targeting the table:</p>
+<pre><code class="language-properties"># Concurrency Mode Switch
+hoodie.write.concurrency.mode=optimistic_concurrency_control
+hoodie.cleaner.policy.failed.writes=LAZY
+hoodie.write.lock.provider=org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider
+
+# DynamoDB Configuration
+hoodie.write.lock.dynamodb.table=hudi_locks_orders_production
+hoodie.write.lock.dynamodb.partition_key=orders_bronze
+hoodie.write.lock.dynamodb.region=us-east-1
+hoodie.write.lock.dynamodb.endpoint_url=https://dynamodb.us-east-1.amazonaws.com
+hoodie.write.lock.dynamodb.billing_mode=PAY_PER_REQUEST
+
+# Conflict Resolution Strategy &amp; Timeouts
+hoodie.write.lock.conflict.resolution.strategy=org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictResolutionStrategy
+hoodie.write.lock.client.num_retries=10
+hoodie.write.lock.client.retry_delay_ms=2000
+hoodie.write.lock.acquire.retry.max.interval.ms=5000
+hoodie.write.lock.heartbeat.interval.ms=10000
+hoodie.write.lock.acquire.timeout.ms=60000
+</code></pre>
+<h3>Complete ZooKeeper Lock Configuration Block</h3>
+<pre><code class="language-properties"># ZooKeeper Concurrency Configuration Alternative
+hoodie.write.concurrency.mode=optimistic_concurrency_control
+hoodie.cleaner.policy.failed.writes=LAZY
+hoodie.write.lock.provider=org.apache.hudi.client.transaction.lock.ZookeeperBasedLockProvider
+
+# ZK Specific Connection Details
+hoodie.write.lock.zookeeper.url=zk-prod-01.internal:2181,zk-prod-02.internal:2181,zk-prod-03.internal:2181
+hoodie.write.lock.zookeeper.port=2181
+hoodie.write.lock.zookeeper.zk_path=/hudi/locks/orders_bronze
+hoodie.write.lock.zookeeper.session_timeout_ms=60000
+hoodie.write.lock.zookeeper.connection_timeout_ms=15000
+hoodie.write.lock.conflict.resolution.strategy=org.apache.hudi.client.transaction.SimpleConcurrentFileWritesConflictResolutionStrategy
+</code></pre>
+<hr />
+<h2>5. Incremental Downstream Consumption &amp; Time Travel</h2>
+<p>Downstream systems (e.g., an aggregation layer) can consume data incrementally by querying the Hudi commit timeline rather than scanning entire tables or processing duplicate streaming messages.</p>
+<h3>PySpark Incremental Silver Materialization Engine</h3>
+<p>This batch script runs on an automated cadence. It discovers the last processed commit timestamp from the downstream table and loads only the modified and newly inserted records up to the latest available commit.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import sys
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+def create_hudi_session(app_name: str) -&gt; SparkSession:
+    return (
+        SparkSession.builder.appName(app_name)
+        .config(&quot;spark.serializer&quot;, &quot;org.apache.spark.serializer.KryoSerializer&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.spark.sql.hudi.HoodieSparkSessionExtension&quot;)
+        .config(&quot;spark.sql.catalog.spark_catalog&quot;, &quot;org.apache.spark.sql.hudi.catalog.HoodieCatalog&quot;)
+        .getOrCreate()
+    )
+
+def get_last_processed_commit(spark: SparkSession, silver_target_path: str) -&gt; str:
+    try:
+        df = spark.read.format(&quot;hudi&quot;).load(silver_target_path)
+        last_commit = (
+            df.select(F.max(&quot;_hoodie_commit_time&quot;))
+            .collect()[0][0]
+        )
+        return last_commit if last_commit else &quot;00000000000000&quot;
+    except Exception:
+        # Fallback to cold start initial timeline instant
+        return &quot;00000000000000&quot;
+
+def run_incremental_pipeline(
+    bronze_source_path: str,
+    silver_target_path: str
+):
+    spark = create_hudi_session(&quot;orders_bronze_to_silver_incremental&quot;)
+    start_commit_time = get_last_processed_commit(spark, silver_target_path)
+
+    print(f&quot;[*] Commencing incremental pull from commit timestamp: {start_commit_time}&quot;)
+
+    # Configure Incremental Read View
+    incremental_read_options = {
+        &quot;hoodie.datasource.query.type&quot;: &quot;incremental&quot;,
+        &quot;hoodie.datasource.read.begin.instanttime&quot;: start_commit_time
+    }
+
+    cdc_delta_df = (
+        spark.read
+        .format(&quot;hudi&quot;)
+        .options(**incremental_read_options)
+        .load(bronze_source_path)
+    )
+
+    if cdc_delta_df.rdd.isEmpty():
+        print(&quot;[!] No new changes detected on commit timeline. Exiting execution cleanly.&quot;)
+        sys.exit(0)
+
+    # Filter deletes handled via Debezium metadata rewrite flag
+    valid_records_df = cdc_delta_df.filter(
+        (F.col(&quot;__deleted&quot;) == &quot;false&quot;) | (F.col(&quot;__deleted&quot;).isNull())
+    )
+
+    # Silver Processing: Compute Order Level Totals
+    silver_orders_df = valid_records_df.groupBy(
+        &quot;order_id&quot;, &quot;customer_id&quot;, &quot;order_date&quot;
+    ).agg(
+        F.sum(&quot;order_amount&quot;).alias(&quot;net_total_amount&quot;),
+        F.max(&quot;__source_ts_ms&quot;).alias(&quot;last_updated_timestamp&quot;)
+    )
+
+    # Write Incremental Deduplicated View back to Silver Table
+    (
+        silver_orders_df.write
+        .format(&quot;hudi&quot;)
+        .option(&quot;hoodie.table.name&quot;, &quot;orders_silver&quot;)
+        .option(&quot;hoodie.datasource.write.table.type&quot;, &quot;MERGE_ON_READ&quot;)
+        .option(&quot;hoodie.datasource.write.operation&quot;, &quot;upsert&quot;)
+        .option(&quot;hoodie.datasource.write.recordkey.field&quot;, &quot;order_id&quot;)
+        .option(&quot;hoodie.datasource.write.precombine.field&quot;, &quot;last_updated_timestamp&quot;)
+        .option(&quot;hoodie.datasource.write.partitionpath.field&quot;, &quot;order_date&quot;)
+        .option(&quot;hoodie.datasource.write.keygenerator.class&quot;, &quot;org.apache.hudi.keygen.SimpleKeyGenerator&quot;)
+        .mode(&quot;Append&quot;)
+        .save(silver_target_path)
+    )
+
+    print(f&quot;[+] Incrementally committed delta view up to latest timeline state.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    SOURCE_PATH = &quot;s3a://lakehouse-bronze-production/hudi/orders&quot;
+    TARGET_PATH = &quot;s3a://lakehouse-silver-production/hudi/orders_aggregated&quot;
+    run_incremental_pipeline(SOURCE_PATH, TARGET_PATH)
+</code></pre>
+<h3>PySpark Structured Streaming with Hudi Incremental Read</h3>
+<pre><code class="language-python"># Streaming incremental reader processing records as micro-batches
+streaming_cdc_df = (
+    spark.readStream
+    .format(&quot;hudi&quot;)
+    .load(&quot;s3a://lakehouse-bronze-production/hudi/orders&quot;)
+)
+
+query = (
+    streaming_cdc_df.writeStream
+    .format(&quot;hudi&quot;)
+    .option(&quot;checkpointLocation&quot;, &quot;s3a://lakehouse-silver-production/checkpoints/orders_stream&quot;)
+    .option(&quot;hoodie.table.name&quot;, &quot;orders_silver_stream&quot;)
+    .option(&quot;hoodie.datasource.write.recordkey.field&quot;, &quot;order_id&quot;)
+    .option(&quot;hoodie.datasource.write.precombine.field&quot;, &quot;__source_ts_ms&quot;)
+    .option(&quot;hoodie.datasource.write.partitionpath.field&quot;, &quot;order_date&quot;)
+    .outputMode(&quot;append&quot;)
+    .start(&quot;s3a://lakehouse-silver-production/hudi/orders_silver_stream&quot;)
+)
+
+query.awaitTermination()
+</code></pre>
+<h3>Point-in-Time Travel Queries</h3>
+<p>To query the historical state of data as of a specific point in time:</p>
+<pre><code class="language-python"># Instant query syntax: specify as_of_instant as YYYYMMDDHHMMSS format
+snapshot_at_instant_df = (
+    spark.read
+    .format(&quot;hudi&quot;)
+    .option(&quot;as.of.instant&quot;, &quot;20260330080000&quot;)
+    .load(&quot;s3a://lakehouse-bronze-production/hudi/orders&quot;)
+)
+</code></pre>
+<hr />
+<h2>6. Production Orchestration: Airflow Commit Sensor</h2>
+<p>To avoid polling files directly, run an Airflow sensor that interrogates the Hudi <code>.hoodie</code> timeline directly to trigger downstream DAGs when a commit completes.</p>
+<pre><code class="language-python">from datetime import datetime, timedelta
+import json
+from airflow import DAG
+from airflow.sensors.base import BaseSensorOperator
+from airflow.operators.python import PythonOperator
+from airflow.utils.decorators import apply_defaults
+from botocore.session import get_session
+
+class HudiNewCommitSensor(BaseSensorOperator):
+    &quot;&quot;&quot;
+    Interrogates the Hudi table timeline to check for completed commits 
+    greater than the specified last processed commit instant.
+    &quot;&quot;&quot;
+    template_fields = ('last_processed_commit',)
+
+    @apply_defaults
+    def __init__(
+        self,
+        s3_bucket: str,
+        hudi_table_prefix: str,
+        last_processed_commit: str,
+        *args, **kwargs
+    ):
+        super(HudiNewCommitSensor, self).__init__(*args, **kwargs)
+        self.s3_bucket = s3_bucket
+        self.hudi_table_prefix = hudi_table_prefix.rstrip('/')
+        self.last_processed_commit = last_processed_commit
+
+    def poke(self, context) -&gt; bool:
+        s3_client = get_session().create_client('s3')
+        timeline_prefix = f&quot;{self.hudi_table_prefix}/.hoodie/&quot;
+
+        self.log.info(f&quot;Checking for commits after: {self.last_processed_commit}&quot;)
+
+        response = s3_client.list_objects_v2(
+            Bucket=self.s3_bucket,
+            Prefix=timeline_prefix
+        )
+
+        if 'Contents' not in response:
+            return False
+
+        # Identify all completed commits (.commit or .deltacommit)
+        commit_suffixes = ('.commit', '.deltacommit')
+        completed_instants = []
+
+        for item in response['Contents']:
+            key = item['Key'].replace(timeline_prefix, '')
+            for suffix in commit_suffixes:
+                if key.endswith(suffix):
+                    instant = key.replace(suffix, '')
+                    if instant &gt; self.last_processed_commit:
+                        completed_instants.append(instant)
+
+        if completed_instants:
+            completed_instants.sort()
+            next_instant = completed_instants[0]
+            self.log.info(f&quot;Discovered new completed commit: {next_instant}&quot;)
+            context['task_instance'].xcom_push(key='next_commit_instant', value=next_instant)
+            return True
+
+        return False
+
+# DAG Definition
+default_args = {
+    'owner': 'data-engineering',
+    'depends_on_past': False,
+    'start_date': datetime(2026, 1, 1),
+    'retries': 2,
+    'retry_delay': timedelta(minutes=1),
+}
+
+with DAG(
+    dag_id='hudi_cdc_incremental_silver_trigger',
+    default_args=default_args,
+    schedule_interval='*/15 * * * *',
+    catchup=False,
+    max_active_runs=1
+) as dag:
+
+    wait_for_commit = HudiNewCommitSensor(
+        task_id='wait_for_bronze_commit',
+        s3_bucket='lakehouse-bronze-production',
+        hudi_table_prefix='hudi/orders',
+        last_processed_commit=&quot;{{ task_instance.xcom_pull(task_ids='wait_for_bronze_commit', key='next_commit_instant') or '00000000000000' }}&quot;,
+        poke_interval=30,
+        timeout=600,
+        mode='reschedule'
+    )
+
+    def trigger_silver_transformation(**kwargs):
+        ti = kwargs['task_instance']
+        commit_to_process = ti.xcom_pull(task_ids='wait_for_bronze_commit', key='next_commit_instant')
+        print(f&quot;Triggering downstream Spark ETL for instant: {commit_to_process}&quot;)
+
+    process_silver = PythonOperator(
+        task_id='process_silver_incremental',
+        python_callable=trigger_silver_transformation,
+        provide_context=True
+    )
+
+    wait_for_commit &gt;&gt; process_silver
+</code></pre>
+<hr />
+<h2>7. Production Operations Runbook</h2>
+<h3>Incident Management Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Symptom / Error</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Immediate Remediation Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>HoodieWriteConflictException</code></td>
+<td style="text-align: left;">Two writers modified records in the same Parquet file slice simultaneously.</td>
+<td style="text-align: left;">OCC automatically aborts the later transaction. Re-trigger the failed job. To resolve persistently, isolate writer partition paths or switch the backfill job to an insert-only timeline path.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>SchemaIncompatibleException</code></td>
+<td style="text-align: left;">Kafka topic produced messages with an incompatible schema change (e.g., field type demotion).</td>
+<td style="text-align: left;">1. Pause Hudi Streamer.<br>2. Roll back the schema registry to the latest compatible version.<br>3. Fix the producer schema.<br>4. Restart the streamer using <code>--schemaprovider-class</code> with strict conversion.</td>
+</tr>
+<tr>
+<td style="text-align: left;">Ingestion Lag Increasing</td>
+<td style="text-align: left;">File compaction or global indexing bottlenecking ingestion.</td>
+<td style="text-align: left;">1. Disable inline compaction (<code>hoodie.compact.inline=false</code>).<br>2. Schedule compaction asynchronously with <code>HoodieCompactor</code>.<br>3. Increase executor resources.<br>4. Switch indexing to <code>BUCKET</code> or <code>BLOOM</code> index.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>HoodieCorruptedDataException</code></td>
+<td style="text-align: left;">A writer died mid-write without releasing files, leaving orphaned markers.</td>
+<td style="text-align: left;">Run the Hudi CLI to repair markers and roll back uncommitted files: <code>hoodie&gt; rollback --commit &lt;FAILED_INSTANT&gt;</code>. Set <code>hoodie.cleaner.policy.failed.writes=LAZY</code>.</td>
+</tr>
+</tbody>
+</table>
+<h3>Disaster Recovery: Rollback via Hudi CLI</h3>
+<p>When an unrecoverable failure occurs (such as upstream CDC generating corrupt records during a bad schema rollout), roll back to a specific healthy commit:</p>
+<pre><code class="language-bash"># Launch the Hudi CLI Shell
+export HUDI_CONF_DIR=&quot;/etc/hudi/conf&quot;
+/opt/hudi/bin/hudi-cli.sh
+</code></pre>
+<p>Execute the following diagnostic and rollback commands within the interactive shell:</p>
+<p>```text</p>
+<h1>1. Connect to the Base Table</h1>
+<p>connect --path s3a://lakehouse-bronze-production/hudi/orders</p>
+<h1>2. View Timeline Integrity and Instants</h1>
+<p>commits show</p>
+<h1>3. Identify the Broken Commit Instant (e.g., 20260330101500)</h1>
+<h1>Check details and affected files</h1>
+<p>commit show --instant 20260330101500</p>
+<h1>4. Initiate Table Rollback to the Preceding Instant</h1>
+<p>rollback --commit 20260330101500</p>
+<h1>5. Validate Repaired Timeline State</h1>
+<p>commits show
+desc</p>
+</body>
+</html>

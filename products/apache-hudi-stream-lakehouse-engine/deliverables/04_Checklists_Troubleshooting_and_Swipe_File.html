@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Hudi & Stream Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Performance Tuning, Clean-up Audits &amp; Troubleshooting Swipe File</h1>
+<p>This module is an operational reference and production swipe file for low-latency streaming lakehouses built on Apache Hudi. It provides configurations, sizing heuristics, failure runbooks, and cost-control templates for Apache Spark and Apache Flink engines querying Amazon S3, Google Cloud Storage (GCS), or Azure Data Lake Storage Gen2 (ADLS Gen2).</p>
+<hr />
+<h2>1. Production Performance Tuning Checklist</h2>
+<p>Apply this validation checklist before promoting any Hudi pipeline (DeltaStreamer, Spark Structured Streaming, or Flink CDC) to production.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Phase</th>
+<th style="text-align: left;">Parameter / Verification Item</th>
+<th style="text-align: left;">Target Setting / Heuristic</th>
+<th style="text-align: left;">Operational Failure Mode If Missed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Ingress Partitioning</strong></td>
+<td style="text-align: left;"><code>hoodie.datasource.write.partitionpath.field</code></td>
+<td style="text-align: left;">Low-to-medium cardinality path (e.g., <code>year-month-day</code> or <code>region/tenant</code>).</td>
+<td style="text-align: left;">Uncontrolled partition explosion; driver OOM during partition listing; high object store metadata costs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Indexing</strong></td>
+<td style="text-align: left;"><code>hoodie.index.type</code></td>
+<td style="text-align: left;"><code>BUCKET</code> for known key volumes; <code>RECORD_LEVEL_INDEX</code> for massive random CDC keys; <code>BLOOM</code> for append-mostly.</td>
+<td style="text-align: left;">Full table scans on upsert; unbounded shuffle read/write phases.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Bucket Index Tuning</strong></td>
+<td style="text-align: left;"><code>hoodie.bucket.index.num.buckets</code></td>
+<td style="text-align: left;">$\text{Num Buckets} = \frac{\text{Projected Partition Size}}{\text{Target File Size (128MB)}}$. Example: 2.5GB partition = 20 buckets.</td>
+<td style="text-align: left;">Skewed buckets; uncontrolled file growth beyond standard block sizes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Shuffle Parallelism</strong></td>
+<td style="text-align: left;"><code>hoodie.upsert.shuffle.parallelism</code><br><code>hoodie.insert.shuffle.parallelism</code></td>
+<td style="text-align: left;">Match total executor vCores $\times 2$ to $\times 3$. Set minimum <code>200</code>.</td>
+<td style="text-align: left;">Spark single-task bottlenecks, write-skew timeouts, and underutilized clusters.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Allocation</strong></td>
+<td style="text-align: left;"><code>spark.executor.memoryOverhead</code></td>
+<td style="text-align: left;">$\ge 25\%$ of <code>spark.executor.memory</code> for Merge-on-Read (MoR) and RocksDB state backends.</td>
+<td style="text-align: left;">Exit code 137 (<code>Killed by YARN / OOM Killer</code>) during off-heap merge and log file decoding.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Write Memory Fraction</strong></td>
+<td style="text-align: left;"><code>hoodie.memory.merge.fraction</code><br><code>hoodie.memory.compaction.fraction</code></td>
+<td style="text-align: left;">Set <code>0.60</code> for ingest merge; <code>0.70</code> for compaction jobs.</td>
+<td style="text-align: left;">Spilling append-logs to disk; 10x throughput degradation on log merges.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Small File Handling</strong></td>
+<td style="text-align: left;"><code>hoodie.parquet.small.file.limit</code></td>
+<td style="text-align: left;">Set to <code>104857600</code> (100MB) when <code>hoodie.parquet.max.file.size</code> is <code>134217728</code> (128MB).</td>
+<td style="text-align: left;">Millions of 10KB–5MB files leading to metastore and query degradation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compaction Trigger</strong></td>
+<td style="text-align: left;"><code>hoodie.compact.inline.max.delta.commits</code></td>
+<td style="text-align: left;">Set between <code>4</code> and <code>8</code> for balanced write amplification vs. query scan speed.</td>
+<td style="text-align: left;">MoR query latency degradation as scan engines traverse long <code>.log</code> chains.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cleaner Policy</strong></td>
+<td style="text-align: left;"><code>hoodie.cleaner.policy</code></td>
+<td style="text-align: left;"><code>KEEP_LATEST_COMMITS</code> with <code>hoodie.cleaner.commits.retained = 10</code>.</td>
+<td style="text-align: left;">Active queries fail with <code>FileNotFoundException</code> if retained commits are too low.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Metadata Table</strong></td>
+<td style="text-align: left;"><code>hoodie.metadata.enable</code></td>
+<td style="text-align: left;"><code>true</code> across all read/write jobs, alongside <code>hoodie.metadata.index.column.stats.enable = true</code>.</td>
+<td style="text-align: left;">S3 listing rate limits (<code>503 Slow Down</code>) triggered by raw file listing.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Small-File Mitigation &amp; Auto-Sizing Heuristics Matrix</h2>
+<p>Small files degrade read latencies and exceed cloud storage API thresholds. Use this matrix to implement proper file sizing.</p>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+|                                    TARGET HUDI BASE FILE (128MB)                                   |
+|                                                                                                    |
+|  [Existing Parquet Base File: 82MB] &lt;--- (Small File Candidate: &lt; 100MB threshold)                 |
+|                                 ^                                                                  |
+|                                 | Hudi Upsert / Insert Bin-Packing                                 |
+|                                 |                                                                  |
+|  [Incoming Records Grouped into Commit: 46MB] ----------------------------------------------------+
+|                                                                                                    |
+|  RESULT: Perfectly Sized Unified Base File (~128MB) upon write completion.                         |
++----------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>Auto-Sizing Mathematical Rules</h3>
+<ol>
+<li><strong>Parquet Maximum File Size</strong>: Target uncompressed in-memory size before flush.
+   $$\text{hoodie.parquet.max.file.size} = 134217728 \quad (128\text{ MB})$$</li>
+<li><strong>Small File Threshold</strong>: Any file below this size is prioritized as a candidate for append/rewrite bin-packing.
+   $$\text{hoodie.parquet.small.file.limit} = 104857600 \quad (100\text{ MB})$$</li>
+<li><strong>Record Size Approximation</strong>:
+   $$\text{Record Sizing Factor} = \frac{\text{Total Bytes Written Across Sample Window}}{\text{Total Records Written}}$$
+   Configure <code>hoodie.copyonwrite.record.size.estimate</code> explicitly if schema contains variable-length arrays or JSON strings.</li>
+</ol>
+<h3>Strategy Implementation Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Engine</th>
+<th style="text-align: left;">Table Type</th>
+<th style="text-align: left;">Ingestion Pattern</th>
+<th style="text-align: left;">Configuration Strategy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Spark Engine</strong></td>
+<td style="text-align: left;">CoW</td>
+<td style="text-align: left;">Random Inserts &amp; Upserts</td>
+<td style="text-align: left;">Enable small file auto-sizing via bin-packing into existing records:<br><code>hoodie.copyonwrite.insert.auto.split=true</code><br><code>hoodie.copyonwrite.insert.split.size=134217728</code><br><code>hoodie.parquet.small.file.limit=104857600</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark Engine</strong></td>
+<td style="text-align: left;">MoR</td>
+<td style="text-align: left;">Streaming High-Frequency Ingest</td>
+<td style="text-align: left;">Do not compact inline. Route incoming records to delta logs, schedule background asynchronous clustering and compaction:<br><code>hoodie.compact.inline=false</code><br><code>hoodie.compact.schedule.inline=true</code><br><code>hoodie.clustering.async.enabled=true</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Flink Engine</strong></td>
+<td style="text-align: left;">MoR</td>
+<td style="text-align: left;">High-Throughput Database CDC</td>
+<td style="text-align: left;">Rely on bucket index to eliminate runtime shuffle and bound writes to pre-determined file sizes:<br><code>index.type='BUCKET'</code><br><code>hoodie.bucket.index.num.buckets='64'</code><br><code>write.task.max.size='1024'</code> (MB)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark Engine</strong></td>
+<td style="text-align: left;">CoW / MoR</td>
+<td style="text-align: left;">Bulk Insert / Append Only</td>
+<td style="text-align: left;">Bypass standard path; run sorting by record key or partition key:<br><code>hoodie.bulkinsert.sort.mode='GLOBAL_SORT'</code><br><code>hoodie.bulkinsert.shuffle.parallelism=200</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. Write-Amplification Mitigation Playbook</h2>
+<p>Write amplification ($WA$) in Hudi is calculated as:</p>
+<p>$$WA = \frac{\text{Bytes Written to Physical Object Storage}}{\text{Bytes of Logical Ingest Data Received}}$$</p>
+<p>CoW tables often yield $WA &gt; 20\times$ in update-heavy workloads. MoR trades query read amplification for write efficiency ($WA \approx 1.2\text{--}2.5\times$).</p>
+<pre><code>                    WRITE-AMPLIFICATION TRADEOFF MATRIX
+Low Write Amp                                                    High Write Amp
+High Read Amp                                                     Low Read Amp
+&lt;----------------------------------------------------------------------------&gt;
+MoR: Log Only Append    MoR: Lazy Compact         CoW: Bin-Packed     CoW: Direct Rewrite
+(hoodie.compact.       (hoodie.compact.          (auto.split=true)   (Rewrite base file
+inline=false)          inline.max.delta=8)                            per single row)
+</code></pre>
+<h3>1. Merge-on-Read Optimization</h3>
+<p>Never run inline compaction within streaming Spark DeltaStreamer or Flink pipelines. Detach the write path from the compaction path:</p>
+<pre><code class="language-bash"># Ingestion execution command (Spark Streaming / DeltaStreamer)
+# Write fast, skip inline compaction completely, only schedule it.
+--conf spark.hoodie.compact.inline=false \
+--conf spark.hoodie.compact.schedule.inline=true \
+--conf spark.hoodie.compact.inline.max.delta.commits=5
+</code></pre>
+<p>Execute a dedicated compaction job as an independent cluster daemon:</p>
+<pre><code class="language-bash">spark-submit --class org.apache.hudi.utilities.HoodieCompactor \
+  --master yarn \
+  --driver-memory 8G \
+  --executor-memory 16G \
+  --executor-cores 4 \
+  --conf spark.executor.memoryOverhead=4096 \
+  hudi-utilities-bundle_2.12-0.14.0.jar \
+  --base-path s3://prod-lakehouse-data/core_entities \
+  --table-name core_entities \
+  --schema-provider-class org.apache.hudi.utilities.schema.SchemaRegistryProvider \
+  --continuous \
+  --hoodie-conf hoodie.compaction.strategy=org.apache.hudi.table.action.compact.strategy.BoundedIOCompactionStrategy \
+  --hoodie-conf hoodie.compaction.target.io=1048576 \
+  --hoodie-conf hoodie.compaction.logfile.num.threshold=2
+</code></pre>
+<h3>2. Index Selection for Write-Amplification Elimination</h3>
+<pre><code>                                +-------------------+
+                                | Select Index Type |
+                                +---------+---------+
+                                          |
+             +----------------------------+----------------------------+
+             |                                                         |
+    Is Primary Key Hashed /                  Are Record Keys Monotonically
+    Predictable &amp; Partitioned?               Increasing (Timestamps / UUIDs)?
+             |                                                         |
+            YES                                                       YES
+             v                                                         v
+    +------------------+                                      +------------------+
+    |   BUCKET INDEX   |                                      |   BLOOM INDEX    |
+    |  (Zero Shuffle)  |                                      |  (Bounded Range) |
+    +------------------+                                      +------------------+
+             |                                                         |
+            NO                                                        NO
+             +----------------------------+----------------------------+
+                                          |
+                                          v
+                              +------------------------+
+                              |  RECORD LEVEL INDEX    |
+                              | (Ultra-Fast Point Lookups)
+                              +------------------------+
+</code></pre>
+<ul>
+<li><strong>Bucket Indexing</strong>: Eliminates the index shuffle phase. Records route directly to static buckets calculated by hash code:
+  <code>properties
+  hoodie.index.type=BUCKET
+  hoodie.index.bucket.engine=SIMPLE
+  hoodie.bucket.index.hash.field=customer_id
+  hoodie.bucket.index.num.buckets=128</code></li>
+<li><strong>Record Level Index (RLI)</strong>: Uses Hudi's metadata table (backed by internal HFiles) to perform index lookups instead of scanning Bloom filters across every Parquet footer. Set:
+  <code>properties
+  hoodie.metadata.record.index.enable=true
+  hoodie.index.type=RECORD_INDEX</code></li>
+</ul>
+<hr />
+<h2>4. Cloud Object Store Cost &amp; IOPS Optimization Audit</h2>
+<p>Improper timeline, metadata, and write configurations can lead to high S3/GCS/ADLS costs due to excessive <code>LIST</code> and <code>PUT</code> request rates and uncleaned multi-version objects.</p>
+<h3>Cloud Storage Performance and Cost Controls</h3>
+<pre><code>                        CLOUD OBJECT STORE DEFENSIVE DESIGN
+
+       Prefix Hotspot Protection                 Storage Lifecycle Rule
+  +---------------------------------+      +---------------------------------+
+  | Partition: customer_id_hash=4a/ |      | .hoodie/ (Timeline Metadata)   |
+  | Target S3 Request Limits:       |      | -&gt; Retain for 30 days           |
+  | &gt; 3,500 PUT/POST/DELETE per sec |      | Active Base/Log Parquet Files   |
+  | &gt; 5,500 GET per sec per prefix  |      | -&gt; Transition to Glacier/Cold   |
+  +---------------------------------+      |    after 90 days via lifecycle  |
+                                           +---------------------------------+
+</code></pre>
+<ol>
+<li><strong>Mitigate S3 503 Slow Down (Prefix Partitioning)</strong>:</li>
+<li>S3 allows 3,500 <code>PUT</code>/<code>POST</code>/<code>DELETE</code> and 5,500 <code>GET</code> requests per second per prefix.</li>
+<li>
+<p>If not partitioning by date, avoid static partition names. Use <code>hoodie.datasource.write.keygenerator.class=org.apache.hudi.keygen.CustomKeyGenerator</code> and inject hash prefixes into high-throughput ingestion paths.</p>
+</li>
+<li>
+<p><strong>Reduce LIST API Charges via the Metadata Table</strong>:</p>
+</li>
+<li>Standard Spark file listing executes deep recursive <code>LIST</code> calls. For a 10TB table, this can generate millions of billable API requests every few minutes.</li>
+<li>
+<p>Enforce direct reads from the internal metadata partition:
+     <code>properties
+     hoodie.metadata.enable=true
+     hoodie.metadata.index.column.stats.enable=true
+     hoodie.file.listing.parallelism=200</code></p>
+</li>
+<li>
+<p><strong>Active Cleaner &amp; Archival Automation</strong>:</p>
+</li>
+<li>Set timeline controls to avoid storing hundreds of uncleaned commits. Each uncleaned commit keeps obsolete base and log files on the cloud store, driving up GB-month charges.</li>
+</ol>
+<pre><code class="language-properties"># Sane Enterprise Retention Configurations
+hoodie.cleaner.policy=KEEP_LATEST_COMMITS
+hoodie.cleaner.commits.retained=10
+hoodie.clean.async=true
+hoodie.cleaner.parallelism=128
+
+# Archival Boundaries (Keep timeline files count below 200)
+hoodie.keep.min.commits=24
+hoodie.keep.max.commits=30
+hoodie.archive.async=true
+</code></pre>
+<hr />
+<h2>5. Production Troubleshooting Runbook &amp; Swipe File</h2>
+<p>Use these operational runbooks for immediate triage during production incidents.</p>
+<h3>Runbook 1: S3/GCS HTTP 503 "Slow Down" Rate Exceeded</h3>
+<ul>
+<li><strong>Symptom</strong>: Ingestion or compaction fails with <code>AmazonS3Exception: 503 Slow Down</code> or <code>GoogleJsonResponseException: 429 Too Many Requests</code>.</li>
+<li><strong>Root Cause</strong>: High parallelism configurations (<code>hoodie.cleaner.parallelism</code>, <code>hoodie.metadata.listing.parallelism</code>, or write tasks) exceed the cloud object store's per-prefix request ceiling.</li>
+<li><strong>Immediate Mitigation</strong>:</li>
+<li>Reduce cleaner and listing concurrency.</li>
+<li>Throttle the max retry backoff in your Spark cluster.</li>
+</ul>
+<pre><code class="language-properties"># Add to spark-defaults.conf
+spark.hadoop.fs.s3a.connection.maximum=500
+spark.hadoop.fs.s3a.paging.maximum=1000
+spark.hadoop.fs.s3a.retry.limit=20
+spark.hadoop.fs.s3a.retry.interval=500ms
+
+# Add to Hudi Properties
+hoodie.cleaner.parallelism=16
+hoodie.file.listing.parallelism=16
+hoodie.metadata.dir.listing.parallelism=16
+</code></pre>
+<hr />
+<h3>Runbook 2: Spark Executor Out of Memory (OOM Exit Code 137)</h3>
+<ul>
+<li><strong>Symptom</strong>: Container killed by YARN/K8s: <code>ExecutorLostFailure (exit code 137, cause: Container killed on request. Exit code is 137)</code>. Disk spill sizes exceed multiple gigabytes per task during indexing or MoR delta log reads.</li>
+<li><strong>Root Cause</strong>: Memory constraints during the write merge phase, or off-heap allocations for RocksDB/Parquet decoding exceeding default container boundaries.</li>
+<li><strong>Immediate Mitigation</strong>:</li>
+<li>Increase container memory overhead to accommodate off-heap buffers.</li>
+<li>Reduce max memory allocated to in-flight appends.</li>
+</ul>
+<pre><code class="language-bash"># Correcting via spark-submit arguments
+--conf spark.executor.memory=12g \
+--conf spark.executor.memoryOverhead=4096 \
+--conf spark.sql.shuffle.partitions=400 \
+--conf spark.hoodie.memory.merge.fraction=0.40 \
+--conf spark.hoodie.memory.compaction.fraction=0.40 \
+--conf spark.hoodie.memory.merge.max.size=1073741824 \
+--conf spark.hoodie.upsert.shuffle.parallelism=400
+</code></pre>
+<hr />
+<h3>Runbook 3: Driver Freeze / Endless Garbage Collection on Timeline Listing</h3>
+<ul>
+<li><strong>Symptom</strong>: The Spark driver becomes unresponsive before writing any data. Thread dumps show the driver thread stuck in <code>HoodieActiveTimeline.readCommitMetadata()</code>.</li>
+<li><strong>Root Cause</strong>: Unmanaged Hudi timeline. Thousands of small metadata files have accumulated in <code>.hoodie/</code> because archiving is failing or disabled.</li>
+<li><strong>Immediate Mitigation</strong>:</li>
+<li>Trigger an emergency compaction and archival run via the Hudi CLI.</li>
+<li>Force smaller archive boundaries.</li>
+</ul>
+<pre><code class="language-bash"># Connect with Hudi CLI to diagnose
+hudi-cli.sh
+hudi:core_entities&gt; connect --path s3://prod-lakehouse-data/core_entities
+hudi:core_entities&gt; show rollbacks
+hudi:core_entities&gt; show compactions
+# If commits &gt; 1,000, trigger force archive
+hudi:core_entities&gt; archive run --minCommits 10 --maxCommits 20
+</code></pre>
+<p>To permanently prevent recurrence, inject this into the pipeline write options:</p>
+<pre><code class="language-properties">hoodie.archive.automatic=true
+hoodie.keep.min.commits=20
+hoodie.keep.max.commits=28
+hoodie.commits.archival.batch=10
+</code></pre>
+<hr />
+<h3>Runbook 4: Asynchronous Compaction Starvation on Streaming Ingest</h3>
+<ul>
+<li><strong>Symptom</strong>: Streaming queries read slowly; base files are surrounded by 40+ delta log files (<code>.log.1</code>, <code>.log.2</code> ... <code>.log.40</code>). Asynchronous compaction jobs fail to complete or fall behind ingest commits.</li>
+<li><strong>Root Cause</strong>: Ingestion commit rates exceed compaction throughput, resulting in unbounded compaction debt.</li>
+<li><strong>Immediate Mitigation</strong>:</li>
+<li>Cap the compaction run duration using a bounded I/O strategy.</li>
+<li>Restrict compaction candidate selection to the most log-heavy partitions.</li>
+</ul>
+<pre><code class="language-properties"># Enforce bounded compaction execution
+hoodie.compaction.strategy=org.apache.hudi.table.action.compact.strategy.BoundedIOCompactionStrategy
+# Limit total I/O to process per run (in MB): e.g., 500GB max per run
+hoodie.compaction.target.io=524288
+# Target partitions with the deepest log degradation first
+hoodie.compaction.logfile.num.threshold=3
+# Prevent compaction from picking up brand-new commits mid-flight
+hoodie.compaction.lazy.block.read=true
+</code></pre>
+<hr />
+<h2>6. Production-Ready Configuration Profiles</h2>
+<p>These configuration profiles are pre-validated templates ready for copy-paste deployment.</p>
+<h3>Profile A: High-Throughput CDC Streaming Ingest (Flink MoR with Bucket Index)</h3>
+<p>Use this pattern for database CDC ingestion (e.g., Debezium to Kafka to Hudi MoR) processing 10,000+ operations/second without partition skew.</p>
+<pre><code class="language-sql">CREATE CATALOG hudi_catalog WITH (
+  'type' = 'hudi',
+  'mode' = 'hms'
+);
+
+USE CATALOG hudi_catalog;
+
+CREATE TABLE default.cdc_orders_mor (
+  order_id VARCHAR(64) PRIMARY KEY NOT ENFORCED,
+  customer_id VARCHAR(64),
+  order_status VARCHAR(32),
+  order_amount DECIMAL(10, 2),
+  updated_at TIMESTAMP(3),
+  order_date VARCHAR(10)
+)
+PARTITIONED BY (order_date)
+WITH (
+  'connector' = 'hudi',
+  'path' = 's3a://prod-lakehouse-data/cdc_orders_mor',
+  'table.type' = 'MERGE_ON_READ',
+
+  -- Indexing Tuning (Bucket Index: Hash partition, zero shuffle overhead)
+  'index.type' = 'BUCKET',
+  'hoodie.bucket.index.hash.field' = 'order_id',
+  'hoodie.bucket.index.num.buckets' = '32',
+
+  -- Target File Sizing Options
+  'write.task.max.size' = '1024',
+  'write.parquet.max.file.size' = '134217728',
+  'write.parquet.small.file.limit' = '104857600',
+
+  -- Async Cleaning and Timeline Protections
+  'clean.async.enabled' = 'true',
+  'clean.retain_commits' = '8',
+  'archive.min_commits' = '16',
+  'archive.max_commits' = '24',
+
+  -- Async Compaction via Write Pipeline (Inline schedule, external runner)
+  'compaction.schedule.enabled' = 'true',
+  'compaction.async.enabled' = 'false',
+  'compaction.trigger.strategy' = 'NUM_COMMITS',
+  'compaction.delta_commits' = '5',
+
+  -- S3 Rate Limit / Write Memory Guardrails
+  'write.rate.limit' = '0',
+  'write.merge.max_memory' = '512'
+);
+</code></pre>
+<hr />
+<h3>Profile B: Enterprise CDC DeltaStreamer Micro-Batch (Spark MoR with RLI)</h3>
+<p>Use this configuration for a production Spark DeltaStreamer job ingesting JSON or Avro events from Kafka into an enterprise MoR table using the Record Level Index (RLI).</p>
+<p>Save this as <code>delta_streamer_production.properties</code>:</p>
+<pre><code class="language-properties"># ----------------------------------------------------------------------
+# Table Architecture Base Configuration
+# ----------------------------------------------------------------------
+hoodie.database.name=core_lakehouse
+hoodie.table.name=customer_events_mor
+hoodie.datasource.write.recordkey.field=event_id
+hoodie.datasource.write.partitionpath.field=event_region
+hoodie.datasource.write.precombine.field=event_timestamp
+hoodie.datasource.write.table.type=MERGE_ON_READ
+hoodie.datasource.write.keygenerator.class=org.apache.hudi.keygen.SimpleKeyGenerator
+
+# ----------------------------------------------------------------------
+# Record Level Index (RLI) Configuration: Eliminates Bloom Scans
+# ----------------------------------------------------------------------
+hoodie.metadata.enable=true
+hoodie.metadata.record.index.enable=true
+hoodie.index.type=RECORD_INDEX
+hoodie.metadata.index.column.stats.enable=true
+
+# ----------------------------------------------------------------------
+# File Sizing &amp; Bin Packing Protections
+# ----------------------------------------------------------------------
+hoodie.parquet.max.file.size=134217728
+hoodie.parquet.small.file.limit=104857600
+hoodie.parquet.compression.codec=zstd
+hoodie.parquet.compression.level=3
+
+# ----------------------------------------------------------------------
+# Write Memory Buffers &amp; Spill Bounds
+# ----------------------------------------------------------------------
+hoodie.memory.merge.fraction=0.60
+hoodie.memory.merge.max.size=1073741824
+hoodie.upsert.shuffle.parallelism=256
+hoodie.insert.shuffle.parallelism=256
+
+# ----------------------------------------------------------------------
+# Compaction Strategy: Decoupled &amp; Scheduled Only
+# ----------------------------------------------------------------------
+hoodie.compact.inline=false
+hoodie.compact.schedule.inline=true
+hoodie.compact.inline.max.delta.commits=6
+
+# ----------------------------------------------------------------------
+# Cleaner and Archival Tuning (Strict retention for cloud storage cost control)
+# ----------------------------------------------------------------------
+hoodie.cleaner.policy=KEEP_LATEST_COMMITS
+hoodie.cleaner.commits.retained=12
+hoodie.clean.async=true
+hoodie.cleaner.parallelism=64
+hoodie.keep.min.commits=20
+hoodie.keep.max.commits=28
+hoodie.archive.async=true
+</code></pre>
+<p>Run the pipeline using this launch script:</p>
+<p>```bash</p>
+<h1>!/usr/bin/env bash</h1>
+<p>set -euo pipefail</p>
+<p>SPARK_HOME="/usr/lib/spark"
+HUDI_UTILITIES_JAR="/usr/lib/hudi/hudi-utilities-bundle_2.12-0.14.0.jar"</p>
+<p>${SPARK_HOME}/bin/spark-submit \
+  --master yarn \
+  --deploy-mode cluster \
+  --name "hudi-stream-customer-events" \
+  --driver-memory 8G \
+  --driver-cores 2 \
+  --executor-memory 12G \
+  --executor-cores 4 \
+  --num-executors 16 \
+  --conf spark.executor.memoryOverhead=3072 \
+  --conf spark.sql.shuffle.partitions=256 \
+  --conf spark.default.parallelism=256 \
+  --conf spark.driver.maxResultSize=4G \
+  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+  --conf spark.kryoserializer.buffer.max=512m \
+  --conf spark.sql.streaming.forceDeleteTempCheckpointLocation=true \
+  --conf spark.hadoop.fs.s3a.fast.upload=true \
+  --conf spark.hadoop.fs.s3a.connection.maximum=200 \
+  --class org.apache.hudi.utilities.streamer.HoodieStreamer \
+  ${HUDI_UTILITIES_JAR} \
+  --table-type MERGE_ON_READ \
+  --target-base-path s3a://prod-lakehouse-data/customer_events_mor \
+  --target-table customer_events_mor \
+  --props file:///etc/hudi/conf/delta_streamer_production.properties \
+  --source-class org.apache.hudi.utilities.sources.JsonKafkaSource \
+  --source-ordering-field event_timestamp \
+  --schemaprovider-class org.apache.hudi.utilities.schema.SchemaRegistryProvider \
+  --continuous \
+  --min-sync-interval-seconds 30 \
+  --enable-hive-sync \
+  --hoodie-conf hoodie.datasource.hive_sync.use_jdbc=false \
+  --hoodie-conf hoodie.datasource.hive_sync.mode=hms \
+  --hoodie-conf hoodie.datasource.hive_sync.database=core_lakehouse \
+  --hoodie-conf hoodie.datasource.hive_sync.table=customer_events_mor</p>
+</body>
+</html>
