@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production DSPy Declarative Agent & Compiler Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Declarative Agent Foundations &amp; DSPy Core Architecture</h1>
+<p>The dominant failure mode in enterprise LLM engineering is the "Prompt-and-Pray" loop: developers write verbose, brittle system prompts, surround them with brittle string-formatting logic, chain them with imperative frameworks, and discover that a 0.01% drift in model weights or a minor change in user input collapses the system's output schema.</p>
+<p>DSPy fundamentally shifts this paradigm. Borrowing directly from the abstractions of PyTorch, DSPy separates the <strong>logic of your program</strong> (declarative modules and typed signatures) from the <strong>mechanics of its optimization</strong> (prompt text, in-context exemplars, and model parameters). Instead of manually tweaking prompts, you define input/output contracts, define a quantitative evaluation metric, and allow automated teleprompters (compilers) to search the parameter space of prompt prefixes and dynamic few-shot demonstrations to systematically maximize that metric.</p>
+<hr />
+<h2>1. The Declarative Paradigm Shift</h2>
+<p>Traditional prompt engineering combines instructions, few-shot examples, retrieval context, and output parsing rules into unstructured string templates. DSPy refactors this architecture into modular, parameterizable computation graphs.</p>
+<h3>Architectural Comparison: Imperative Pipelines vs. Declarative DSPy</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architectural Dimension</th>
+<th style="text-align: left;">Imperative Prompt Engineering (LangChain, Raw API Calls)</th>
+<th style="text-align: left;">Declarative Agent Engineering (DSPy)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Interface Definition</strong></td>
+<td style="text-align: left;">Unstructured text strings; regex or JSON schema parsing forced via prompt hacking.</td>
+<td style="text-align: left;">Strongly typed <code>dspy.Signature</code> classes with field descriptions, types, and constraints.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Logic &amp; Control Flow</strong></td>
+<td style="text-align: left;">Monolithic prompt chains; hard-coded string templates containing embedded domain logic.</td>
+<td style="text-align: left;">Decoupled <code>dspy.Module</code> pipelines (<code>Predict</code>, <code>ChainOfThought</code>, <code>ReAct</code>, custom graphs).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Few-Shot Exemplar Selection</strong></td>
+<td style="text-align: left;">Static few-shot lists hardcoded into templates; manual vector-similarity matching without validation.</td>
+<td style="text-align: left;">Dynamic bootstrapping (<code>BootstrapFewShot</code>, <code>MIPROv2</code>) targeting verified traces that pass metric validation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Model Portability</strong></td>
+<td style="text-align: left;">Extreme coupling. Moving from <code>gpt-4o</code> to <code>claude-3-5-sonnet</code> or an open-source model (<code>meta-llama/Llama-3-70B</code>) requires rewriting prompt tokens.</td>
+<td style="text-align: left;">Model-agnostic signatures. The compiler re-compiles instructions and exemplars tailored to the target model's latent inductive biases.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Optimization Vector</strong></td>
+<td style="text-align: left;">Manual prompt tuning; intuitive trial-and-error; non-deterministic debugging.</td>
+<td style="text-align: left;">Algorithmic optimization over discrete instruction spaces and exemplar selections driven by scalar/compound loss functions.</td>
+</tr>
+</tbody>
+</table>
+<h3>The Three Fallacies of Imperative Prompting</h3>
+<ol>
+<li><strong>The In-Context Instruction Fallacy</strong>: Assuming an LLM will strictly obey negative constraints (e.g., <code>"Never output markdown ticks"</code>) as context length scales beyond 8,000 tokens.</li>
+<li><strong>The Hardcoded Few-Shot Fallacy</strong>: Manually selecting three "gold standard" examples. If an example possesses hidden latent features that trigger false-positive heuristics in your target LLM, you bake systematic bias into every downstream call.</li>
+<li><strong>The Static Prompt Fallacy</strong>: Assuming that an optimized prompt for model version $N$ remains optimal for model version $N+1$. Upstream model weight updates systematically break hand-tuned prompts; compiled programs simply require re-running an automated optimization pass.</li>
+</ol>
+<hr />
+<h2>2. DSPy Core Primitives: Signatures and Modules</h2>
+<h3>2.1 Typed Signatures</h3>
+<p>A <code>Signature</code> in DSPy defines the functional contract of an LLM call: what inputs are required, what outputs must be returned, and the semantic intent of the transformation. </p>
+<p>Signatures can be defined inline using shorthand notation (<code>"question -&gt; answer"</code>), but enterprise systems require class-based signatures with explicit metadata and validation rules via <code>dspy.InputField</code> and <code>dspy.OutputField</code>.</p>
+<pre><code class="language-python">import dspy
+from typing import List
+from pydantic import BaseModel, Field
+
+class EntityExtractionSchema(BaseModel):
+    name: str = Field(description=&quot;Normalized name of the legal entity or person&quot;)
+    category: str = Field(description=&quot;Classification: ORG, PERSON, GOV, or PRODUCT&quot;)
+    confidence_score: float = Field(description=&quot;Extraction confidence between 0.0 and 1.0&quot;, ge=0.0, le=1.0)
+
+class RegulatoryComplianceAssessment(dspy.Signature):
+    &quot;&quot;&quot;Analyze enterprise operational actions against SEC and FINRA regulatory frameworks.
+    Produces a risk classification score and structured entity disclosures.&quot;&quot;&quot;
+
+    context_dossier: str = dspy.InputField(
+        prefix=&quot;REGULATORY_DOSSIER:&quot;,
+        desc=&quot;Consolidated background facts, transactions, and corporate transcripts.&quot;
+    )
+    compliance_target: str = dspy.InputField(
+        prefix=&quot;TARGET_REGULATION:&quot;,
+        desc=&quot;The specific statutory code (e.g., FINRA Rule 2111, Sarbanes-Oxley Section 404).&quot;
+    )
+
+    chain_of_custody_log: List[str] = dspy.OutputField(
+        prefix=&quot;AUDIT_TRAIL:&quot;,
+        desc=&quot;Chronological list of events identified in the dossier.&quot;
+    )
+    extracted_entities: List[EntityExtractionSchema] = dspy.OutputField(
+        prefix=&quot;ENTITIES_DETECTED:&quot;,
+        desc=&quot;Typed, schema-validated corporate and individual entities subject to the regulation.&quot;
+    )
+    non_compliance_severity: float = dspy.OutputField(
+        prefix=&quot;RISK_INDEX:&quot;,
+        desc=&quot;Calculated risk score from 0.0 (fully compliant) to 1.0 (egregious non-compliance).&quot;
+    )
+    rationale: str = dspy.OutputField(
+        prefix=&quot;LEGAL_ANALYSIS:&quot;,
+        desc=&quot;Deep legal analysis citing specific sections within the dossier that ground the score.&quot;
+    )
+</code></pre>
+<hr />
+<h3>2.2 Built-in DSPy Modules</h3>
+<p>DSPy comes with production-tested execution modules that parameterize how an LLM processes a <code>Signature</code>.</p>
+<pre><code>                    +---------------------------+
+                    |      dspy.Signature       |
+                    | (Input and Output Fields) |
+                    +---------------------------+
+                                  |
+         +------------------------+------------------------+
+         |                        |                        |
+         v                        v                        v
++------------------+    +--------------------+    +------------------+
+|   dspy.Predict   |    | dspy.ChainOfThought|    |    dspy.ReAct    |
+| Direct mapping;  |    | Inject dynamic     |    | Interleave tool  |
+| zero reasoning   |    | latent reasoning   |    | execution with   |
+| overhead.        |    | steps.             |    | thought loops.   |
++------------------+    +--------------------+    +------------------+
+</code></pre>
+<ol>
+<li><strong><code>dspy.Predict</code></strong>: The atomic module. It maps the signature directly to an LLM prompt. It carries zero reasoning overhead and should only be used for deterministic classification, structured serialization, or non-complex semantic translation.</li>
+<li><strong><code>dspy.ChainOfThought</code></strong>: Automatically injects a dynamic reasoning step (<code>Reasoning: Let's think step by step in order to...</code>) <em>before</em> the output fields are populated. It intercepts the forward pass, forces the generation of an unconstrained scratchpad, and binds that scratchpad to the final output fields.</li>
+<li><strong><code>dspy.ReAct</code></strong>: Implements the Reasoning + Acting loop. It equips an LLM with external tools (Python callables), interleaving explicit thoughts, action emissions, tool executions, and observation injections until an exit condition or iteration limit is reached.</li>
+<li><strong><code>dspy.MultiChainComparison</code></strong>: Gathers $N$ candidate reasoning paths and responses generated by prior modules and performs a synthetic comparative consensus pass. It identifies factual overlap, resolves contradictions, and outputs a single calibrated result.</li>
+</ol>
+<hr />
+<h3>2.3 Custom Composite Modules: Enterprise Financial Auditor</h3>
+<p>The following production module implements a multi-stage audit system. It combines retrieval orchestration, chain-of-thought analysis, defensive consistency verification, and comparative synthesis.</p>
+<pre><code class="language-python">import dspy
+from typing import List, Dict, Any
+
+class ExtractAuditableClaims(dspy.Signature):
+    &quot;&quot;&quot;Deconstruct an enterprise financial report into discrete, auditable financial assertions.&quot;&quot;&quot;
+    report_text: str = dspy.InputField(desc=&quot;Raw text segment from an enterprise 10-K or 8-K filing.&quot;)
+    extracted_claims: List[str] = dspy.OutputField(desc=&quot;Exhaustive list of direct financial and operational claims.&quot;)
+
+class VerifyClaimAgainstEvidence(dspy.Signature):
+    &quot;&quot;&quot;Verify an explicit claim against an authoritative retrieved ledger statement.&quot;&quot;&quot;
+    claim: str = dspy.InputField(desc=&quot;A single auditable assertion.&quot;)
+    ledger_evidence: str = dspy.InputField(desc=&quot;Verified raw financial records or ledger balances.&quot;)
+    verdict: str = dspy.OutputField(desc=&quot;Status: SUPPORTED, REFUTED, or INSUFFICIENT_EVIDENCE.&quot;)
+    discrepancy_delta: float = dspy.OutputField(desc=&quot;Numerical variance detected, 0.0 if perfectly matching.&quot;)
+    justification: str = dspy.OutputField(desc=&quot;Technical analysis detailing why the evidence supports or refutes the claim.&quot;)
+
+class EnterpriseFinancialAuditor(dspy.Module):
+    def __init__(self, retrieval_engine: Any, max_claims: int = 5):
+        super().__init__()
+        self.retrieval_engine = retrieval_engine
+        self.max_claims = max_claims
+
+        # Sub-modules declared as instance attributes so the DSPy compiler
+        # can register their signatures and recursively optimize them.
+        self.claim_extractor = dspy.ChainOfThought(ExtractAuditableClaims)
+        self.claim_verifier = dspy.ChainOfThought(VerifyClaimAgainstEvidence)
+        self.synthesizer = dspy.MultiChainComparison(VerifyClaimAgainstEvidence)
+
+    def forward(self, report_text: str) -&gt; dspy.Prediction:
+        # Step 1: Deconstruct filing into discrete components
+        claims_result = self.claim_extractor(report_text=report_text)
+        candidate_claims = claims_result.extracted_claims[:self.max_claims]
+
+        audit_records = []
+        overall_discrepancy = 0.0
+        flagged_count = 0
+
+        for claim in candidate_claims:
+            # Step 2: Query authoritative ledger via retrieval engine
+            retrieved_ledger_chunks = self.retrieval_engine(claim, k=2)
+            evidence_str = &quot;\n&quot;.join(retrieved_ledger_chunks)
+
+            # Step 3: Run verification forward pass
+            verification = self.claim_verifier(
+                claim=claim,
+                ledger_evidence=evidence_str
+            )
+
+            discrepancy = float(verification.discrepancy_delta or 0.0)
+            overall_discrepancy += discrepancy
+
+            if verification.verdict in [&quot;REFUTED&quot;, &quot;INSUFFICIENT_EVIDENCE&quot;]:
+                flagged_count += 1
+
+            audit_records.append({
+                &quot;claim&quot;: claim,
+                &quot;verdict&quot;: verification.verdict,
+                &quot;discrepancy_delta&quot;: discrepancy,
+                &quot;justification&quot;: verification.justification,
+                &quot;reasoning&quot;: verification.reasoning
+            })
+
+        return dspy.Prediction(
+            audit_records=audit_records,
+            total_claims_audited=len(candidate_claims),
+            total_discrepancy=overall_discrepancy,
+            high_risk_flag=(flagged_count &gt; 0 or overall_discrepancy &gt; 10000.0)
+        )
+</code></pre>
+<hr />
+<h2>3. Quantitative Metric Engineering</h2>
+<p>A DSPy metric is not a passive logging function. It is a formal programmatic objective function that guides the compilation process. It evaluates an execution trace and maps it to a scalar value (typically $[0.0, 1.0]$) or a strict boolean flag.</p>
+<pre><code>       +-------------------------------------------------------------+
+       |                     DSPy Compiler Engine                    |
+       +-------------------------------------------------------------+
+                                      |
+                           Generates Hypothesis
+                           (Traces / Candidates)
+                                      |
+                                      v
+       +-------------------------------------------------------------+
+       |                  dspy.Evaluation / Metric                   |
+       |                                                             |
+       |  metric(gold, pred, trace=None) -&gt; float | bool             |
+       |                                                             |
+       |  +-------------------------------------------------------+  |
+       |  |  Validation Mode: trace is None.                     |  |
+       |  |  Evaluates end-to-end output against gold labels.      |  |
+       |  +-------------------------------------------------------+  |
+       |  |  Optimization Mode: trace is not None.               |  |
+       |  |  Penalizes intermediate failures, tool misuse,        |  |
+       |  |  hallucinations, and excessive latency.                |  |
+       |  +-------------------------------------------------------+  |
+       +-------------------------------------------------------------+
+                                      |
+                          Updates Prompt / Weights
+                                      |
+                                      v
+       +-------------------------------------------------------------+
+       |                 Optimal Compiled Pipeline                   |
+       +-------------------------------------------------------------+
+</code></pre>
+<h3>3.1 The Metric Execution Contract</h3>
+<p>A DSPy metric must implement the signature:
+$$\text{metric}(\text{gold: Example}, \text{pred: Prediction}, \text{trace: Optional[Trace]} = \text{None}) \to \text{float} \mid \text{bool}$$</p>
+<p>The <code>trace</code> parameter determines the execution context:
+- <strong>Evaluation Mode (<code>trace is None</code>)</strong>: The system runs downstream validation. The metric assesses whether the final output satisfies end-to-end criteria.
+- <strong>Optimization Mode (<code>trace is not None</code>)</strong>: The compiler is actively generating traces during search. If <code>trace</code> is provided, the metric can inspect intermediate steps, penalize structural failures, and ensure the agent solved the problem through valid reasoning rather than lucky hallucinations.</p>
+<h3>3.2 Production Metric: Multi-Dimensional Compound Scorer</h3>
+<p>In enterprise systems, single-metric evaluations (such as standard ROUGE or exact match) fail because agents often achieve high semantic similarity while hallucinating critical facts or violating runtime schema constraints. </p>
+<p>Use this production-grade, multi-dimensional compound metric that enforces:
+1. Exact Schema Conformance
+2. Hallucination Penalization via Context Grounding
+3. Reasoning Path Quality (Scratchpad Length &amp; Structure)
+4. Target Semantic Alignment</p>
+<pre><code class="language-python">import json
+import re
+from typing import Optional, Any
+
+def audit_quality_metric(gold: dspy.Example, pred: dspy.Prediction, trace: Optional[Any] = None) -&gt; float:
+    &quot;&quot;&quot;
+    Computes a deterministic, multi-dimensional quality score between 0.0 and 1.0.
+
+    Weights Breakdown:
+    - 0.30: Structural/Type Integrity (Does the prediction contain valid types/structures?)
+    - 0.30: Fact Grounding (Are the cited facts physically present in the input context?)
+    - 0.20: Reasoning Soundness (Did the module execute a non-vacuous chain of thought?)
+    - 0.20: Core Answer Accuracy (Does verdict match gold criteria?)
+    &quot;&quot;&quot;
+    score = 0.0
+
+    # ---------------------------------------------------------
+    # Dimension 1: Structural &amp; Type Integrity (Weight: 0.30)
+    # ---------------------------------------------------------
+    structure_score = 0.0
+    if hasattr(pred, &quot;audit_records&quot;) and isinstance(pred.audit_records, list):
+        if len(pred.audit_records) &gt; 0:
+            # Check fields inside records
+            first_record = pred.audit_records[0]
+            required_keys = {&quot;claim&quot;, &quot;verdict&quot;, &quot;discrepancy_delta&quot;, &quot;justification&quot;}
+            if isinstance(first_record, dict) and required_keys.issubset(first_record.keys()):
+                if isinstance(first_record[&quot;discrepancy_delta&quot;], (int, float)):
+                    structure_score = 1.0
+                else:
+                    structure_score = 0.5
+            else:
+                structure_score = 0.3
+    score += 0.30 * structure_score
+
+    # ---------------------------------------------------------
+    # Dimension 2: Fact Grounding &amp; Anti-Hallucination (Weight: 0.30)
+    # ---------------------------------------------------------
+    grounding_score = 1.0
+    # Context must contain claims made in the audit records
+    report_source = gold.report_text.lower()
+
+    if hasattr(pred, &quot;audit_records&quot;) and isinstance(pred.audit_records, list):
+        for record in pred.audit_records:
+            claim_text = record.get(&quot;claim&quot;, &quot;&quot;).lower()
+            # Tokenize claim into significant words (&gt; 4 chars)
+            significant_tokens = [w for w in re.findall(r'\b\w+\b', claim_text) if len(w) &gt; 4]
+            if significant_tokens:
+                matches = sum(1 for token in significant_tokens if token in report_source)
+                ratio = matches / len(significant_tokens)
+                if ratio &lt; 0.60:  # More than 40% of tokens appear out of thin air
+                    grounding_score -= (0.5 / max(1, len(pred.audit_records)))
+
+    grounding_score = max(0.0, grounding_score)
+    score += 0.30 * grounding_score
+
+    # ---------------------------------------------------------
+    # Dimension 3: Reasoning Depth Verification (Weight: 0.20)
+    # ---------------------------------------------------------
+    reasoning_score = 0.0
+    if hasattr(pred, &quot;audit_records&quot;):
+        valid_reasoning_blocks = 0
+        for record in pred.audit_records:
+            reasoning = record.get(&quot;reasoning&quot;, &quot;&quot;)
+            # Ensure thought is not vacuous and contains minimum analysis tokens
+            if reasoning and len(reasoning.split()) &gt;= 15:
+                valid_reasoning_blocks += 1
+        if pred.audit_records:
+            reasoning_score = valid_reasoning_blocks / len(pred.audit_records)
+    score += 0.20 * reasoning_score
+
+    # ---------------------------------------------------------
+    # Dimension 4: Gold Standard Target Alignment (Weight: 0.20)
+    # ---------------------------------------------------------
+    accuracy_score = 0.0
+    if hasattr(gold, &quot;expected_risk_flag&quot;) and hasattr(pred, &quot;high_risk_flag&quot;):
+        if gold.expected_risk_flag == pred.high_risk_flag:
+            accuracy_score += 0.5
+
+    if hasattr(gold, &quot;min_expected_claims&quot;) and hasattr(pred, &quot;total_claims_audited&quot;):
+        if pred.total_claims_audited &gt;= gold.min_expected_claims:
+            accuracy_score += 0.5
+
+    score += 0.20 * accuracy_score
+
+    # ---------------------------------------------------------
+    # Compiler Hook Optimization Mode Tuning
+    # ---------------------------------------------------------
+    if trace is not None:
+        # In optimization mode, aggressively punish structural failure
+        # to prevent the teleprompter from selecting degenerate exemplars.
+        if structure_score &lt; 1.0:
+            return 0.0
+        # Heavily reward deterministic compliance
+        return score
+
+    return round(score, 4)
+</code></pre>
+<hr />
+<h2>4. The Compiler Lifecycle &amp; Teleprompter Taxonomy</h2>
+<p>In DSPy, an optimizer is known as a <strong>Teleprompter</strong>. Teleprompters are compiler algorithms that read your programmatic module, execute it against a training split using your metric, and systematically mutate the internal signatures and prompts.</p>
+<pre><code>+---------------------------------------------------------------------------------------------------+
+|                                       DSPy Teleprompter Landscape                                  |
++---------------------------------------------------------------------------------------------------+
+| Complexity | Teleprompter Optimizer             | Mechanism                                       |
+| :---       | :---                               | :---                                            |
+| LOW        | LabeledFewShot                     | Injects static, ground-truth examples.          |
+|            | BootstrapFewShot                   | Traces program execution; keeps metric-verified |
+|            |                                    | inputs/outputs as few-shot demos.               |
+|            | BootstrapFewShotWithRandomSearch   | Explores permutations of bootstrapped traces    |
+|            |                                    | across candidate pools.                         |
+|            | COPRO                              | Generates and searches instruction text variants|
+|            |                                    | via coordinate descent.                         |
+| HIGH       | MIPROv2                            | Jointly optimizes instruction prefixes AND      |
+|            |                                    | demonstration sets using Bayesian search.       |
++---------------------------------------------------------------------------------------------------+
+</code></pre>
+<h3>4.1 Teleprompter Selection Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Teleprompter</th>
+<th style="text-align: left;">Min Training Samples</th>
+<th style="text-align: left;">Search Cost (LM Calls)</th>
+<th style="text-align: left;">Modifies Instructions?</th>
+<th style="text-align: left;">Synthesizes Demonstrations?</th>
+<th style="text-align: left;">Primary Use-Case</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong><code>LabeledFewShot</code></strong></td>
+<td style="text-align: left;">5</td>
+<td style="text-align: left;">0 (Deterministic)</td>
+<td style="text-align: left;">No</td>
+<td style="text-align: left;">No (Uses provided labels)</td>
+<td style="text-align: left;">Baseline validation; establishes lower performance bound.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>BootstrapFewShot</code></strong></td>
+<td style="text-align: left;">10</td>
+<td style="text-align: left;">Low ($1\times \text{dataset}$)</td>
+<td style="text-align: left;">No</td>
+<td style="text-align: left;">Yes (Self-generated)</td>
+<td style="text-align: left;">Zero-overhead cold start; quickly grounds multi-hop reasoning.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>BootstrapFewShotWithRandomSearch</code></strong></td>
+<td style="text-align: left;">30</td>
+<td style="text-align: left;">Medium ($15\text{--}50\times \text{dataset}$)</td>
+<td style="text-align: left;">No</td>
+<td style="text-align: left;">Yes (Prunes invalid traces)</td>
+<td style="text-align: left;">High-reliability tasks with constrained context budgets.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>COPRO</code></strong></td>
+<td style="text-align: left;">50</td>
+<td style="text-align: left;">High ($30\text{--}100\times \text{dataset}$)</td>
+<td style="text-align: left;">Yes (Prefix mutation)</td>
+<td style="text-align: left;">No (Focuses on instruction prompts)</td>
+<td style="text-align: left;">Complex reasoning where standard manual prompts underperform.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MIPROv2</code></strong></td>
+<td style="text-align: left;">100+</td>
+<td style="text-align: left;">Very High ($50\text{--}200+\times \text{dataset}$)</td>
+<td style="text-align: left;">Yes (Bayesian optimization)</td>
+<td style="text-align: left;">Yes (Joint demonstration search)</td>
+<td style="text-align: left;">Enterprise production pipelines requiring peak model performance.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>4.2 The Five Phases of the DSPy Compilation Lifecycle</h3>
+<pre><code>[Phase 1: Instrumentation]
+  │ Define Module, Signatures, and Metric. Instantiate target and teacher LMs.
+  ▼
+[Phase 2: Trace Bootstrapping]
+  │ Execute module on training inputs. Filter traces where metric(gold, pred) == True.
+  ▼
+[Phase 3: Space Exploration (MIPROv2 / COPRO)]
+  │ Synthesize instruction variants; propose dynamic combinations of few-shot traces.
+  ▼
+[Phase 4: Objective Evaluation &amp; Selection]
+  │ Evaluate candidates against validation split. Identify Pareto-optimal configuration.
+  ▼
+[Phase 5: Serialization &amp; Deployment]
+  │ Export compiled instructions and exemplars to JSON artifacts for versioned deployment.
+</code></pre>
+<ol>
+<li><strong>Instrumentation</strong>: Define your pipeline cleanly as a <code>dspy.Module</code>, assign class-level typed <code>dspy.Signature</code>s, and establish your gold-standard evaluation set ($N=50\text{ to }200$ labeled inputs). Configure your primary execution <code>lm</code> and optional <code>teacher_lm</code>.</li>
+<li><strong>Trace Bootstrapping</strong>: The teleprompter executes your module's computation graph on the training inputs. Traces that trigger failure conditions or score below the metric threshold are discarded. Traces that pass the metric are collected into candidate demonstration pools.</li>
+<li><strong>Space Exploration</strong>: Advanced teleprompters (such as <code>MIPROv2</code>) analyze the collected candidate traces, generate prospective natural-language instructions for each signature, and assemble structural candidates that combine varying instruction prompts with different demonstration sets.</li>
+<li><strong>Objective Evaluation</strong>: Candidate configurations are systematically run against your validation set. Optimization algorithms (e.g., Tree-structured Parzen Estimators or random coordinate descent) home in on the configuration that maximizes your metric.</li>
+<li><strong>Serialization</strong>: The winning parameters—the optimized system instructions and the selected input/output trace exemplars—are serialized to an external JSON artifact using <code>.save()</code>. Your application loads this compiled profile into production using <code>.load()</code>, bypassing all manual prompt development.</li>
+</ol>
+<hr />
+<h2>5. End-to-End Enterprise Implementation Blueprint</h2>
+<p>The following production-ready script demonstrates the entire operational lifecycle: model configuration, modular pipeline declaration, dataset preparation, metric integration, pipeline compilation using <code>BootstrapFewShotWithRandomSearch</code>, assertion verification, and state serialization.</p>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>"""
+Enterprise Declarative DSPy Pipeline: Triage &amp; Root Cause Extraction Engine
+Architecture: Two-stage Pipeline (Extractor -&gt; Root Cause Analyzer)
+Optimization: BootstrapFewShotWithRandomSearch
+"""</p>
+<p>import os
+import dspy
+from typing import List, Optional
+from dspy.teleprompt import BootstrapFewShotWithRandomSearch</p>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>Step 1: Model Runtime Configuration</h1>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>We configure a high-throughput runtime LM (e.g., GPT-4o-mini) and an advanced</h1>
+<h1>teacher LM for trace compilation (e.g., GPT-4o).</h1>
+<p>PRIMARY_LM_KEY = os.getenv("OPENAI_API_KEY", "sk-mock-key-for-local-analysis")</p>
+<h1>Configure DSPy global settings</h1>
+<p>production_lm = dspy.LM('openai/gpt-4o-mini', api_key=PRIMARY_LM_KEY, temperature=0.0)
+teacher_lm = dspy.LM('openai/gpt-4o', api_key=PRIMARY_LM_KEY, temperature=0.7)
+dspy.settings.configure(lm=production_lm)</p>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>Step 2: Signatures Definition</h1>
+<h1>---------------------------------------------------------------------------</h1>
+<p>class ExtractSystemIncidents(dspy.Signature):
+    """Parse unstructured production incident dump and isolate concrete component failures."""
+    raw_logs: str = dspy.InputField(desc="Raw multi-service terminal and trace telemetry.")
+    impacted_services: List[str] = dspy.OutputField(desc="List of fully-qualified service names.")
+    observed_symptoms: List[str] = dspy.OutputField(desc="Specific anomalies observed in logs.")</p>
+<p>class SynthesizeRootCauseAnalysis(dspy.Signature):
+    """Generate high-conviction causal explanation linking symptoms to fundamental infrastructure defects."""
+    impacted_services: List[str] = dspy.InputField(desc="List of failed components.")
+    observed_symptoms: List[str] = dspy.InputField(desc="Parsed error indications.")
+    root_cause_summary: str = dspy.OutputField(desc="Deterministic assessment of root cause.")
+    remediation_command: str = dspy.OutputField(desc="Actionable shell/API command to resolve the failure.")
+    severity_level: str = dspy.OutputField(desc="Classification: SEV1, SEV2, or SEV3.")</p>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>Step 3: Composite Pipeline Definition</h1>
+<h1>---------------------------------------------------------------------------</h1>
+<p>class DiagnosticTriageAgent(dspy.Module):
+    def <strong>init</strong>(self):
+        super().<strong>init</strong>()
+        self.extractor = dspy.Predict(ExtractSystemIncidents)
+        self.analyzer = dspy.ChainOfThought(SynthesizeRootCauseAnalysis)</p>
+<pre><code>def forward(self, raw_logs: str) -&gt; dspy.Prediction:
+    # Step 1: Extract telemetry fields
+    extraction = self.extractor(raw_logs=raw_logs)
+
+    # Step 2: Analyze root cause with dynamic scratchpad
+    analysis = self.analyzer(
+        impacted_services=extraction.impacted_services,
+        observed_symptoms=extraction.observed_symptoms
+    )
+
+    return dspy.Prediction(
+        impacted_services=extraction.impacted_services,
+        observed_symptoms=extraction.observed_symptoms,
+        root_cause_summary=analysis.root_cause_summary,
+        remediation_command=analysis.remediation_command,
+        severity_level=analysis.severity_level,
+        reasoning=analysis.reasoning
+    )
+</code></pre>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>Step 4: Metric Design</h1>
+<h1>---------------------------------------------------------------------------</h1>
+<p>def incident_triage_metric(gold: dspy.Example, pred: dspy.Prediction, trace: Optional[any] = None) -&gt; float:
+    """
+    Validates structural validity, root-cause keyword matching, and remediation presence.
+    """
+    score = 0.0</p>
+<pre><code># 1. Structural Checks
+if not hasattr(pred, "impacted_services") or not hasattr(pred, "severity_level"):
+    return 0.0
+
+# Severity must match pre-approved domain enum
+if pred.severity_level in ["SEV1", "SEV2", "SEV3"]:
+    score += 0.20
+
+# 2. Golden Label Accuracy Matches
+if pred.severity_level == gold.expected_severity:
+    score += 0.30
+
+# Check if target services were discovered
+services_found = set(pred.impacted_services)
+expected_services = set(gold.expected_services)
+if expected_services.issubset(services_found):
+    score += 0.30
+elif len(services_found.intersection(expected_services)) &gt; 0:
+    score += 0.15
+
+# 3. Remediation Command Verification
+if hasattr(pred, "remediation_command") and len(pred.remediation_command.strip()) &gt; 5:
+    score += 0.20
+
+if trace is not None:
+    # During search, penalize modules that completely miss target services
+    if score &lt; 0.50:
+        return 0.0
+
+return round(score, 2)
+</code></pre>
+<h1>---------------------------------------------------------------------------</h1>
+<h1>Step 5: Gold-Standard Dataset Preparation</h1>
+<h1>---------------------------------------------------------------------------</h1>
+<p>def construct_datasets():
+    trainset = [
+        dspy.Example(
+            raw_logs="ERROR auth-svc-prod [connection pool exhausted] after 3000ms. DB_FAIL postgres-node-03 timeout.",
+            expected_services=["auth-svc-prod", "postgres-node-03"],
+            expected_severity="SEV1"
+        ).with_inputs("raw_logs"),
+        dspy.Example(
+            raw_logs="WARN cache-redis-01 memory pressure &gt; 92%. Evicting transient tenant sessions.",
+            expected_services=["cache-redis-01"],
+            expected_severity="SEV2"
+        ).with_inputs("raw_logs"),
+        dspy.Example(
+            raw_logs="INFO analytics-worker-2 heartbeat ping lost. SIGKILL invoked. Node restarting automatically.",
+            expected_services=["analytics-worker-2"],
+            expected_severity="SEV3"
+        ).with_inputs("raw_logs"),
+        dspy.Example(
+            raw_logs="FATAL gateway-edge connection refused: payment-proxy-svc down. Socket hangup on port 443.",
+            expected_services=["gateway-edge", "payment-proxy-svc"],
+            expected_severity="SEV1"
+        ).with_inputs("raw_logs")
+    ]</p>
+<pre><code>valset = [
+    dspy.Example(
+        raw_logs="CRITICAL postgres-node-03 disk I/O stalled. Read IOPS capped at 1000. auth-svc-prod queue backing up.",
+</code></pre>
+</body>
+</html>

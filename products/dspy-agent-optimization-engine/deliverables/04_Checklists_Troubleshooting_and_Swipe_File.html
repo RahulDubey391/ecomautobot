@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production DSPy Declarative Agent & Compiler Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Enterprise Serving, Cost Optimization &amp; Production Audit Playbook</h1>
+<p>Deploying compiled DSPy programs into mission-critical infrastructure requires decoupling development-time compilation from production runtime execution. This playbook provides enterprise blueprints, auditing rubrics, telemetry checklists, fallback engines, and troubleshooting runbooks for running DSPy at scale.</p>
+<hr />
+<h2>1. Enterprise Serving Blueprint: High-Throughput FastAPI + Async vLLM/OpenAI</h2>
+<p>This production blueprint implements:
+- Asynchronous concurrency control with request queue batching.
+- Thread-safe LM switching via context-managed configuration.
+- Separation of program loading from inference lifecycles.
+- Structured Pydantic request/response validation.
+- Prometheus metrics instrumentation.</p>
+<h3><code>server.py</code></h3>
+<pre><code class="language-python">import asyncio
+import os
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
+
+import dspy
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from prometheus_client import Counter, Histogram, generate_latest
+from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# Telemetry Definitions
+# ---------------------------------------------------------------------------
+REQUEST_LATENCY = Histogram(
+    &quot;dspy_request_latency_seconds&quot;,
+    &quot;End-to-end latency of DSPy pipeline execution&quot;,
+    [&quot;pipeline_name&quot;, &quot;model_backend&quot;, &quot;status&quot;],
+)
+TOKEN_USAGE = Counter(
+    &quot;dspy_token_usage_total&quot;,
+    &quot;Total tokens consumed by DSPy calls&quot;,
+    [&quot;pipeline_name&quot;, &quot;token_type&quot;],
+)
+ASSERTION_FAILURES = Counter(
+    &quot;dspy_assertion_failures_total&quot;,
+    &quot;Total assertion and suggestion failures detected at runtime&quot;,
+    [&quot;pipeline_name&quot;, &quot;assertion_type&quot;],
+)
+
+# ---------------------------------------------------------------------------
+# Typed DSPy Program Definition
+# ---------------------------------------------------------------------------
+class FinancialRiskSignature(dspy.Signature):
+    &quot;&quot;&quot;Analyze enterprise financial disclosures and extract structured exposure vectors.&quot;&quot;&quot;
+    context: str = dspy.InputField(desc=&quot;Raw SEC filing or earnings transcript text excerpts&quot;)
+    query: str = dspy.InputField(desc=&quot;Target risk analysis question&quot;)
+    reasoning: str = dspy.OutputField(desc=&quot;Step-by-step risk modeling rationale&quot;)
+    risk_score: float = dspy.OutputField(desc=&quot;Float score strictly between 0.0 (safe) and 1.0 (critical)&quot;)
+    exposure_flags: List[str] = dspy.OutputField(desc=&quot;Extracted high-risk categorical flags&quot;)
+
+
+class ProductionRiskAnalyzer(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.analyzer = dspy.ChainOfThought(FinancialRiskSignature)
+
+    def forward(self, context: str, query: str):
+        result = self.analyzer(context=context, query=query)
+
+        # Enforce boundary assertions natively inside the execution runtime
+        dspy.Suggest(
+            0.0 &lt;= float(result.risk_score) &lt;= 1.0,
+            f&quot;Risk score {result.risk_score} was outside standard bounds [0.0, 1.0]. Clamping required.&quot;,
+            target_module=self.analyzer,
+        )
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Global Application State &amp; Thread-Safe Engine Management
+# ---------------------------------------------------------------------------
+class EngineManager:
+    def __init__(self):
+        self.program: Optional[ProductionRiskAnalyzer] = None
+        self.primary_lm: Optional[dspy.LM] = None
+        self.fallback_lm: Optional[dspy.LM] = None
+
+    def initialize(self, compiled_program_path: str):
+        # 1. Primary Engine: High-throughput local vLLM or OpenAI Compatible
+        vllm_api_base = os.getenv(&quot;VLLM_API_BASE&quot;, &quot;http://vllm-service.inference.svc.cluster.local:8000/v1&quot;)
+        vllm_model = os.getenv(&quot;VLLM_MODEL&quot;, &quot;meta-llama/Meta-Llama-3.1-70B-Instruct&quot;)
+
+        self.primary_lm = dspy.LM(
+            model=f&quot;openai/{vllm_model}&quot;,
+            api_base=vllm_api_base,
+            api_key=os.getenv(&quot;VLLM_API_KEY&quot;, &quot;EMPTY&quot;),
+            temperature=0.0,
+            max_tokens=1500,
+            cache=True,
+        )
+
+        # 2. Secondary Engine: Elastic Commercial Fallback
+        self.fallback_lm = dspy.LM(
+            model=&quot;openai/gpt-4o-mini&quot;,
+            api_key=os.getenv(&quot;OPENAI_API_KEY&quot;),
+            temperature=0.0,
+            max_tokens=1500,
+            cache=True,
+        )
+
+        # 3. Instantiate and load compiled states
+        self.program = ProductionRiskAnalyzer()
+        if os.path.exists(compiled_program_path):
+            self.program.load(compiled_program_path)
+        else:
+            raise RuntimeError(f&quot;Critical: Compiled DSPy artifact missing at {compiled_program_path}&quot;)
+
+
+engine_manager = EngineManager()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    compiled_path = os.getenv(&quot;DSPY_ARTIFACT_PATH&quot;, &quot;./artifacts/risk_analyzer_mipro_v2.json&quot;)
+    engine_manager.initialize(compiled_program_path=compiled_path)
+    yield
+
+
+app = FastAPI(
+    title=&quot;DSPy Enterprise Serving Core&quot;,
+    version=&quot;1.0.0&quot;,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[&quot;*&quot;],
+    allow_methods=[&quot;*&quot;],
+    allow_headers=[&quot;*&quot;],
+)
+
+# ---------------------------------------------------------------------------
+# API Contracts
+# ---------------------------------------------------------------------------
+class RiskAnalysisRequest(BaseModel):
+    context: str = Field(..., min_length=50, max_length=15000)
+    query: str = Field(..., min_length=10, max_length=1000)
+
+
+class RiskAnalysisResponse(BaseModel):
+    reasoning: str
+    risk_score: float
+    exposure_flags: List[str]
+    backend_used: str
+    execution_time_ms: float
+
+
+# ---------------------------------------------------------------------------
+# Execution Endpoints
+# ---------------------------------------------------------------------------
+@app.post(&quot;/v1/analyze-risk&quot;, response_model=RiskAnalysisResponse)
+async def analyze_risk(payload: RiskAnalysisRequest):
+    start_time = time.perf_counter()
+    backend_identifier = &quot;primary_vllm&quot;
+
+    loop = asyncio.get_running_loop()
+
+    def run_dspy_inference(lm_instance: dspy.LM):
+        with dspy.settings.context(lm=lm_instance):
+            return engine_manager.program(context=payload.context, query=payload.query)
+
+    try:
+        # Execute non-blocking call on Primary Backend
+        prediction = await loop.run_in_executor(None, run_dspy_inference, engine_manager.primary_lm)
+    except Exception as primary_error:
+        # Fallback Trigger
+        backend_identifier = &quot;fallback_gpt4o_mini&quot;
+        ASSERTION_FAILURES.labels(pipeline_name=&quot;risk_analyzer&quot;, assertion_type=&quot;primary_backend_crash&quot;).inc()
+        try:
+            prediction = await loop.run_in_executor(None, run_dspy_inference, engine_manager.fallback_lm)
+        except Exception as fallback_error:
+            REQUEST_LATENCY.labels(pipeline_name=&quot;risk_analyzer&quot;, model_backend=&quot;all&quot;, status=&quot;error&quot;).observe(
+                time.perf_counter() - start_time
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f&quot;Inference failure across all clusters: {str(fallback_error)}&quot;,
+            )
+
+    elapsed_time_ms = (time.perf_counter() - start_time) * 1000
+    REQUEST_LATENCY.labels(
+        pipeline_name=&quot;risk_analyzer&quot;,
+        model_backend=backend_identifier,
+        status=&quot;success&quot;
+    ).observe(elapsed_time_ms / 1000)
+
+    # Normalize response output
+    try:
+        parsed_score = float(prediction.risk_score)
+        parsed_score = max(0.0, min(1.0, parsed_score))
+    except (ValueError, TypeError):
+        parsed_score = 0.5  # Deterministic fail-safe default
+
+    raw_flags = prediction.exposure_flags
+    parsed_flags = raw_flags if isinstance(raw_flags, list) else [str(raw_flags)]
+
+    return RiskAnalysisResponse(
+        reasoning=str(prediction.reasoning),
+        risk_score=parsed_score,
+        exposure_flags=parsed_flags,
+        backend_used=backend_identifier,
+        execution_time_ms=round(elapsed_time_ms, 2),
+    )
+
+
+@app.get(&quot;/metrics&quot;)
+async def metrics():
+    return JSONResponse(content=generate_latest().decode(&quot;utf-8&quot;), media_type=&quot;text/plain&quot;)
+
+
+@app.get(&quot;/healthz&quot;)
+async def health():
+    if engine_manager.program is None:
+        raise HTTPException(status_code=503, detail=&quot;DSPy Engine Uninitialized&quot;)
+    return {&quot;status&quot;: &quot;healthy&quot;, &quot;version&quot;: &quot;1.0.0&quot;}
+</code></pre>
+<hr />
+<h2>2. Token Budget &amp; Latency Audit Rubric</h2>
+<p>Optimizing a DSPy pipeline requires accounting for the multi-stage token overhead generated by intermediate reasoning, few-shot demonstration selection, dynamic assertion retries, and compilation routines like MIPROv2.</p>
+<h3>Token &amp; Cost Accounting Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Stage</th>
+<th style="text-align: left;">Prompt Tokens (Avg)</th>
+<th style="text-align: left;">Completion Tokens (Avg)</th>
+<th style="text-align: left;">Invocations per User Request</th>
+<th style="text-align: left;">Multiplier Drivers</th>
+<th style="text-align: left;">Optimization Control</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Vanilla CoT Baseline</strong></td>
+<td style="text-align: left;">450</td>
+<td style="text-align: left;">250</td>
+<td style="text-align: left;">1.0x</td>
+<td style="text-align: left;">User Context Length</td>
+<td style="text-align: left;">Basic Truncation / Compression</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compiled Pipeline (BootstrapFewShot)</strong></td>
+<td style="text-align: left;">1,850</td>
+<td style="text-align: left;">320</td>
+<td style="text-align: left;">1.0x</td>
+<td style="text-align: left;">Number of injected Demos ($k=4$)</td>
+<td style="text-align: left;">Strict demo pruning; set <code>max_labeled_demos=2</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>MIPROv2 Auto-Prompted</strong></td>
+<td style="text-align: left;">1,400</td>
+<td style="text-align: left;">280</td>
+<td style="text-align: left;">1.0x</td>
+<td style="text-align: left;">Extended system instructions</td>
+<td style="text-align: left;">Compress prefix instructions with LLMLingua</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Assertion Failure Retries</strong></td>
+<td style="text-align: left;">2,400</td>
+<td style="text-align: left;">350</td>
+<td style="text-align: left;">Up to 3.0x</td>
+<td style="text-align: left;">Retry loops via <code>dspy.Assert</code></td>
+<td style="text-align: left;">Switch assertions to non-backtracking <code>dspy.Suggest</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Multi-Stage RAG (Retrieve -&gt; Read)</strong></td>
+<td style="text-align: left;">3,800</td>
+<td style="text-align: left;">600</td>
+<td style="text-align: left;">2.0x (Query Gen + Synthesis)</td>
+<td style="text-align: left;">Top-$k$ chunks passed to Context</td>
+<td style="text-align: left;">Reranking via cross-encoder; reduce chunk $k$ from 8 to 3</td>
+</tr>
+</tbody>
+</table>
+<h3>Cost Allocation Formulas</h3>
+<ol>
+<li>
+<p><strong>Inference Cost Per Single Execution ($C_{\text{infer}}$):</strong>
+   $$C_{\text{infer}} = (T_{\text{prompt}} \times P_{\text{input}}) + (T_{\text{comp}} \times P_{\text{output}})$$
+   <em>Where $P_{\text{input}}$ and $P_{\text{output}}$ are dollar rates per token.</em></p>
+</li>
+<li>
+<p><strong>Assertion Retry Tax Escalation ($C_{\text{retry}}$):</strong>
+   $$C_{\text{retry}} = C_{\text{base}} + \sum_{i=1}^{N_{\text{retries}}} \left( (T_{\text{base_prompt}} + i \cdot T_{\text{feedback}}) \times P_{\text{input}} + T_{\text{comp_retry}} \times P_{\text{output}} \right)$$
+   <em>An unchecked assertion backtracking limit (<code>max_backtracks=3</code>) incurs up to 4.2× cost escalation compared to a single-pass failure.</em></p>
+</li>
+<li>
+<p><strong>Compilation Overhead Calculation (MIPROv2 Budget Target):</strong>
+   $$T_{\text{compilation_budget}} = M_{\text{candidates}} \times N_{\text{eval_set}} \times S_{\text{stages}} \times (T_{\text{in}} + T_{\text{out}})$$
+   <em>Example: 20 prompt candidates $\times$ 150 evaluation samples $\times$ 2 pipeline stages $\times$ 2,000 avg tokens = 12,000,000 tokens during offline compilation.</em></p>
+</li>
+</ol>
+<h3>Prefix Caching Optimization Protocol (vLLM &amp; OpenAI)</h3>
+<p>DSPy injects static few-shot demonstrations and dynamically generated system instructions. If the demonstration ordering changes between requests, your prefix cache drops to 0% hit rate, causing time-to-first-token (TTFT) degradation.</p>
+<pre><code>WRONG (Breaks Cache):
+[System Instructions] -&gt; [Dynamic Query-Specific Demo A] -&gt; [Dynamic Query-Specific Demo B] -&gt; [User Query]
+
+CORRECT (Optimizes Prefix Cache):
+[Static System Instructions] -&gt; [Fixed Demonstrations 1..K] -&gt; [Variable User Context] -&gt; [Target Query]
+</code></pre>
+<h4>Cache Optimization Checklist</h4>
+<ol>
+<li><strong>Disable runtime demonstration shuffling</strong>: Ensure few-shot demonstration selectors are sorted deterministically by static identifier:
+   <code>python
+   # Enforce deterministic order in compiled teleprompter programs
+   compiled_program.candidate_programs[0].demos.sort(key=lambda x: str(x.inputs))</code></li>
+<li><strong>Align Token Boundaries on 16/64 Byte Blocks</strong>: For local vLLM instances using PagedAttention, ensure the system prompt + demo block length aligns with chunk boundaries (<code>block_size=16</code> or <code>block_size=32</code>).</li>
+<li><strong>OpenAI Automatic Cache Anchoring</strong>: Ensure the shared prefix exceeds 1,024 tokens. If your compiled prompt is 950 tokens, pad the static instruction text with enterprise policy guidelines to push it past 1,024 tokens, activating OpenAI's 50% discount on cached inputs.</li>
+</ol>
+<hr />
+<h2>3. Model &amp; Prompt Drift Detection Checklists</h2>
+<p>DSPy programs abstract away raw prompt strings, making them vulnerable to silent failures: signature hallucination drift, semantic degradation, and schema misalignment. Run these audit protocols continuously.</p>
+<pre><code>                                 DRIFT AUDIT TIMELINE
+ [Continuous Metric Stream]    [Every 24 Hours]           [Weekly Optimization]
+ ──────────────────────────    ────────────────           ─────────────────────
+   Assertion Failure Spikes  →   Validate Signature   →     Run Candidate Evaluator
+   Latency Divergence Check      Adherence Matrices         Trigger MIPROv2 Re-Compile
+</code></pre>
+<h3>Pre-Flight Deployment Checklist</h3>
+<ul>
+<li>[ ] <strong>Artifact Serialization Match</strong>: Verify the production environment loads an exact JSON artifact compiled using the matching DSPy package version (prevent <code>pickle</code> or schema desync).</li>
+<li>[ ] <strong>Signature Contract Validation</strong>: Confirm that all OutputFields parse properly when mocked with raw markdown text, escaped JSON strings, and trailing tokens.</li>
+<li>[ ] <strong>Assertion Ceiling Enforcement</strong>: Validate that every instance of <code>dspy.Assert</code> has an explicitly bounded <code>max_backtracks &lt;= 2</code>.</li>
+<li>[ ] <strong>Fallback LM Registration</strong>: Confirm secondary API fallback credentials and network egress paths resolve under isolated simulation.</li>
+<li>[ ] <strong>Zero-Shot Regression Checkpoint</strong>: Run evaluation against a held-out test split of 50 ground-truth examples. The compiled program must outperform the zero-shot uncompiled baseline by at least $15\%$ on target metrics before canary release.</li>
+</ul>
+<h3>Real-Time Telemetry &amp; Drift Audit Checklist</h3>
+<ul>
+<li>[ ] <strong>Signature Adherence Monitoring</strong>:</li>
+<li>Alert trigger: Schema parsing failure $&gt; 0.5\%$ over a 15-minute rolling window.</li>
+<li>Alert trigger: Output fields contain default string dumps or truncated trailing brackets (<code>]</code>, <code>}</code>).</li>
+<li>[ ] <strong>Assertion &amp; Suggestion Rejection Rate</strong>:</li>
+<li>Alert trigger: <code>dspy.Suggest</code> failure frequency shifts upward by $&gt; 5\%$ against historical baseline.</li>
+<li>Remediation: Pipeline has entered out-of-distribution (OOD) query space; spin up automated routing to fallback models.</li>
+<li>[ ] <strong>Context Ratio Tracking</strong>:</li>
+<li>Compute: Ratio of $\frac{T_{\text{prompt}}}{T_{\text{completion}}}$.</li>
+<li>Alert trigger: Ratio shifts downward by $&gt; 20\%$, signaling that retrieval modules are returning empty contexts or truncating context blocks.</li>
+<li>[ ] <strong>Prediction Entropy / Confidence Drift</strong>:</li>
+<li>Measure CoT reasoning character length.</li>
+<li>Alert trigger: CoT average character length drops below 50 characters, indicating the model is bypassing Chain-of-Thought reasoning steps.</li>
+</ul>
+<h3>Re-Compilation Trigger Protocol</h3>
+<p>Re-compilation through MIPROv2 or BootstrapFewShot is resource-intensive. Initiate re-compilation <em>only</em> when the following conditions are met:</p>
+<pre><code class="language-python">def should_trigger_recompilation(
+    rolling_accuracy_7d: float,
+    baseline_accuracy: float,
+    assertion_failure_rate_24h: float,
+    new_labeled_samples_available: int
+) -&gt; bool:
+    &quot;&quot;&quot;
+    Evaluates whether an active DSPy program in production should be
+    scheduled for offline MIPROv2 re-compilation.
+    &quot;&quot;&quot;
+    # Criterion 1: Significant statistical performance degradation
+    performance_drop = (baseline_accuracy - rolling_accuracy_7d) &gt;= 0.05
+
+    # Criterion 2: Structural failure or hallucination surge
+    structural_instability = assertion_failure_rate_24h &gt;= 0.08
+
+    # Criterion 3: Sufficient newly vetted ground-truth data available
+    sufficient_data = new_labeled_samples_available &gt;= 250
+
+    if (performance_drop or structural_instability) and sufficient_data:
+        return True
+    return False
+</code></pre>
+<hr />
+<h2>4. Production Fallback Routing &amp; Circuit Breaker Swipe File</h2>
+<p>This module implements a dynamic fallback router with an integrated circuit breaker. It manages local inference limits, cascades down to external cloud providers, and enforces back-off periods when assertion retries fail repeatedly.</p>
+<pre><code class="language-python">import enum
+import logging
+import time
+from typing import Any, Callable, Dict, Optional
+import dspy
+
+logger = logging.getLogger(&quot;DSPyCircuitBreaker&quot;)
+logger.setLevel(logging.INFO)
+
+
+class CircuitState(enum.Enum):
+    CLOSED = &quot;CLOSED&quot;      # Normal Operation: Primary Engine Active
+    OPEN = &quot;OPEN&quot;          # Tripped: Route immediately to Fallback Engine
+    HALF_OPEN = &quot;HALF_OPEN&quot;# Testing Primary: Route single probe request
+
+
+class ProductionCircuitBreakerException(Exception):
+    &quot;&quot;&quot;Raised when both primary and fallback engines are non-functional.&quot;&quot;&quot;
+    pass
+
+
+class ResilientDSPyRouter(dspy.Module):
+    &quot;&quot;&quot;
+    Wraps a compiled DSPy program with circuit-breaker protection,
+    graceful degradation across heterogeneous LMs, and assertive fail-safes.
+    &quot;&quot;&quot;
+    def __init__(
+        self,
+        program: dspy.Module,
+        primary_lm: dspy.LM,
+        secondary_lm: dspy.LM,
+        failure_threshold: int = 5,
+        recovery_timeout_seconds: float = 60.0,
+    ):
+        super().__init__()
+        self.program = program
+        self.primary_lm = primary_lm
+        self.secondary_lm = secondary_lm
+
+        # Circuit Breaker Mechanics
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout_seconds
+        self.failure_count = 0
+        self.state = CircuitState.CLOSED
+        self.last_state_change = time.time()
+
+    def _update_state(self):
+        now = time.time()
+        if self.state == CircuitState.OPEN:
+            if (now - self.last_state_change) &gt; self.recovery_timeout:
+                logger.warning(&quot;Circuit breaker entering HALF_OPEN state. Probing primary engine.&quot;)
+                self.state = CircuitState.HALF_OPEN
+                self.last_state_change = now
+
+    def record_success(self):
+        if self.state == CircuitState.HALF_OPEN:
+            logger.info(&quot;Probe succeeded. Resetting circuit breaker to CLOSED.&quot;)
+            self.state = CircuitState.CLOSED
+            self.failure_count = 0
+            self.last_state_change = time.time()
+
+    def record_failure(self):
+        self.failure_count += 1
+        self.last_state_change = time.time()
+        if self.failure_count &gt;= self.failure_threshold:
+            logger.error(f&quot;Failure threshold ({self.failure_threshold}) reached. Opening circuit breaker.&quot;)
+            self.state = CircuitState.OPEN
+
+    def forward(self, **kwargs) -&gt; dspy.Prediction:
+        self._update_state()
+
+        # Branch 1: Try Primary Engine if CLOSED or HALF_OPEN
+        if self.state in (CircuitState.CLOSED, CircuitState.HALF_OPEN):
+            try:
+                with dspy.settings.context(lm=self.primary_lm):
+                    result = self.program(**kwargs)
+                    self.record_success()
+                    return result
+            except Exception as exc:
+                logger.error(f&quot;Primary engine failure encountered: {str(exc)}&quot;)
+                self.record_failure()
+                if self.state == CircuitState.HALF_OPEN:
+                    self.state = CircuitState.OPEN
+                # Fall through to Secondary Engine
+
+        # Branch 2: Fallback Engine Route
+        logger.warning(&quot;Routing request through secondary fallback engine.&quot;)
+        try:
+            with dspy.settings.context(lm=self.secondary_lm):
+                result = self.program(**kwargs)
+                return result
+        except Exception as secondary_exc:
+            logger.critical(f&quot;Secondary engine failed as well: {str(secondary_exc)}&quot;)
+            raise ProductionCircuitBreakerException(
+                &quot;Cascading failure: All configured DSPy backends failed to execute.&quot;
+            ) from secondary_exc
+</code></pre>
+<h3>Complete Usage Example: Resilient Multi-Hop Pipeline</h3>
+<pre><code class="language-python"># Setup Backends
+local_vllm = dspy.LM(
+    model=&quot;openai/meta-llama/Meta-Llama-3.1-8B-Instruct&quot;,
+    api_base=&quot;http://localhost:8000/v1&quot;,
+    api_key=&quot;EMPTY&quot;
+)
+
+fallback_openai = dspy.LM(
+    model=&quot;openai/gpt-4o-mini&quot;,
+    api_key=&quot;sk-proj-prod-live-tokens&quot;
+)
+
+class FactCheckSignature(dspy.Signature):
+    claim: str = dspy.InputField()
+    verdict: bool = dspy.OutputField()
+    supporting_evidence: str = dspy.OutputField()
+
+class PipelineCore(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.cot = dspy.ChainOfThought(FactCheckSignature)
+
+    def forward(self, claim: str):
+        return self.cot(claim=claim)
+
+# Wrap inside Router
+raw_pipeline = PipelineCore()
+resilient_pipeline = ResilientDSPyRouter(
+    program=raw_pipeline,
+    primary_lm=local_vllm,
+    secondary_lm=fallback_openai,
+    failure_threshold=3,
+    recovery_timeout_seconds=30.0
+)
+
+# Execution safe from infrastructure failures
+response = resilient_pipeline(claim=&quot;DSPy decouples programmatic structure from model weights.&quot;)
+print(response.verdict)
+</code></pre>
+<hr />
+<h2>5. Root Cause Troubleshooting Runbook</h2>
+<p>This runbook resolves the five most common fatal errors encountered when running compiled DSPy pipelines under enterprise production workloads.</p>
+<h3>Diagnostic &amp; Resolution Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Problem</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Diagnostic Command / Log Signature</th>
+<th style="text-align: left;">Immediate Remediation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>1. Assertion Recursion Limit Exceeded</strong></td>
+<td style="text-align: left;"><code>dspy.Assert</code> conditions are mathematically or semantically impossible for the chosen LM to satisfy within <code>max_backtracks</code>.</td>
+<td style="text-align: left;"><code>dspy.primitives.assertions.DSPyAssertionError: Assertion failed ... Backtracking attempts exhausted.</code></td>
+<td style="text-align: left;">1. Replace catastrophic <code>dspy.Assert</code> with soft <code>dspy.Suggest</code>.<br>2. Expand field descriptions to guide the model on failure.<br>3. Set <code>max_backtracks=1</code> to limit retry costs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>2. MIPROv2 Context Explosion</strong></td>
+<td style="text-align: left;">Optimization injected excessively verbose demonstrations and system instructions, overflowing context limits during production traffic.</td>
+<td style="text-align: left;"><code>openai.BadRequestError: This model's maximum context length is 8192 tokens. However, your requests resulted in 8940 tokens.</code></td>
+<td style="text-align: left;">1. Load compiled JSON artifact and prune demonstration count.<br>2. Re-compile using strict length constraints:<br><code>teleprompter = MIPROv2(max_bootstrapped_demos=2, max_labeled_demos=2)</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>3. Concurrent Thread Context Leakage</strong></td>
+<td style="text-align: left;">Calling <code>dspy.settings.configure(lm=...)</code> globally inside an async route handler overrides the engine for concurrent requests.</td>
+<td style="text-align: left;">Asynchronous traffic cross-talk; User A receives responses generated by User B's contextual configurations.</td>
+<td style="text-align: left;">Stop using <code>dspy.settings.configure</code> in request cycles. Use <code>with dspy.settings.context(lm=req_lm):</code> context managers explicitly on every thread execution.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>4. Pydantic Output Hallucination / Parse Failure</strong></td>
+<td style="text-align: left;">Typed signature parsing fails because the model outputs markdown blocks, preamble text, or unescaped quotes.</td>
+<td style="text-align: left;"><code>dspy.primitives.predict.TemplateException: Failed to parse field ... into type &lt;class 'pydantic.main.BaseModel'&gt;</code></td>
+<td style="text-align: left;">Set <code>dspy.OutputField(desc="Raw valid JSON object ONLY. Do not wrap in markdown or backticks.")</code><br>Add a fallback adapter inside the prediction mapping layer.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>5. vLLM Prefix Cache Thrashing</strong></td>
+<td style="text-align: left;">Dynamic demonstration ordering destroys KV-cache reuse, causing TTFT spikes from 50ms to 2400ms under load.</td>
+<td style="text-align: left;">vLLM engine log: <code>Prefix cache hit rate: 0.0%</code><br>Sudden P99 latency spikes on identical query lengths.</td>
+<td style="text-align: left;">Enforce deterministic sort ordering on the compiled demonstration list before starting the FastAPI serving container (see code snippet below).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Production Fix Scripts</h3>
+<h4>Fixing Thread Leakage in High-Throughput Scenarios</h4>
+<pre><code class="language-python"># BAD: Alters global runtime state across running coroutines
+@app.post(&quot;/bad-predict&quot;)
+async def bad_predict(query: str):
+    dspy.settings.configure(lm=custom_tenant_lm) # Corrupts other threads
+    return compiled_program(query=query)
+
+# GOOD: Scopes configuration exclusively to the current execution thread
+@app.post(&quot;/good-predict&quot;)
+async def good_predict(query: str):
+    loop = asyncio.get_running_loop()
+    def _execute():
+        with dspy.settings.context(lm=custom_tenant_lm):
+            return compiled_program(query=query)
+    return await loop.run_in_executor(None, _execute)
+</code></pre>
+<h4>Enforcing Prefix Cache Stabilization</h4>
+<p>Run this repair script on the serialized compiled artifact prior to placing it into production object storage:</p>
+<pre><code class="language-python">import json
+import sys
+
+def stabilize_compiled_artifact(artifact_path: str, output_path: str):
+    &quot;&quot;&quot;
+    Enforces deterministic few-shot demo ordering in compiled DSPy programs
+    to maximize vLLM and OpenAI KV-cache hits.
+    &quot;&quot;&quot;
+    with open(artifact_path, &quot;r&quot;) as f:
+        data = json.load(f)
+
+    modified = False
+    for key, value in data.items():
+        # Check if the dictionary key corresponds to a predictor containing demos
+        if isinstance(value, dict) and &quot;demos&quot; in value:
+            demos = value[&quot;demos&quot;]
+            if isinstance(demos, list) and len(demos) &gt; 1:
+                # Deterministically sort demos by string representation of inputs
+                demos.sort(key=lambda item: json.dumps(item.get(&quot;inputs&quot;, {}), sort_keys=True))
+                value[&quot;demos&quot;] = demos
+                modified = True
+
+    with open(output_path, &quot;w&quot;) as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+
+    print(f&quot;Prefix cache stabilization applied: {modified}. Artifact written to {output_path}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &gt; 2:
+        stabilize_compiled_artifact(sys.argv[1], sys.argv[2])
+    else:
+        print(&quot;Usage: python fix_cache.py &lt;input_artifact.json&gt; &lt;stabilized_artifact.json&gt;&quot;)
+</code></pre>
+<hr />
+<h2>6. High-Concurreny Stress Verification Runbook</h2>
+<p>Run this diagnostic benchmark prior to opening production ports to ensure your combined DSPy program, FastAPI runtime, and local vLLM instance hold up under concurrent multi-stage execution without deadlocks:</p>
+<pre><code class="language-bash"># 1. Warm up the local vLLM prefix cache
+curl -X POST http://localhost:8080/v1/analyze-risk \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;context&quot;: &quot;Item 1A. Risk Factors. The Company operates in highly competitive markets exposed to international regulatory instability, commodity volatility, and foreign exchange fluctuations.&quot;,
+    &quot;query&quot;: &quot;What are the primary operational risks identified?&quot;
+  }'
+
+# 2. Run concurrent stress benchmark using Apache Bench or wrk (50 concurrent connections, 500 requests)
+wrk -t4 -c50 -d30s -s - http://localhost:8080/v1/analyze-risk &lt;&lt;EOF
+wrk.method = &quot;POST&quot;
+wrk.body   = '{&quot;context&quot;: &quot;Item 1A. Risk Factors. The Company operates in highly competitive markets exposed to international regulatory instability, commodity volatility, and foreign exchange fluctuations.&quot;, &quot;query&quot;: &quot;What are the primary operational risks identified?&quot;}'
+wrk.headers[&quot;Content-Type&quot;] = &quot;application/json&quot;
+EOF
+
+# 3. Check assertion failures and cache health during test run
+curl -s http://localhost:8080/metrics | grep -E &quot;dspy_assertion_failures_total|dspy_request_latency_seconds_count&quot;
+</code></pre>
+<p>If throughput drops below target thresholds during the</p>
+</body>
+</html>

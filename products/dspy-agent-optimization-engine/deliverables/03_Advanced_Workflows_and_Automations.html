@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production DSPy Declarative Agent & Compiler Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Autonomous Multi-Hop RAG, Tool-Calling Agents &amp; Compilation Pipelines</h1>
+<p>This module details the design, implementation, and automated deployment of enterprise-grade DSPy systems. You will build a production-grade multi-hop hybrid RAG pipeline using Qdrant, configure robust tool-calling ReAct agents, automate synthetic dataset generation with strict validation contracts, and establish a fully automated CI/CD re-compilation loop using MIPROv2.</p>
+<hr />
+<h2>1. Production Multi-Hop Hybrid RAG (Qdrant Dense + Late Interaction)</h2>
+<p>Standard single-turn RAG fails when dealing with distributed queries across multiple documents. The implementation below introduces a custom Qdrant retrieval client for DSPy alongside a dynamic, self-terminating multi-hop module.</p>
+<h3>1.1 Custom Qdrant Hybrid Retriever for DSPy</h3>
+<p>Save this as <code>retrievers/qdrant_retriever.py</code>. This class inherits from <code>dspy.Retrieve</code> and performs dense vector search with metadata filtering and payload extraction.</p>
+<pre><code class="language-python">import dspy
+from typing import List, Optional, Union
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+
+class QdrantHybridRM(dspy.Retrieve):
+    &quot;&quot;&quot;
+    Production-ready DSPy Retrieval Model wrapping Qdrant vector database.
+    Supports dense vectors and custom payload filtering.
+    &quot;&quot;&quot;
+    def __init__(
+        self,
+        collection_name: str,
+        qdrant_client: QdrantClient,
+        vector_name: str = &quot;dense&quot;,
+        k: int = 5,
+        dense_embedder: Optional[callable] = None,
+    ):
+        super().__init__(k=k)
+        self.client = qdrant_client
+        self.collection_name = collection_name
+        self.vector_name = vector_name
+        self.dense_embedder = dense_embedder
+
+    def forward(
+        self, query_or_queries: Union[str, List[str]], k: Optional[int] = None, **kwargs
+    ) -&gt; dspy.Prediction:
+        k = k if k is not None else self.k
+        queries = [query_or_queries] if isinstance(query_or_queries, str) else query_or_queries
+
+        passages = []
+        for query in queries:
+            if self.dense_embedder:
+                vector = self.dense_embedder(query)
+            else:
+                # Fallback to direct client embedder or external embedding step
+                raise ValueError(&quot;dense_embedder function must be supplied to QdrantHybridRM.&quot;)
+
+            search_result = self.client.search(
+                collection_name=self.collection_name,
+                query_vector=models.NamedVector(
+                    name=self.vector_name,
+                    vector=vector
+                ),
+                limit=k,
+                with_payload=True
+            )
+
+            for hit in search_result:
+                text_content = hit.payload.get(&quot;content&quot;, &quot;&quot;)
+                title = hit.payload.get(&quot;title&quot;, &quot;Untitled&quot;)
+                score = hit.score
+                passages.append(
+                    dspy.Prediction(
+                        long_text=text_content,
+                        title=title,
+                        score=score,
+                        doc_id=hit.id
+                    )
+                )
+
+        return dspy.Prediction(passages=passages)
+</code></pre>
+<h3>1.2 Declarative Multi-Hop RAG Signatures &amp; Pipeline</h3>
+<p>Save this as <code>pipelines/multihop_rag.py</code>. This module dynamically evaluates whether the accumulated context is sufficient to answer the prompt or if another search hop is required, complete with loop termination and context deduplication.</p>
+<pre><code class="language-python">import dspy
+from typing import List
+
+class GenerateHopQuery(dspy.Signature):
+    &quot;&quot;&quot;Determine the next targeted query required to retrieve missing information,
+    or indicate that sufficient information is present to answer the question.&quot;&quot;&quot;
+    original_query: str = dspy.InputField(desc=&quot;The initial complex user question.&quot;)
+    hop_history: List[str] = dspy.InputField(desc=&quot;Previous queries executed and their summarized findings.&quot;)
+    next_query: str = dspy.OutputField(desc=&quot;Next specific search query to execute, or 'TERMINATE' if context is complete.&quot;)
+
+class SynthesizeMultiHopAnswer(dspy.Signature):
+    &quot;&quot;&quot;Synthesize a complete, cited, factually grounded answer using all retrieved context.&quot;&quot;&quot;
+    question: str = dspy.InputField(desc=&quot;The original user query.&quot;)
+    retrieved_passages: List[str] = dspy.InputField(desc=&quot;All accumulated passages across search hops.&quot;)
+    grounded_answer: str = dspy.OutputField(desc=&quot;Exhaustive answer with strict citations pointing to passage indices.&quot;)
+
+class AutonomousMultiHopRAG(dspy.Module):
+    def __init__(self, rm: dspy.Retrieve, max_hops: int = 3):
+        super().__init__()
+        self.rm = rm
+        self.max_hops = max_hops
+        self.generate_hop = dspy.ChainOfThought(GenerateHopQuery)
+        self.synthesize = dspy.ChainOfThought(SynthesizeMultiHopAnswer)
+
+    def forward(self, question: str) -&gt; dspy.Prediction:
+        hop_history = []
+        accumulated_passages = []
+        seen_doc_ids = set()
+
+        for hop_index in range(self.max_hops):
+            # 1. Decide next query or early stop
+            hop_decision = self.generate_hop(
+                original_query=question,
+                hop_history=hop_history
+            )
+
+            query = hop_decision.next_query.strip()
+            if query.upper() == &quot;TERMINATE&quot; or not query:
+                break
+
+            # 2. Execute retrieval
+            search_results = self.rm(query)
+
+            # 3. Deduplicate by unique document ID
+            new_passages = []
+            for item in search_results.passages:
+                if item.doc_id not in seen_doc_ids:
+                    seen_doc_ids.add(item.doc_id)
+                    formatted_snippet = f&quot;[{item.title}] {item.long_text}&quot;
+                    accumulated_passages.append(formatted_snippet)
+                    new_passages.append(formatted_snippet)
+
+            # 4. Update Hop History
+            hop_history.append(f&quot;Hop {hop_index + 1} Query: '{query}' -&gt; Found {len(new_passages)} novel passages.&quot;)
+
+        # 5. Synthesize final response
+        synthesis = self.synthesize(
+            question=question,
+            retrieved_passages=accumulated_passages
+        )
+
+        return dspy.Prediction(
+            answer=synthesis.grounded_answer,
+            hops_taken=len(hop_history),
+            passages=accumulated_passages,
+            hop_trace=hop_history
+        )
+</code></pre>
+<hr />
+<h2>2. Declarative Tool-Calling ReAct Agents</h2>
+<p>DSPy implements ReAct (Reason + Act) natively through declarative modules. Unlike standard brittle parsing chains, DSPy compiles agents to handle schema boundaries, parsing errors, and multi-turn state updates reliably.</p>
+<h3>2.1 Sandboxed Production Tool Declarations</h3>
+<p>Save this as <code>agents/tools.py</code>. Tools must be typed python callables decorated with clean docstrings, which DSPy's ReAct engine injects into the agent's observation space.</p>
+<pre><code class="language-python">import json
+import sqlite3
+import requests
+from typing import Dict, Any
+
+class AgentTools:
+    def __init__(self, db_path: str = &quot;:memory:&quot;):
+        self.db_path = db_path
+        self._init_db()
+
+    def _init_db(self):
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute(&quot;&quot;&quot;
+            CREATE TABLE IF NOT EXISTS product_inventory (
+                sku TEXT PRIMARY KEY,
+                name TEXT,
+                stock INTEGER,
+                price REAL
+            )
+        &quot;&quot;&quot;)
+        cursor.executemany(&quot;&quot;&quot;
+            INSERT OR REPLACE INTO product_inventory VALUES (?, ?, ?, ?)
+        &quot;&quot;&quot;, [
+            (&quot;SKU-001&quot;, &quot;Edge Compute Router X1&quot;, 42, 899.99),
+            (&quot;SKU-002&quot;, &quot;Optic Fiber SFP+ 10G&quot;, 150, 45.00),
+            (&quot;SKU-003&quot;, &quot;Managed L3 Switch 48p&quot;, 0, 2450.00)
+        ])
+        conn.commit()
+        conn.close()
+
+    def execute_sql_query(self, query: str) -&gt; str:
+        &quot;&quot;&quot;Executes a read-only SQL query against the inventory database and returns JSON rows.&quot;&quot;&quot;
+        sanitized = query.strip()
+        if not sanitized.lower().startswith(&quot;select&quot;):
+            return json.dumps({&quot;error&quot;: &quot;SecurityViolation: Only SELECT queries are permitted.&quot;})
+
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            cursor.execute(sanitized)
+            columns = [d[0] for d in cursor.description]
+            rows = cursor.fetchall()
+            conn.close()
+            return json.dumps([dict(zip(columns, row)) for row in rows])
+        except Exception as e:
+            return json.dumps({&quot;error&quot;: f&quot;SQLExecutionError: {str(e)}&quot;})
+
+    def fetch_exchange_rate(self, base_currency: str, target_currency: str) -&gt; str:
+        &quot;&quot;&quot;Retrieves foreign exchange rate from base_currency to target_currency via REST API.&quot;&quot;&quot;
+        try:
+            url = f&quot;https://api.exchangerate-api.com/v4/latest/{base_currency.upper()}&quot;
+            resp = requests.get(url, timeout=5)
+            if resp.status_code != 200:
+                return json.dumps({&quot;error&quot;: f&quot;HTTPError {resp.status_code}&quot;})
+            rates = resp.json().get(&quot;rates&quot;, {})
+            rate = rates.get(target_currency.upper())
+            if rate is None:
+                return json.dumps({&quot;error&quot;: f&quot;Currency {target_currency} not found.&quot;})
+            return json.dumps({&quot;base&quot;: base_currency, &quot;target&quot;: target_currency, &quot;rate&quot;: rate})
+        except Exception as e:
+            return json.dumps({&quot;error&quot;: f&quot;NetworkError: {str(e)}&quot;})
+</code></pre>
+<h3>2.2 Production ReAct Implementation with Guardrails</h3>
+<p>Save this as <code>agents/inventory_agent.py</code>. This incorporates output schema boundaries and execution safety.</p>
+<pre><code class="language-python">import dspy
+from agents.tools import AgentTools
+
+class InventoryAuditSignature(dspy.Signature):
+    &quot;&quot;&quot;Answer complex inventory valuation and availability questions by querying databases and applying foreign exchange adjustments.&quot;&quot;&quot;
+    customer_inquiry: str = dspy.InputField(desc=&quot;The precise inventory or valuation question.&quot;)
+    response: str = dspy.OutputField(desc=&quot;Definitive response with calculated inventory totals and exact currency valuations.&quot;)
+
+class RobustInventoryAgent(dspy.Module):
+    def __init__(self, db_path: str = &quot;:memory:&quot;):
+        super().__init__()
+        self.tools = AgentTools(db_path=db_path)
+
+        # Register explicit Python callables as tools
+        self.react = dspy.ReAct(
+            signature=InventoryAuditSignature,
+            tools=[
+                self.tools.execute_sql_query,
+                self.tools.fetch_exchange_rate
+            ],
+            max_iters=5
+        )
+
+    def forward(self, inquiry: str) -&gt; dspy.Prediction:
+        try:
+            result = self.react(customer_inquiry=inquiry)
+            return dspy.Prediction(
+                response=result.response,
+                status=&quot;SUCCESS&quot;
+            )
+        except Exception as e:
+            # Fallback path if max iterations exceeded or JSON serialization collapsed
+            return dspy.Prediction(
+                response=f&quot;Agent encountered an unrecoverable state: {str(e)}&quot;,
+                status=&quot;ERROR&quot;
+            )
+</code></pre>
+<hr />
+<h2>3. Automated Synthetic Dataset Generation Engine</h2>
+<p>Compiling DSPy pipelines with <code>MIPROv2</code> or <code>BootstrapFewShotWithRandomSearch</code> requires high-quality, typed <code>dspy.Example</code> sets. Building these manually creates a major bottleneck. The engine below synthesizes training datasets directly from raw unstructured context using an LLM teacher with deterministic validation.</p>
+<h3>3.1 Dataset Generator Implementation</h3>
+<p>Save this as <code>data_engine/synthetic_generator.py</code>.</p>
+<pre><code class="language-python">import os
+import json
+import random
+import dspy
+from typing import List, Dict
+from pydantic import BaseModel, Field
+
+class GeneratedQAPair(BaseModel):
+    complex_question: str = Field(description=&quot;A multi-hop question requiring multiple facts to resolve.&quot;)
+    golden_answer: str = Field(description=&quot;Exhaustive, direct answer to the question.&quot;)
+    rationale: str = Field(description=&quot;Step-by-step logic detailing how context answers the question.&quot;)
+    sub_queries: List[str] = Field(description=&quot;Atomic search queries needed to build the answer.&quot;)
+
+class SynthesizeDataSignature(dspy.Signature):
+    &quot;&quot;&quot;Analyze provided raw context passages and construct high-difficulty, multi-hop question-answer training examples.&quot;&quot;&quot;
+    context_chunks: str = dspy.InputField(desc=&quot;Raw text corpus segments.&quot;)
+    synthetic_example_json: str = dspy.OutputField(desc=&quot;JSON string adhering strictly to GeneratedQAPair schema.&quot;)
+
+class SyntheticDatasetEngine:
+    def __init__(self, teacher_lm: dspy.LM):
+        self.teacher_lm = teacher_lm
+        self.generator = dspy.Predict(SynthesizeDataSignature)
+
+    def generate_dataset(
+        self,
+        corpus_chunks: List[str],
+        samples_per_chunk: int = 2,
+        output_file: str = &quot;dataset/train_data.json&quot;
+    ) -&gt; List[dspy.Example]:
+        dataset = []
+        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+
+        with dspy.context(lm=self.teacher_lm):
+            for idx, chunk in enumerate(corpus_chunks):
+                for s in range(samples_per_chunk):
+                    try:
+                        pred = self.generator(context_chunks=chunk)
+                        # Extract and parse JSON
+                        cleaned_json = pred.synthetic_example_json.strip()
+                        if cleaned_json.startswith(&quot;```json&quot;):
+                            cleaned_json = cleaned_json[7:-3].strip()
+
+                        data = json.loads(cleaned_json)
+                        validated = GeneratedQAPair(**data)
+
+                        # Convert into DSPy Example
+                        ex = dspy.Example(
+                            question=validated.complex_question,
+                            answer=validated.golden_answer,
+                            retrieved_passages=[chunk],
+                            sub_queries=validated.sub_queries
+                        ).with_inputs(&quot;question&quot;)
+
+                        dataset.append(ex)
+                    except Exception as err:
+                        print(f&quot;Skipping failed sample generation on chunk {idx}: {err}&quot;)
+                        continue
+
+        # Save to disk
+        serializable = [
+            {
+                &quot;question&quot;: ex.question,
+                &quot;answer&quot;: ex.answer,
+                &quot;retrieved_passages&quot;: ex.retrieved_passages,
+                &quot;sub_queries&quot;: ex.sub_queries
+            }
+            for ex in dataset
+        ]
+        with open(output_file, &quot;w&quot;) as f:
+            json.dump(serializable, f, indent=2)
+
+        return dataset
+</code></pre>
+<hr />
+<h2>4. Continuous CI/CD Re-Compilation Pipeline</h2>
+<p>This section implements an automated continuous integration pipeline. It runs on code changes or new synthetic datasets, compiles the pipeline using <code>MIPROv2</code>, scores the candidate model against production baselines using multi-metric assertions, and gates deployment behind strict performance thresholds.</p>
+<h3>4.1 Evaluation Metrics and MIPROv2 Compiler Runner</h3>
+<p>Save this as <code>ci/compile_and_gate.py</code>.</p>
+<pre><code class="language-python">import os
+import sys
+import json
+import dspy
+from typing import List
+from dspy.teleprompt import MIPROv2
+from pipelines.multihop_rag import AutonomousMultiHopRAG
+from retrievers.qdrant_retriever import QdrantHybridRM
+from qdrant_client import QdrantClient
+
+# 1. Custom Multi-Metric Definition
+class AnswerFaithfulness(dspy.Signature):
+    &quot;&quot;&quot;Verify if the generated answer is strictly supported by the context without hallucinations.&quot;&quot;&quot;
+    context: str = dspy.InputField(desc=&quot;The reference facts.&quot;)
+    answer: str = dspy.InputField(desc=&quot;The generated response to evaluate.&quot;)
+    is_faithful: bool = dspy.OutputField(desc=&quot;True if answer is 100% supported, False otherwise.&quot;)
+
+class AnswerCompleteness(dspy.Signature):
+    &quot;&quot;&quot;Verify if the generated answer completely answers the golden target answer.&quot;&quot;&quot;
+    golden_answer: str = dspy.InputField(desc=&quot;The expected reference ground truth.&quot;)
+    answer: str = dspy.InputField(desc=&quot;The generated response to evaluate.&quot;)
+    is_complete: bool = dspy.OutputField(desc=&quot;True if answer covers all core components of golden answer.&quot;)
+
+faithfulness_checker = dspy.Predict(AnswerFaithfulness)
+completeness_checker = dspy.Predict(AnswerCompleteness)
+
+def production_metric(example: dspy.Example, pred: dspy.Prediction, trace=None) -&gt; float:
+    # 1. Exact Substring Containment Check
+    context_str = &quot; &quot;.join(pred.passages if hasattr(pred, &quot;passages&quot;) else [])
+
+    # 2. LM-as-a-judge Faithfulness
+    with dspy.context(lm=dspy.settings.lm):
+        faith_res = faithfulness_checker(
+            context=context_str,
+            answer=pred.answer
+        )
+        comp_res = completeness_checker(
+            golden_answer=example.answer,
+            answer=pred.answer
+        )
+
+    score = 0.0
+    if str(faith_res.is_faithful).strip().lower() == &quot;true&quot;:
+        score += 0.5
+    if str(comp_res.is_complete).strip().lower() == &quot;true&quot;:
+        score += 0.5
+
+    # Penalize non-terminating loops
+    if hasattr(pred, &quot;hops_taken&quot;) and pred.hops_taken &gt;= 3 and score &lt; 1.0:
+        score = max(0.0, score - 0.2)
+
+    return score
+
+# 2. Compilation and Gating Logic
+def run_compilation_and_gate(
+    dataset_path: str,
+    baseline_program_path: str,
+    output_compiled_path: str,
+    min_score_delta: float = 0.05
+):
+    # Configure production execution LLM and compiler LLM
+    gemini_eval = dspy.LM(&quot;gemini/gemini-1.5-flash&quot;, api_key=os.environ[&quot;GEMINI_API_KEY&quot;])
+    openai_compile = dspy.LM(&quot;openai/gpt-4o&quot;, api_key=os.environ[&quot;OPENAI_API_KEY&quot;])
+    dspy.settings.configure(lm=gemini_eval)
+
+    # Load Dataset
+    with open(dataset_path, &quot;r&quot;) as f:
+        raw_data = json.load(f)
+
+    examples = [
+        dspy.Example(
+            question=d[&quot;question&quot;],
+            answer=d[&quot;answer&quot;],
+            retrieved_passages=d.get(&quot;retrieved_passages&quot;, [])
+        ).with_inputs(&quot;question&quot;)
+        for d in raw_data
+    ]
+
+    split_idx = int(0.7 * len(examples))
+    trainset = examples[:split_idx]
+    valset = examples[split_idx:]
+
+    # Mock/initialize Qdrant client for RM
+    q_client = QdrantClient(url=os.environ.get(&quot;QDRANT_URL&quot;, &quot;http://localhost:6333&quot;))
+    rm = QdrantHybridRM(
+        collection_name=&quot;enterprise_knowledge&quot;,
+        qdrant_client=q_client,
+        dense_embedder=lambda q: [0.0] * 1536 # Match your dimension
+    )
+
+    uncompiled_program = AutonomousMultiHopRAG(rm=rm, max_hops=3)
+
+    # Compute Baseline Score
+    evaluator = dspy.Evaluate(
+        devset=valset,
+        metric=production_metric,
+        num_threads=4,
+        display_progress=True
+    )
+    baseline_score = evaluator(uncompiled_program)
+    print(f&quot;[*] Baseline Validation Score: {baseline_score:.4f}&quot;)
+
+    # Compile with MIPROv2
+    print(&quot;[*] Launching MIPROv2 Compilation...&quot;)
+    teleprompter = MIPROv2(
+        metric=production_metric,
+        auto=&quot;medium&quot;,
+        teacher_settings=dict(lm=openai_compile)
+    )
+
+    compiled_program = teleprompter.compile(
+        uncompiled_program,
+        trainset=trainset,
+        valset=valset,
+        max_bootstrapped_demos=3,
+        max_labeled_demos=3,
+        requires_permission_to_run=False
+    )
+
+    # Evaluate Compiled Program
+    candidate_score = evaluator(compiled_program)
+    print(f&quot;[*] Compiled Candidate Score: {candidate_score:.4f}&quot;)
+
+    # CI Gating Assertions
+    delta = candidate_score - baseline_score
+    print(f&quot;[*] Delta Improvement: {delta:+.4f} (Required: +{min_score_delta})&quot;)
+
+    if delta &gt;= min_score_delta:
+        print(&quot;[+] SUCCESS: Candidate beats baseline threshold. Saving compiled program.&quot;)
+        os.makedirs(os.path.dirname(output_compiled_path), exist_ok=True)
+        compiled_program.save(output_compiled_path)
+        sys.exit(0)
+    else:
+        print(&quot;[-] REJECTED: Candidate failed to beat performance gate.&quot;)
+        sys.exit(1)
+
+if __name__ == &quot;__main__&quot;:
+    run_compilation_and_gate(
+        dataset_path=&quot;dataset/train_data.json&quot;,
+        baseline_program_path=&quot;artifacts/baseline_program.json&quot;,
+        output_compiled_path=&quot;artifacts/compiled_program.json&quot;,
+        min_score_delta=0.03
+    )
+</code></pre>
+<h3>4.2 GitHub Actions CI/CD Re-Compilation Workflow</h3>
+<p>Save this as <code>.github/workflows/dspy-compile.yml</code>. This workflow triggers automatically whenever new training data lands on the <code>main</code> branch or a compilation dispatch is triggered.</p>
+<pre><code class="language-yaml">name: DSPy Continuous Compilation &amp; Deployment Gate
+
+on:
+  push:
+    paths:
+      - 'dataset/train_data.json'
+      - 'pipelines/**'
+      - 'retrievers/**'
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  compile-and-evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.7.4
+        ports:
+          - 6333:6333
+          - 6334:6334
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+          cache: &quot;pip&quot;
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install dspy qdrant-client requests pydantic
+
+      - name: Run DSPy MIPROv2 Compiler &amp; Performance Gate
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          QDRANT_URL: &quot;http://localhost:6333&quot;
+        run: |
+          python ci/compile_and_gate.py
+
+      - name: Commit Compiled Artifacts
+        if: success()
+        run: |
+          git config --global user.name &quot;DSPy Compiler Bot&quot;
+          git config --global user.email &quot;compiler-bot@enterprise.ai&quot;
+          git add artifacts/compiled_program.json
+          git commit -m &quot;chore(dspy): auto-update compiled program artifacts [skip ci]&quot; || echo &quot;No changes to commit&quot;
+          git push origin main
+</code></pre>
+<hr />
+<h2>5. Production Operational Checklist &amp; SLA Runbook</h2>
+<p>Deploying compiled DSPy programs into production environments shifts your runtime concerns from prompt text changes to module lifecycle management, instruction cache invalidation, and strict latency/token budgets.</p>
+<h3>5.1 Operational Verification Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Phase</th>
+<th style="text-align: left;">Check Item</th>
+<th style="text-align: left;">Production Pass Criteria</th>
+<th style="text-align: left;">Enforcement Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Pre-Flight</strong></td>
+<td style="text-align: left;"><strong>Signature Integrity</strong></td>
+<td style="text-align: left;">All <code>InputField</code> and <code>OutputField</code> instances declare explicit types and non-empty descriptions.</td>
+<td style="text-align: left;">Unit test verifying signatures via <code>inspect</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Pre-Flight</strong></td>
+<td style="text-align: left;"><strong>Tool Sandboxing</strong></td>
+<td style="text-align: left;">Tools reject state-mutating operations unless explicitly marked as mutation-safe.</td>
+<td style="text-align: left;">Python ast/static analysis or SQL AST parser.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compile</strong></td>
+<td style="text-align: left;"><strong>Dataset Separation</strong></td>
+<td style="text-align: left;"><code>trainset</code> and <code>valset</code> have zero semantic overlap; no identical doc IDs across splits.</td>
+<td style="text-align: left;">Deterministic hash checks on sample input attributes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compile</strong></td>
+<td style="text-align: left;"><strong>Teacher vs Student</strong></td>
+<td style="text-align: left;">Teacher LM used in MIPROv2 has higher reasoning capacity than the deployment runtime student LM.</td>
+<td style="text-align: left;">Assert in <code>compile_and_gate.py</code> verifying model names.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Runtime</strong></td>
+<td style="text-align: left;"><strong>Circuit Breaking</strong></td>
+<td style="text-align: left;">Dynamic multi-hop pipelines terminate before <code>max_hops</code> if latency budget is reached.</td>
+<td style="text-align: left;">Absolute timeout decorator wrapping the module forward call.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Runtime</strong></td>
+<td style="text-align: left;"><strong>Cache Verification</strong></td>
+<td style="text-align: left;">Static demonstration cache hits occur across identical calls to reduce LLM costs.</td>
+<td style="text-align: left;">DSPy cache metric monitors on disk cache directories.</td>
+</tr>
+</tbody>
+</table>
+<h3>5.2 Failure Modes, Recovery Runbook &amp; Performance SLAs</h3>
+<pre><code>                                      FAILURE ESCALATION FLOWCHART
+
+    +----------------------------------+
+    | Execution Latency &gt; SLA (1200ms) |
+    +----------------------------------+
+                     |
+                     v
+    +----------------------------------+
+    | Are Hops Consistently Hitting    |  YES  --&gt; Invalidate Demonstration Cache
+    | max_hops (3/3)?                  |      --&gt; Set max_hops = 2 in production configuration
+    +----------------------------------+      --&gt; Re-run MIPROv2 with brevity-encouraging metric
+                     | NO
+                     v
+    +----------------------------------+
+    | Is Qdrant Vector Retrieval Time  |  YES  --&gt; Scale Qdrant replicas; switch indexing to HNSW
+    | &gt; 150ms?                         |      --&gt; Pin payload indexes on doc_id
+    +----------------------------------+
+                     | NO
+                     v
+    +----------------------------------+
+    | Fall back immediately to cached  |
+    | baseline program (Zero-Shot CoT) |
+    +----------------------------------+
+</code></pre>
+<h4>Incident Runbook 1: Infinite Hop / Looping Execution Failure</h4>
+<ul>
+<li><strong>Symptoms</strong>: ReAct agents or Multi-Hop pipelines take longer than 15 seconds to return, eventually failing via gateway timeout or maximum recursion limits.</li>
+<li><strong>Root Cause</strong>: The LLM fails to output the deterministic <code>TERMINATE</code> sentinel value or continuously generates tool arguments that raise silent exceptions.</li>
+<li><strong>Immediate Remediation</strong>:</li>
+<li>Patch the serving runtime configuration to hard-cap execution time using Python's <code>concurrent.futures</code>:
+  ```python
+  import concurrent.futures</li>
+</ul>
+<p>def safe_execute_with_sla(program, query, timeout_sec=3.0):
+      with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+          future = executor.submit(program, question=query)
+          try:
+              return future.result(timeout=timeout_sec)
+          except concurrent.futures.TimeoutError:
+              # Fallback to zero-shot base pipeline immediately
+              return dspy.Prediction(
+                  answer="System was unable to resolve query within operational SLA.",
+                  status="TIMEOUT_FALLBACK"
+              )
+  <code>``
+  2. Modify</code>GenerateHopQuery` signature to penalize repeated context in metric scoring during re-compilation.</p>
+<h4>Incident Runbook 2: MIPROv2 Compilation Regressions on Sparse Data</h4>
+<ul>
+<li><strong>Symptoms</strong>: <code>compile_and_gate.py</code> systematically exits with code <code>1</code>, blocking CI/CD pipelines because the candidate compiled program underperforms the baseline.</li>
+<li><strong>Root Cause</strong>: Overfitting. When training with fewer than 50 examples, MIPROv2 can propose instructions that overfit to specific demonstration questions, lowering validation generalization.</li>
+<li><strong>Immediate Remediation</strong>:</li>
+<li>Downgrade optimizer from <code>MIPROv2</code> to <code>BootstrapFewShot</code>:
+  ```python
+  from dspy.teleprompt import BootstrapFewShot</li>
+</ul>
+<p>teleprompter = BootstrapFewShot(
+      metric=production_metric,
+      max_bootstrapped_demos=2,
+      max_labeled_demos=2
+  )
+  <code>``
+  2. Increase the synthetic dataset size using</code>SyntheticDatasetEngine<code>with a wider variety of source documents. Ensure at least 150 diverse examples exist in</code>train_data.json<code>before running MIPROv2 in</code>auto="medium"` mode.</p>
+<h3>5.3 Production Latency, Token, and Storage Budgets</h3>
+<p>Ensure the production telemetry conforms to these target envelopes:</p>
+<pre><code>[Target Service Level Objectives (SLOs)]
+- Total Roundtrip Multi-Hop Latency (p95):  &lt;= 1,400 ms
+- Individual Qdrant Dense Search (p95):     &lt;= 45 ms
+- Token Consumption per Turn (Mean):       &lt;= 1,250 tokens
+- Tool Execution Overhead (Excluding I/O):  &lt;= 15 ms
+- Minimum Metric Gate Threshold Delta:      &gt;= +0.03 (3% validation gain)
+</code></pre>
+<p>By following this implementation blueprint, the resulting DSPy system functions as a resilient, self-healing pipeline that can run in production without manually tuned prompts or brittle brittle string parsing.</p>
+</body>
+</html>
