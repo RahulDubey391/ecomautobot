@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Ray Distributed AI & Batch Data Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Cluster Audit Checklists, Memory Leak Diagnosis &amp; Tuning Swipe File</h1>
+<p>This module is an operational runbook and configuration swipe file for systems engineers, SREs, and ML platform engineers maintaining production Ray clusters. It targets KubeRay, bare-metal Ray clusters, and Ray distributed execution running LLM batch workloads, distributed training, and high-throughput streaming pipelines.</p>
+<hr />
+<h2>1. Pre-Flight Cluster Health Audit Checklist</h2>
+<p>Run these system-level audits before deploying workloads. Failing any of these gates will cause object store deadlocks, unexpected SIGKILL evictions under burst loads, or degraded networking throughput.</p>
+<h3>1.1 Infrastructure Verification Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Component</th>
+<th style="text-align: left;">Target Spec / Directive</th>
+<th style="text-align: left;">Verification Command</th>
+<th style="text-align: left;">Pass/Fail Criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Shared Memory (<code>/dev/shm</code>)</strong></td>
+<td style="text-align: left;">$\ge 30\%$ of total host system RAM</td>
+<td style="text-align: left;"><code>df -h /dev/shm</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> Size matches configured Plasma allocation.<br><strong>Fail:</strong> Defaults to Docker's 64MB.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>File Descriptors (<code>nofile</code>)</strong></td>
+<td style="text-align: left;">$65,536$ soft, $1,048,576$ hard</td>
+<td style="text-align: left;"><code>ulimit -n</code> and <code>ulimit -Hn</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> $\ge 65536$.<br><strong>Fail:</strong> $\le 1024$ (will crash Raylet gRPC servers).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Max Virtual Memory Areas</strong></td>
+<td style="text-align: left;"><code>vm.max_map_count</code> $\ge 262144$</td>
+<td style="text-align: left;"><code>sysctl vm.max_map_count</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> $\ge 262144$.<br><strong>Fail:</strong> Memory mapping failures in Plasma.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Overcommit Memory</strong></td>
+<td style="text-align: left;"><code>vm.overcommit_memory = 1</code></td>
+<td style="text-align: left;"><code>sysctl vm.overcommit_memory</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> <code>1</code>.<br><strong>Fail:</strong> <code>0</code> or <code>2</code> (causes aggressive OOM kills on alloc).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>TCP Socket Buffers</strong></td>
+<td style="text-align: left;"><code>wmem_max</code>, <code>rmem_max</code> $\ge 16\text{MB}$</td>
+<td style="text-align: left;"><code>sysctl net.core.rmem_max</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> $\ge 16777216$.<br><strong>Fail:</strong> Low throughput in Ray Node Manager.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Disk IOPS / Path</strong></td>
+<td style="text-align: left;">Plasma spill disk: NVMe SSD mount</td>
+<td style="text-align: left;"><code>fio --name=test --rw=randwrite --bs=4k --size=1G</code></td>
+<td style="text-align: left;"><strong>Pass:</strong> $\ge 15,000\text{ IOPS}$.<br><strong>Fail:</strong> Spilling stalls Raylet.</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Automated Pre-Flight Sanity Script</h3>
+<p>Run this script on every head and worker node via Ansible, DaemonSet, or automated bootstrap script:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+NC='\033[0m'
+
+echo &quot;=== Ray System Health Check ===&quot;
+
+# Check /dev/shm size
+SHM_BYTES=$(df -B1 /dev/shm | tail -1 | awk '{print $2}')
+MIN_SHM_BYTES=$(( 16 * 1024 * 1024 * 1024 )) # 16 GB minimum recommended for base workers
+
+if [ &quot;$SHM_BYTES&quot; -lt &quot;$MIN_SHM_BYTES&quot; ]; then
+    echo -e &quot;${RED}[FAIL]${NC} /dev/shm is under 16GB: $(df -h /dev/shm | tail -1 | awk '{print $2}')&quot;
+else
+    echo -e &quot;${GREEN}[PASS]${NC} /dev/shm capacity: $(df -h /dev/shm | tail -1 | awk '{print $2}')&quot;
+fi
+
+# Check FD limit
+FD_LIMIT=$(ulimit -n)
+if [ &quot;$FD_LIMIT&quot; -lt 65536 ]; then
+    echo -e &quot;${RED}[FAIL]${NC} Open file limit is too low: $FD_LIMIT (Need &gt;= 65536)&quot;
+else
+    echo -e &quot;${GREEN}[PASS]${NC} Open file limit: $FD_LIMIT&quot;
+fi
+
+# Check Kernel Overcommit
+OVERCOMMIT=$(sysctl -n vm.overcommit_memory)
+if [ &quot;$OVERCOMMIT&quot; -ne 1 ]; then
+    echo -e &quot;${RED}[FAIL]${NC} vm.overcommit_memory is $OVERCOMMIT (Must be 1)&quot;
+else
+    echo -e &quot;${GREEN}[PASS]${NC} vm.overcommit_memory = 1&quot;
+fi
+
+# Check Ephemeral Ray Temp Spilling Directory
+RAY_TMP=&quot;/tmp/ray&quot;
+if [ ! -d &quot;$RAY_TMP&quot; ]; then
+    mkdir -p &quot;$RAY_TMP&quot;
+fi
+
+DISK_AVAIL_GB=$(df -BG &quot;$RAY_TMP&quot; | tail -1 | awk '{print $4}' | tr -d 'G')
+if [ &quot;$DISK_AVAIL_GB&quot; -lt 100 ]; then
+    echo -e &quot;${RED}[WARN]${NC} Storage on $RAY_TMP has less than 100GB ($DISK_AVAIL_GB GB available). Spilling may stall.&quot;
+else
+    echo -e &quot;${GREEN}[PASS]${NC} Storage on $RAY_TMP has $DISK_AVAIL_GB GB available.&quot;
+fi
+</code></pre>
+<hr />
+<h2>2. Plasma Store Out-Of-Memory (OOM) &amp; Spilling Triage</h2>
+<p>Ray tasks fail with <code>RuntimeError: Task failed due to worker being killed by the OOM killer</code> or hang completely when the Plasma Store approaches capacity and local disk spilling can no longer keep up with serialization demands.</p>
+<h3>2.1 The Memory Anatomy of a Ray Worker</h3>
+<pre><code>Total Host Memory (e.g., 64 GB)
+│
+├── /dev/shm (Plasma Object Store) ─── [Pinned: 30% = 19.2 GB]
+│   ├── Ray Zero-Copy Objects (Read-only Arrow Tables, NumPy arrays)
+│   └── In-Flight IPC Buffers
+│
+├── Python Worker Process Heap ─────── [Dynamic: ~60% = 38.4 GB]
+│   ├── User Models (PyTorch weights, vLLM engine caches)
+│   ├── Task Deserialization Copies (Modifications to Plasma Objects)
+│   └── Leaked Variables / Uncollected Object References
+│
+└── System Reserved / GCS / Raylet ─── [Fixed: ~10% = 6.4 GB]
+</code></pre>
+<h3>2.2 Diagnosing Spill Stalls</h3>
+<p>To identify whether a node is spilling to disk, run:</p>
+<pre><code class="language-bash">ray summary memory
+</code></pre>
+<p>Look for these critical metrics in the output:
+1. <code>Spilled (MB)</code>: Spilling &gt; 10GB per worker indicates an architectural throughput bottleneck.
+2. <code>Plasma Store Usage</code>: If hovering between 85% and 100%, workers will constantly pause while executing local writes.
+3. <code>Objects Pending Eviction</code>: If this value is non-zero and growing, long-held user references are preventing memory reclamation.</p>
+<h3>2.3 Identifying Leaked Object References (Anti-Pattern vs. Fix)</h3>
+<p>A Python reference to a <code>ray.ObjectRef</code> held inside an actor, class, or global list blocks that object from being garbage-collected from the Plasma store, triggering unrecoverable spills.</p>
+<h4>The Problem: Indefinite Plasma Pinning</h4>
+<pre><code class="language-python">import ray
+
+ray.init()
+
+@ray.remote
+class UnsafeDataProcessor:
+    def __init__(self):
+        # ANTI-PATTERN: Appending ObjectRefs to an internal unbounded list.
+        # This keeps the underlying memory inside Plasma pinned indefinitely.
+        self.history = []
+
+    def process(self, batch_ref: ray.ObjectRef):
+        data = ray.get(batch_ref)
+        result = data * 2
+
+        # Leaking: the ObjectID remains pinned in /dev/shm across invocations
+        self.history.append(batch_ref) 
+        return result.sum()
+</code></pre>
+<h4>The Fix: Scoped In-Memory References and Explicit De-Referencing</h4>
+<pre><code class="language-python">import ray
+from typing import List
+
+ray.init()
+
+@ray.remote
+class ProductionDataProcessor:
+    def __init__(self, max_history_size: int = 100):
+        self.max_history_size = max_history_size
+        # Store results or downsampled metrics, NEVER the upstream ObjectRef
+        self.metrics: List[float] = []
+
+    def process(self, batch_ref: ray.ObjectRef) -&gt; float:
+        try:
+            # Materialize the data directly into local scope
+            data = ray.get(batch_ref)
+            result = data * 2
+            aggregated = float(result.sum())
+
+            self.metrics.append(aggregated)
+            if len(self.metrics) &gt; self.max_history_size:
+                self.metrics.pop(0)
+
+            return aggregated
+        finally:
+            # Explicitly force delete to ensure immediate ref-count decrements
+            del batch_ref
+</code></pre>
+<h3>2.4 Production Raylet Spilling Configuration</h3>
+<p>Prevent Ray from spilling to a slow OS root partition. Add this JSON configuration to the <code>ray start</code> command on all worker nodes to direct spilled objects to dedicated high-speed NVMe paths with fallback compression.</p>
+<pre><code class="language-bash">ray start \
+  --address='&lt;RAY_HEAD_IP&gt;:6379' \
+  --object-store-memory=21474836480 \
+  --system-config='{
+    &quot;object_spilling_config&quot;: {
+      &quot;type&quot;: &quot;filesystem&quot;,
+      &quot;params&quot;: {
+        &quot;directory_path&quot;: [
+          &quot;/mnt/nvme0n1/ray_spill&quot;,
+          &quot;/mnt/nvme1n1/ray_spill&quot;
+        ],
+        &quot;buffer_size&quot;: 134217728
+      }
+    },
+    &quot;automatic_object_spilling_enabled&quot;: true,
+    &quot;min_spilling_size&quot;: 104857600,
+    &quot;max_io_workers&quot;: 8
+  }'
+</code></pre>
+<hr />
+<h2>3. Distributed GPU Underutilization Remediation</h2>
+<p>Low GPU utilization (<code>%GPU Util</code> fluctuating below 60% via <code>nvidia-smi</code>) during batch inference or distributed data processing is typically caused by:
+1. Python GIL lock contention in the actor execution loop.
+2. Serialization bottlenecks when copying data from CPU memory (<code>/dev/shm</code>) to GPU RAM.
+3. Ray Data read pipelines saturating single IO channels due to suboptimal block sizing.</p>
+<h3>3.1 Resolving IO Bottlenecks in <code>ray.data</code></h3>
+<p>Ensure batch transform pipelines stream directly into GPU memory with non-blocking transfers, explicit batch limits, and pinned host memory:</p>
+<pre><code class="language-python">import ray
+import pyarrow.compute as pc
+import torch
+
+def create_optimized_dataset_pipeline(parquet_uri: str) -&gt; ray.data.Dataset:
+    # 1. Block sizing: target 100MB-500MB uncompressed Arrow memory blocks.
+    # Too small = scheduler overhead. Too large = OOM.
+    ds = ray.data.read_parquet(
+        parquet_uri,
+        override_num_blocks=200, # Enforce granular chunks
+        columns=[&quot;input_ids&quot;, &quot;attention_mask&quot;]
+    )
+
+    # 2. Map Batches with Zero-Copy Tensor Casts &amp; Pre-allocated VRAM
+    class OptimizedGPUInference:
+        def __init__(self):
+            self.device = torch.device(&quot;cuda&quot; if torch.cuda.is_available() else &quot;cpu&quot;)
+            # Enforce zero-allocation CUDA operations
+            torch.set_grad_enabled(False)
+
+        def __call__(self, batch: dict) -&gt; dict:
+            # Efficient conversion: Arrow -&gt; NumPy -&gt; Pinned Tensor -&gt; GPU
+            # Pinned tensors accelerate Host-to-Device (H2D) transfer speeds by 2-3x
+            input_ids = torch.from_numpy(batch[&quot;input_ids&quot;]).pin_memory().to(
+                self.device, non_blocking=True
+            )
+            attention_mask = torch.from_numpy(batch[&quot;attention_mask&quot;]).pin_memory().to(
+                self.device, non_blocking=True
+            )
+
+            # Mock Inference computation
+            logits = input_ids.float() * 0.5
+
+            # Transfer results back to CPU for subsequent Ray pipeline steps
+            return {&quot;predictions&quot;: logits.to(&quot;cpu&quot;, non_blocking=True).numpy()}
+
+    # 3. Stream through pipeline with prefetching enabled
+    transformed_ds = ds.map_batches(
+        OptimizedGPUInference,
+        compute=ray.data.ActorPoolStrategy(min_size=4, max_size=4),
+        batch_size=256,
+        zero_copy_batch=True
+    )
+
+    return transformed_ds
+</code></pre>
+<h3>3.2 Ray Serve GPU Placement Isolation</h3>
+<p>Running co-located Ray Serve replicas without strict GPU allocation leads to CUDA context thrashing and OOM evictions. Use fractional allocations with compute isolation:</p>
+<pre><code class="language-python">from ray import serve
+import torch
+
+@serve.deployment(
+    num_replicas=4,
+    ray_actor_options={
+        &quot;num_cpus&quot;: 4,
+        # Reserve explicit fraction. Ray sets CUDA_VISIBLE_DEVICES to prevent
+        # other processes from seeing this specific device slice.
+        &quot;num_gpus&quot;: 0.5, 
+    },
+    max_ongoing_requests=50
+)
+class SafeVRAMServingActor:
+    def __init__(self):
+        # Cap PyTorch's internal allocator to prevent it from greedily claiming all VRAM
+        if torch.cuda.is_available():
+            torch.cuda.set_per_process_memory_fraction(0.45)
+            self.device = torch.device(&quot;cuda:0&quot;)
+            self.model = torch.nn.Linear(512, 10).to(self.device).eval()
+
+    async def __call__(self, request) -&gt; dict:
+        json_payload = await request.json()
+        input_tensor = torch.tensor(json_payload[&quot;data&quot;], device=self.device)
+        with torch.inference_mode():
+            output = self.model(input_tensor)
+        return {&quot;result&quot;: output.cpu().tolist()}
+
+app = serve.run(SafeVRAMServingActor.bind())
+</code></pre>
+<hr />
+<h2>4. Ray Actor Deadlock &amp; Concurrency Diagnosis</h2>
+<p>Deadlocks in Ray occur when sync actors make blocking inter-actor RPC calls, cyclic nested dependency chains exhaust worker pool threads, or the Python asyncio event loop gets blocked by synchronous IO.</p>
+<h3>4.1 Root Cause Diagnostics via the State API</h3>
+<p>When tasks or actors freeze indefinitely, run these commands to trace the dependency graph:</p>
+<pre><code class="language-bash"># List all hanging actors with active dependencies
+ray list actors --filter &quot;state=ALIVE&quot; --detail
+
+# Retrieve task tree and locate tasks stuck in 'PENDING_NODE_ASSIGNMENT' or 'SUBMITTED_TO_WORKER'
+ray list tasks --filter &quot;state=RUNNING&quot;
+
+# Dump active stack traces of all Python workers in a hanging actor
+ray debug-state-dump
+</code></pre>
+<p>Use the Ray State API programmatically to locate cycles:</p>
+<pre><code class="language-python">from ray.util.state import list_tasks, list_actors
+
+def audit_hanging_tasks():
+    actors = list_actors(filters=[(&quot;state&quot;, &quot;=&quot;, &quot;ALIVE&quot;)])
+    running_tasks = list_tasks(filters=[(&quot;state&quot;, &quot;=&quot;, &quot;RUNNING&quot;)])
+
+    print(f&quot;Total Active Actors: {len(actors)}&quot;)
+    print(f&quot;Total Running Tasks: {len(running_tasks)}&quot;)
+
+    # Check for orphaned tasks waiting on locks
+    for task in running_tasks:
+        if task.type == &quot;ACTOR_TASK&quot; and task.name == &quot;deadlocked_method&quot;:
+            print(f&quot;Deadlocked Task ID: {task.task_id} on Worker: {task.worker_id}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    audit_hanging_tasks()
+</code></pre>
+<h3>4.2 Non-Blocking Safe Async Actor Pattern</h3>
+<p>Avoid synchronous <code>ray.get()</code> calls within actor boundaries. A sync <code>ray.get()</code> inside an actor blocks that worker's process loop, preventing it from processing heartbeats or new messages.</p>
+<h4>Deadlock Trigger (Anti-Pattern)</h4>
+<pre><code class="language-python">import ray
+
+@ray.remote
+class WorkerA:
+    def compute(self, target_actor):
+        # DEADLOCK: Actor blocks its own worker thread waiting on WorkerB.
+        # If WorkerB needs to call WorkerA back, both hang permanently.
+        val = ray.get(target_actor.fetch_data.remote())
+        return val * 2
+
+@ray.remote
+class WorkerB:
+    def fetch_data(self):
+        return 42
+</code></pre>
+<h4>Non-Blocking Production Solution</h4>
+<p>Convert the actor to an <code>async</code> actor and <code>await</code> the ObjectRef directly. This yields execution back to the event loop, allowing heartbeats, internal metrics, and interleaved execution requests to process cleanly:</p>
+<pre><code class="language-python">import ray
+import asyncio
+
+@ray.remote
+class AsyncSafeWorker:
+    def __init__(self, node_id: int):
+        self.node_id = node_id
+
+    async def compute_distributed(self, other_worker: ray.actor.ActorHandle) -&gt; float:
+        # Pass the ObjectRef directly to await (Ray seamlessly integrates with asyncio)
+        future_ref = other_worker.fetch_data.remote()
+
+        # Safe non-blocking wait. The actor event loop continues serving other requests.
+        data = await future_ref 
+
+        # Offload any CPU-bound work into an executor so the async loop does not stall
+        loop = asyncio.get_running_loop()
+        transformed = await loop.run_in_executor(None, self._heavy_cpu_transform, data)
+        return transformed
+
+    def _heavy_cpu_transform(self, value: int) -&gt; float:
+        return float(value ** 2)
+
+@ray.remote
+class AsyncDataSource:
+    async def fetch_data(self) -&gt; int:
+        await asyncio.sleep(0.01) # Non-blocking mock async IO
+        return 100
+</code></pre>
+<hr />
+<h2>5. Worker Node Eviction, Spot Preemption &amp; State Recovery</h2>
+<p>On Kubernetes or AWS/GCP spot instances, nodes can receive eviction signals (SIGTERM) at any time. When this happens, Ray state must cleanly transfer to persistent storage (like S3, GCS, or NFS) without terminating the pipeline.</p>
+<h3>5.1 Preemption Recovery Lifecycle</h3>
+<pre><code>Spot Preemption Notice (AWS 2-Min Warning)
+│
+▼
+Kubernetes Node Drain -&gt; Pod receives SIGTERM
+│
+▼
+Raylet catches SIGTERM, initiates soft shutdown:
+├── 1. GCS deregisters the Node from Actor Placement scheduling.
+├── 2. Worker stops pulling tasks from the Ray Data object queue.
+└── 3. Running tasks trigger their graceful checkpoint callbacks.
+│
+▼
+@ray.remote Task/Actor retries on surviving nodes via GCS lineage re-execution.
+</code></pre>
+<h3>5.2 Fault-Tolerant Actor with Safe State S3 Checkpointing</h3>
+<p>Use <code>@ray.remote(max_restarts=-1, max_task_retries=-1)</code> paired with an out-of-band persistent state store (e.g., S3 or NFS) to ensure full state reconstruction after an eviction:</p>
+<pre><code class="language-python">import ray
+import os
+import json
+import tempfile
+import boto3
+
+@ray.remote(max_restarts=-1, max_task_retries=5)
+class StatefulBatchTrainer:
+    def __init__(self, job_id: str, checkpoint_bucket: str):
+        self.job_id = job_id
+        self.bucket = checkpoint_bucket
+        self.s3_client = boto3.client(&quot;s3&quot;)
+        self.checkpoint_key = f&quot;checkpoints/{self.job_id}/state.json&quot;
+
+        # State tracking
+        self.current_epoch = 0
+        self.global_step = 0
+
+        # Attempt recovery upon actor restart
+        self._recover_state()
+
+    def _recover_state(self):
+        try:
+            response = self.s3_client.get_object(Bucket=self.bucket, Key=self.checkpoint_key)
+            state_data = json.loads(response[&quot;Body&quot;].read().decode(&quot;utf-8&quot;))
+            self.current_epoch = state_data[&quot;epoch&quot;]
+            self.global_step = state_data[&quot;step&quot;]
+            print(f&quot;[RECOVERY] Actor recovered from step {self.global_step}, epoch {self.current_epoch}&quot;)
+        except self.s3_client.exceptions.NoSuchKey:
+            print(&quot;[BOOTSTRAP] Initializing clean actor state.&quot;)
+
+    def _save_checkpoint(self):
+        state = {
+            &quot;epoch&quot;: self.current_epoch,
+            &quot;step&quot;: self.global_step
+        }
+        with tempfile.NamedTemporaryFile(&quot;w&quot;, delete=False) as f:
+            json.dump(state, f)
+            f.flush()
+            self.s3_client.upload_file(f.name, self.bucket, self.checkpoint_key)
+            os.remove(f.name)
+
+    def train_step(self, batch_data: list) -&gt; int:
+        # Perform computation step
+        self.global_step += 1
+
+        # Save snapshot every 100 steps
+        if self.global_step % 100 == 0:
+            self._save_checkpoint()
+
+        return self.global_step
+</code></pre>
+<hr />
+<h2>6. Production Swipe File</h2>
+<h3>6.1 Enterprise-Grade KubeRay WorkerGroup CRD Manifest</h3>
+<p>This spec includes:
+- Production-grade IPC shared memory allocation matching the Plasma store size.
+- A local high-speed NVMe spill mount using <code>hostPath</code>.
+- Resource guarantees that match limits to prevent Kubernetes CFS throttling.
+- Worker termination grace periods to allow for clean state checkpointing.</p>
+<pre><code class="language-yaml">apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: ray-cluster-gpu-production
+  namespace: ray-system
+spec:
+  rayVersion: '2.35.0'
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: '0.0.0.0'
+      block: 'true'
+      num-cpus: '0' # Prevent user workloads from running on the Head Node
+    template:
+      spec:
+        nodeSelector:
+          node.kubernetes.io/instance-type: c6i.2xlarge
+        containers:
+          - name: ray-head
+            image: rayproject/ray:2.35.0-py310
+            resources:
+              limits:
+                cpu: &quot;7&quot;
+                memory: 28Gi
+              requests:
+                cpu: &quot;7&quot;
+                memory: 28Gi
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: dshm
+        volumes:
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 10Gi
+  workerGroupSpecs:
+    - groupName: gpu-inference-workers
+      replicas: 4
+      minReplicas: 0
+      maxReplicas: 16
+      rayStartParams:
+        block: 'true'
+        object-store-memory: '25769803776' # ~24GB out of 64GB
+        system-config: '{&quot;automatic_object_spilling_enabled&quot;:true,&quot;object_spilling_config&quot;:{&quot;type&quot;:&quot;filesystem&quot;,&quot;params&quot;:{&quot;directory_path&quot;:[&quot;/mnt/nvme-spill&quot;]}}}'
+      template:
+        metadata:
+          labels:
+            ray.io/workload-type: inference
+        spec:
+          terminationGracePeriodSeconds: 120 # Give tasks time to spill/flush on drain
+          nodeSelector:
+            node.kubernetes.io/instance-type: g5.2xlarge
+          tolerations:
+            - key: &quot;nvidia.com/gpu&quot;
+              operator: &quot;Exists&quot;
+              effect: &quot;NoSchedule&quot;
+          containers:
+            - name: ray-worker-gpu
+              image: rayproject/ray:2.35.0-py310-gpu
+              securityContext:
+                capabilities:
+                  add: [&quot;SYS_PTRACE&quot;] # Enables detailed profiling via py-spy
+              resources:
+                limits:
+                  cpu: &quot;7&quot;
+                  memory: 56Gi
+                  nvidia.com/gpu: &quot;1&quot;
+                requests:
+                  cpu: &quot;7&quot;
+                  memory: 56Gi
+                  nvidia.com/gpu: &quot;1&quot;
+              volumeMounts:
+                - mountPath: /dev/shm
+                  name: dshm
+                - mountPath: /mnt/nvme-spill
+                  name: spill-storage
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 26Gi # Must strictly exceed object-store-memory
+            - name: spill-storage
+              hostPath:
+                path: /mnt/k8s-local-nvme/ray-spill
+                type: DirectoryOrCreate
+</code></pre>
+<hr />
+<h3>6.2 System Prompt: Ray Post-Mortem Debugging Engine</h3>
+<p>Paste Ray logs, node dumps, or core dumps directly into your LLM along with this system prompt to diagnose low-level failures:</p>
+<pre><code class="language-markdown">You are an expert Systems Reliability Engineer specializing in Ray distributed runtimes, the Apache Arrow Plasma object store, and high-performance computing (HPC) orchestration.
+
+Your task is to analyze raw raylet logs, GCS error traces, and Linux dmesg logs to diagnose failures in distributed workloads. Follow this structured analysis process:
+
+1. FAILURE CLASSIFICATION:
+   Categorize the failure into exactly ONE of the following classes:
+   - PLASMA_OOM: Memory pressure in /dev/shm causing serialization hangs or deadlocks.
+   - OS_OOM_KILLER: Node-level memory depletion causing the kernel to kill workers (Signal 9).
+   - CPU_DESERIALIZATION_BOTTLENECK: Plasma is saturated while workers spend &gt;80% of runtime unpickling objects.
+   - ACTOR_EVENT_LOOP_DEADLOCK: Actors deadlocked on cyclic sync ray.get() calls.
+   - GCS_HEARTBEAT_TIMEOUT: Network partitions or high CPU usage causing the GCS to mark nodes dead.
+   - DRIVER_CLIENT_DISCONNECT: Process driver crashed, stranding running ObjectRefs.
+
+2. FORENSIC EVIDENCE:
+   - Identify the exact line, process ID (PID), IP address, and memory counters associated with the root cause.
+   - Extract the active ObjectRef or actor handle involved in the bottleneck (e.g., `ffffffffffffffff...`).
+
+3. ROOT CAUSE MECHANISM:
+   Provide an explanation detailing the sequence of events across the head node, worker node, Raylet, and the application runtime that caused the failure.
+
+4. REMEDIATION CODE &amp; CONFIG:
+   Output actionable configuration fixes. If it is an infrastructure issue, output the exact KubeRay or sysctl changes needed. If it is an application error, output the Python refactor using Ray idioms (e.g., streaming generators, `ray.wait` batches, async actors).
+
+Respond strictly using this output schema:
+{
+  &quot;classification&quot;: string,
+  &quot;confidence_score&quot;: float,
+  &quot;evidence&quot;: [string],
+  &quot;root_cause&quot;: string,
+  &quot;infra_remediation&quot;: string,
+  &quot;code_refactor&quot;: string
+}
+</code></pre>
+<hr />
+<h3>6.3 Emergency Crash Triage Runbook (Step-by-Step)</h3>
+<p>If a production Ray job freezes or nodes start evicting, follow this exact recovery workflow:</p>
+<p><code>``
+[ALERT: Ray Job Frozen or Worker Pods Crashing]
+                       │
+                       ▼
+1. Is the Raylet process dead or is the worker process dead?
+   ├── Run: ray list nodes
+   └── Check for 'ALIVE' vs 'DEAD' status
+       │
+       ├── If NODES are DEAD:
+       │   ├── Run: kubectl describe pod &lt;worker-pod-name&gt;
+       │   ├── Search for "OOMKilled: true"
+       │   └── ACTION:
+       │       1. Check /dev/shm configuration against object-store-memory.
+       │       2. Increase pod memory limits or reduce rayStartParams.object-store-memory.
+       │
+       └── If NODES are ALIVE, but WORKERS are hanging:
+           │
+           ▼
+2. Check for Plasma object store spillage.
+   ├── Run: ray summary memory
+   └── Check value of "Spilled"
+       │
+       ├── If Spilled &gt; 50 GB:
+       │   └── ACTION:
+       │       1. Object generation rate &gt; consumer capacity.
+       │       2. Add ray.data.Dataset.repartition() to balance block sizes.
+       │       3. Check for unbounded references held in global actors (Section 2.3).
+       │
+       └── If Spilled is minimal, check for Actor Deadlocks:
+           │
+           ▼
+3. Trace hanging tasks.
+   ├── Run: ray list tasks --filter "state=RUNNING"
+   ├── Pick the oldest task and run:
+   │   ray debug-state-dump
+   └── ACTION:
+       Search for sync</code>ray.get()<code>calls within actors.
+       Refactor target actors to use</code>async/await` patterns (Section 4.2).</p>
+</body>
+</html>
