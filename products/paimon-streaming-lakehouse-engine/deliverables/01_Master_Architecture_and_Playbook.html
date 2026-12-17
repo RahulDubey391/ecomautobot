@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Paimon Streaming Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<p>This module delivers the complete storage, compute, and transaction model for the <strong>Production Apache Paimon Streaming Lakehouse Engine</strong>. It details the physical layout on S3/MinIO, the log-structured merge-tree (LSM) implementation, changelog generation semantics, merge engine trade-offs, and end-to-end integration across Apache Flink and Trino.</p>
+<hr />
+<h2>1. Physical Storage Architecture &amp; Object Store Layout</h2>
+<p>Apache Paimon structures data as a distributed multi-bucket Log-Structured Merge-tree (LSM) directly on top of raw blob storage (Amazon S3, MinIO, Google Cloud Storage, or Azure Data Lake Storage Gen2). Unlike traditional data lakes (such as Apache Iceberg or Apache Hudi) that operate primarily on Copy-on-Write (CoW) or position/equality-delete merge-on-read paradigms, Paimon adopts an LSM storage engine per bucket. This design provides high-throughput streaming writes and low-latency point/range lookups.</p>
+<h3>1.1 Object Storage Directory Layout</h3>
+<p>Every Paimon table resides within a deterministic directory tree governed by its partitioning strategy and bucket allocation. Below is the physical layout for a table partitioned by <code>dt</code> with 2 buckets per partition, backed by an S3 bucket:</p>
+<pre><code class="language-text">s3://lakehouse-warehouse/analytics.db/orders/
+├── schema/
+│   ├── schema-0
+│   └── schema-1
+├── snapshot/
+│   ├── EARLIEST
+│   ├── LATEST
+│   ├── snapshot-1
+│   ├── snapshot-2
+│   └── snapshot-3
+├── manifest/
+│   ├── manifest-list-4a2b1c8e-snapshot-1
+│   ├── manifest-list-8f3e2d1a-snapshot-2
+│   ├── manifest-3c2b1a0f-0
+│   └── manifest-7d8e9f0a-1
+└── dt=2025-01-15/
+    ├── bucket-0/
+    │   ├── data-4e3f2a1b-0.orc          &lt;-- Level 0 (L0)
+    │   ├── data-9d8c7b6a-0.orc          &lt;-- Level 0 (L0)
+    │   ├── data-1a2b3c4d-1.orc          &lt;-- Level 1 (L1)
+    │   ├── data-5e6f7a8b-2.orc          &lt;-- Level 2 (L2)
+    │   └── changelog-4e3f2a1b-0.orc     &lt;-- Out-of-band Changelog (if enabled)
+    └── bucket-1/
+        ├── data-3b2a1c0d-0.orc
+        └── data-7f8e9d0c-1.orc
+</code></pre>
+<h3>1.2 Metadata and Data Components</h3>
+<ol>
+<li><strong><code>schema/</code> Directory</strong>:</li>
+<li>Contains immutable schema files named monotonically (<code>schema-0</code>, <code>schema-1</code>).</li>
+<li>
+<p>Every schema change (e.g., <code>ALTER TABLE ADD COLUMN</code>) appends a new immutable JSON schema file. The table metadata references the active <code>schema-id</code>.</p>
+</li>
+<li>
+<p><strong><code>snapshot/</code> Directory</strong>:</p>
+</li>
+<li>Snapshot metadata drives Atomicity, Consistency, and Isolation (ACID).</li>
+<li><code>snapshot-N</code>: A JSON file documenting the state at commit $N$. Contains pointers to:<ul>
+<li><code>baseManifestList</code>: The baseline manifest list for the snapshot.</li>
+<li><code>deltaManifestList</code>: Files added, updated, or marked for deletion in this specific transaction.</li>
+<li><code>changelogManifestList</code>: Pointers to changelog files (when external changelog producers are active).</li>
+<li>Commit user, commit identifier, watermark timestamp, and snapshot type (<code>Append</code>, <code>Compact</code>, or <code>Overwrite</code>).</li>
+</ul>
+</li>
+<li>
+<p><code>EARLIEST</code> and <code>LATEST</code>: Single-line atomic pointer files containing the current integer sequence IDs for snapshot lifecycle tracking and retention management.</p>
+</li>
+<li>
+<p><strong><code>manifest/</code> Directory</strong>:</p>
+</li>
+<li>Manifest Lists reference individual Manifest Files.</li>
+<li>Manifest Files contain binary Avro entries detailing the physical data files (<code>data-*.orc</code> or <code>data-*.parquet</code>).</li>
+<li>
+<p>Each manifest entry records: File name, file size, bucket ID, level (L0 to $L_{max}$), minimum/maximum statistics per column, and null value counts.</p>
+</li>
+<li>
+<p><strong>Partition / <code>bucket-N/</code> Directory</strong>:</p>
+</li>
+<li>Data is routed to <code>bucket-N</code> via:
+     $$\text{Bucket} = \left( \text{MurmurHash3}(\text{bucket_key}) \pmod{\text{num_buckets}} \right)$$</li>
+<li>Inside each bucket, files are strictly segregated into LSM Levels ($0 \le L \le N$).</li>
+</ol>
+<h3>1.3 LSM-Tree Internal Mechanics per Bucket</h3>
+<pre><code>+-------------------------------------------------------------------------+
+|                              BUCKET-0                                   |
+|                                                                         |
+|  +-------------------------------------------------------------------+  |
+|  | In-Memory Write Buffer (SortBuffer / SkipList)                     |  |
+|  | Capacity: write-buffer-size (e.g., 64MB)                           |  |
+|  +-------------------------------------------------------------------+  |
+|                                |                                        |
+|                          Flush | (spill)                                |
+|                                v                                        |
+|  +-------------------------------------------------------------------+  |
+|  | Level 0 (L0): Multiple unmerged ORC/Parquet files                  |  |
+|  | Key ranges overlap. Requires merge-on-read across all L0 files.   |  |
+|  | [data-A.orc: K1..K100]  [data-B.orc: K20..K80]                     |  |
+|  +-------------------------------------------------------------------+  |
+|                                |                                        |
+|              Compaction Action | Minor Compaction (Size-Tiered/Leveled) |
+|                                v                                        |
+|  +-------------------------------------------------------------------+  |
+|  | Level 1 (L1): Sorted, strictly non-overlapping key ranges          |  |
+|  | [data-C.orc: K1..K49]   [data-D.orc: K50..K100]                    |  |
+|  +-------------------------------------------------------------------+  |
+|                                |                                        |
+|              Compaction Action | Major Compaction                       |
+|                                v                                        |
+|  +-------------------------------------------------------------------+  |
+|  | Level 2 (L2 - Max Level): Compacted Base Data                      |  |
+|  | [data-E.orc: K1..K500]  [data-F.orc: K501..K1000]                  |  |
+|  +-------------------------------------------------------------------+  |
++-------------------------------------------------------------------------+
+</code></pre>
+<ul>
+<li><strong>Level 0 (L0)</strong>: Incoming records are buffered in an in-memory <code>SortBuffer</code>. Once full (or on a Flink checkpoint), the buffer is sorted by <code>(primary_key, sequence_field)</code> and flushed to L0. L0 files have overlapping key spaces.</li>
+<li><strong>Level 1 to Level Max</strong>: Background or inline compaction merges overlapping L0 files into L1, and cascades down to $L_{max}$. Any Level $L \ge 1$ guarantees that <strong>no two data files have overlapping key intervals</strong>, allowing binary search pruning via manifest min/max statistics during scan phases.</li>
+</ul>
+<hr />
+<h2>2. Table Engine Architecture: Primary Key vs. Append-Only</h2>
+<p>Paimon provides two primary storage engines configured via <code>'type' = 'table'</code> (default) or <code>'type' = 'append-only'</code>.</p>
+<pre><code>                            Table Type Selection
+                                     │
+                 ┌───────────────────┴───────────────────┐
+                 ▼                                       ▼
+        Primary Key Table                       Append-Only Table
+  ('type'='table', with PK)                 ('type'='append-only')
+                 │                                       │
+      ┌──────────┴──────────┐                     ┌──────┴──────┐
+      ▼                     ▼                     ▼             ▼
+LSM Engine           Merge Engine              Append      Scalable Log
+(Key-based point     (Resolution Logic)       (No PK,      (Batch write,
+ lookups &amp; updates)         │               Fast ingest)   time-series)
+             ┌──────────────┼──────────────┬──────────────┐
+             ▼              ▼              ▼              ▼
+        Deduplicate   Partial-Update  Aggregation     First-Row
+        (Keep latest  (Field-level    (Pre-aggregate (Keep initial
+         or by seq)    in-place)       via metrics)   record)
+</code></pre>
+<h3>2.1 Primary Key Tables</h3>
+<p>Primary key tables are required when records undergo CDC modifications (<code>+I</code>, <code>-U</code>, <code>+U</code>, <code>-D</code>). A primary key table enforces uniqueness over the key columns and applies an internal merge engine to resolve conflicts during compaction or read-merge phases.</p>
+<h4>Merge Engines Matrix</h4>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Merge Engine</th>
+<th style="text-align: left;">Operational Mechanism</th>
+<th style="text-align: left;">Changelog Compatibility</th>
+<th style="text-align: left;">Latency Impact</th>
+<th style="text-align: left;">Optimal Use Case</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>deduplicate</code> (Default)</td>
+<td style="text-align: left;">Keeps the latest record based on the highest <code>sequence.field</code> value. If no sequence field is defined, it defaults to the order of arrival. Discards earlier versions.</td>
+<td style="text-align: left;">Direct compatibility with <code>lookup</code>, <code>full-compaction</code>, and <code>input</code>.</td>
+<td style="text-align: left;">Lowest write-amplification; fast compaction.</td>
+<td style="text-align: left;">Standard CDC replication from OLTP DBs (PostgreSQL, MySQL Debezium).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>partial-update</code></td>
+<td style="text-align: left;">Updates a subset of columns in place. Null values in incoming records do not overwrite existing non-null values (unless explicit null-override configs are supplied).</td>
+<td style="text-align: left;">Requires <code>changelog-producer = 'lookup'</code> to reconstruct the pre-image.</td>
+<td style="text-align: left;">Higher memory usage during write; requires read lookup for updates.</td>
+<td style="text-align: left;">Multiple independent upstream streams populating different attributes of the same entity (e.g., user profiles).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>aggregation</code></td>
+<td style="text-align: left;">Aggregates column values according to pre-defined relational aggregate functions (e.g., <code>sum</code>, <code>min</code>, <code>max</code>, <code>replace_if_not_null</code>, <code>collect</code>).</td>
+<td style="text-align: left;">Requires <code>changelog-producer = 'lookup'</code> if consumed by downstream streaming retraction jobs.</td>
+<td style="text-align: left;">CPU-intensive during compaction; memory-bound with large aggregate states.</td>
+<td style="text-align: left;">Pre-aggregated real-time metrics, streaming rollups, real-time counters.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>first-row</code></td>
+<td style="text-align: left;">Preserves the first row received for a given primary key; all subsequent mutations for that key are discarded.</td>
+<td style="text-align: left;">Generates only <code>+I</code> inserts; does not support deletion/updates.</td>
+<td style="text-align: left;">Near zero compaction overhead; fast deduping.</td>
+<td style="text-align: left;">Clickstream event de-duplication, initial user acquisition tracking.</td>
+</tr>
+</tbody>
+</table>
+<h4>Complete Flink DDL: Primary Key Table with Partial-Update</h4>
+<pre><code class="language-sql">CREATE TABLE orders_merged_profile (
+    order_id STRING,
+    user_id BIGINT,
+    order_status STRING,
+    payment_method STRING,
+    total_amount DECIMAL(10, 2),
+    shipping_address STRING,
+    created_at TIMESTAMP(3),
+    updated_at TIMESTAMP(3),
+    PRIMARY KEY (order_id) NOT ENFORCED
+) WITH (
+    'bucket' = '4',
+    'bucket-key' = 'order_id',
+    'merge-engine' = 'partial-update',
+    'sequence.field' = 'updated_at',
+    'partial-update.ignore-delete' = 'true',
+    'fields.order_status.sequence-group' = 'status_group',
+    'fields.payment_method.sequence-group' = 'status_group',
+    'fields.total_amount.sequence-group' = 'payment_group',
+    'fields.shipping_address.sequence-group' = 'shipping_group',
+    'changelog-producer' = 'lookup',
+    'lookup.cache-file-retention' = '1h',
+    'lookup.cache-max-disk-size' = '100gb'
+);
+</code></pre>
+<h3>2.2 Append-Only Tables</h3>
+<p>Append-Only tables (<code>'type' = 'append-only'</code>) discard the LSM key-sorting requirement. Incoming writes are written sequentially into files within buckets.</p>
+<ul>
+<li><strong>Bucket Modes</strong>:</li>
+<li><code>bucket = -1</code> (Unaware Bucket Mode): Flink tasks write data files independently without hash routing. Eliminates data skew caused by key distribution. Compaction tasks run independently via dedicated compaction coordinators.</li>
+<li><code>bucket = N</code> ($N \ge 1$): Data is routed by hash partitions. Suitable if downstream batch engines require clustered scans on specific keys.</li>
+<li><strong>Small File Management</strong>:</li>
+<li>Paimon automatically launches small file auto-compaction during continuous streaming writes. When the cumulative size of small files crosses <code>compaction.min.file-num</code>, they are combined into target-sized files (<code>target-file-size</code> = 128MB).</li>
+</ul>
+<h4>Complete Flink DDL: High-Throughput Append-Only Logs</h4>
+<pre><code class="language-sql">CREATE TABLE system_telemetry_events (
+    event_id STRING,
+    host_name STRING,
+    metric_name STRING,
+    metric_value DOUBLE,
+    log_payload STRING,
+    event_timestamp TIMESTAMP(3)
+) PARTITIONED BY (host_name) WITH (
+    'type' = 'append-only',
+    'bucket' = '-1',
+    'file.format' = 'parquet',
+    'target-file-size' = '128 mb',
+    'compaction.min.file-num' = '5',
+    'compaction.max.file-num' = '20',
+    'auto-compaction' = 'true',
+    'compaction.early.max.file-num' = '50'
+);
+</code></pre>
+<hr />
+<h2>3. Changelog Producer Mechanics</h2>
+<p>When downstream consumers (such as Flink streaming SQL queries, Kafka export tasks, or materialized view processors) read from a Paimon Primary Key table as a dynamic stream, Paimon must supply changelog records containing before-images (<code>-U</code>) and after-images (<code>+U</code>).</p>
+<pre><code>                              Incoming Record (+U / Update)
+                                            │
+               ┌────────────────────────────┴────────────────────────────┐
+               ▼                                                         ▼
+       changelog-producer = 'none'                               changelog-producer = 'input'
+  +---------------------------------------+                 +---------------------------------------+
+  | No changelog files generated.         |                 | Relies directly on upstream stream.   |
+  | Downstream sees only after-image (+I).|                 | Must be a complete CDC source.        |
+  | Retraction queries produce INCORRECT  |                 | Zero read amplification on write.     |
+  | downstream aggregations!              |                 | Preserves (-U, +U, -D) input records. |
+  +---------------------------------------+                 +---------------------------------------+
+               │                                                         │
+               ▼                                                         ▼
+       changelog-producer = 'lookup'                        changelog-producer = 'full-compaction'
+  +---------------------------------------+                 +---------------------------------------+
+  | Ingests data -&gt; Looks up old record   |                 | Buffers delta writes in LSM.          |
+  | in local RocksDB/SSD cache or files.  |                 | Generates changelog ONLY when full    |
+  | Emits (-U Old, +U New) immediately.   |                 | compaction completes at checkpoint.   |
+  | High fidelity, slightly higher write  |                 | High checkpoint-to-checkpoint         |
+  | amplification.                        |                 | latency (e.g., 5-10 minutes).         |
+  +---------------------------------------+                 +---------------------------------------+
+</code></pre>
+<h3>3.1 Deep Comparative Analysis</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Mode</th>
+<th style="text-align: left;">Mechanism</th>
+<th style="text-align: left;">Checkpoint / Flush Behavior</th>
+<th style="text-align: left;">Disk / Memory Overhead</th>
+<th style="text-align: left;">E2E Latency</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>none</code></td>
+<td style="text-align: left;">No intermediate changelog files are generated. Only data files are emitted. Downstream readers perform scans and infer changes only across snapshot diffs.</td>
+<td style="text-align: left;">Default write path. Data flushed directly to L0.</td>
+<td style="text-align: left;">Zero overhead.</td>
+<td style="text-align: left;">Not suitable for downstream retractions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>input</code></td>
+<td style="text-align: left;">Preserves and writes incoming changelog frames (<code>-U</code>, <code>+U</code>, <code>-D</code>, <code>+I</code>) directly to dedicated <code>changelog-*.orc</code> files. Requires the ingestion source to be an explicit CDC stream (e.g., Flink CDC, Debezium, Kafka Canal).</td>
+<td style="text-align: left;">Incoming records are dual-written: row values update the write-buffer; original CDC operations are written to the changelog buffer.</td>
+<td style="text-align: left;">Modest; negligible compute overhead, ~1.5x disk I/O.</td>
+<td style="text-align: left;">Equal to Flink Checkpoint Interval ($O(\text{seconds})$).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>lookup</code></td>
+<td style="text-align: left;">Before committing an update into the LSM buffer, Paimon queries its local RocksDB-backed lookup cache (and on cache-miss, the on-disk LSM tree) to extract the old value, and emits both <code>-U</code> and <code>+U</code>.</td>
+<td style="text-align: left;">Every update performs a point-lookup on the key. If found, a <code>-U</code> is constructed and sent to the changelog stream alongside <code>+U</code>.</td>
+<td style="text-align: left;">Moderate to High. Requires SSD space for RocksDB local cache storage (<code>lookup.cache-max-disk-size</code>).</td>
+<td style="text-align: left;">Real-time / Equal to Flink Checkpoint Interval ($O(\text{seconds})$).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>full-compaction</code></td>
+<td style="text-align: left;">Compares data snapshots via background full compactions. Reconstructs changelog data strictly during scheduled full LSM compactions.</td>
+<td style="text-align: left;">Decoupled from fast-path flushes. Postpones changelog generation until all levels are fully compacted and resolved.</td>
+<td style="text-align: left;">Low write-path amplification, but bursts of high CPU and I/O during scheduled compaction cycles.</td>
+<td style="text-align: left;">High latency. Driven by <code>full-compaction.delta-commits</code> interval ($O(\text{minutes})$ to $O(\text{hours})$).</td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 Decision Engine: Selecting the Producer</h3>
+<pre><code>Is the source an exact CDC feed (Postgres/MySQL CDC)?
+    ├── YES ──&gt; Use `changelog-producer = 'input'`
+    └── NO  ──&gt; Do you use `partial-update` or `aggregation` merge-engines?
+                  ├── YES ──&gt; Use `changelog-producer = 'lookup'`
+                  └── NO  ──&gt; Can downstream accept high latency (e.g., minutes)?
+                                ├── YES ──&gt; Use `changelog-producer = 'full-compaction'`
+                                └── NO  ──&gt; Use `changelog-producer = 'lookup'`
+</code></pre>
+<hr />
+<h2>4. Production Engine Integration Matrix: Apache Flink &amp; Trino</h2>
+<h3>4.1 Apache Flink 1.18+ Production Configuration</h3>
+<p>Flink serves as the primary streaming ingestion and mutation engine for Paimon. It requires high-throughput state backends and synchronized checkpoint intervals to govern S3 commit visibility.</p>
+<h4>Production Flink SQL Session Setup</h4>
+<pre><code class="language-sql">-- 1. Create S3-Backed Paimon Catalog
+CREATE CATALOG paimon_s3 WITH (
+    'type' = 'paimon',
+    'warehouse' = 's3a://production-lakehouse-data/warehouse',
+    'fs.s3a.endpoint' = 's3.us-east-1.amazonaws.com',
+    'fs.s3a.fast.upload' = 'true',
+    'fs.s3a.fast.upload.buffer' = 'bytebuffer',
+    'fs.s3a.multipart.size' = '67108864', -- 64MB
+    'fs.s3a.connection.maximum' = '200'
+);
+
+USE CATALOG paimon_s3;
+
+-- 2. Define Highly Optimized Streaming Sink Table
+CREATE TABLE production_order_events (
+    order_id STRING,
+    customer_id BIGINT,
+    order_status STRING,
+    total_price DECIMAL(12, 4),
+    event_time TIMESTAMP(3),
+    WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND,
+    PRIMARY KEY (order_id) NOT ENFORCED
+) WITH (
+    'bucket' = '16',
+    'bucket-key' = 'order_id',
+    'file.format' = 'orc',
+    'orc.compress' = 'snappy',
+    'write-buffer-size' = '128 mb',
+    'write-buffer-spillable' = 'true',
+    'lookup.cache-file-retention' = '2 h',
+    'changelog-producer' = 'input',
+    'snapshot.num-retained.min' = '10',
+    'snapshot.num-retained.max' = '30',
+    'snapshot.time-retained' = '2 h',
+    'continuous.discovery-interval' = '10 s'
+);
+</code></pre>
+<h4>Production Flink StreamExecutionEnvironment Settings (Java API / Environment Properties)</h4>
+<p>When executing continuous writes, tune the Flink engine parameters directly inside <code>flink-conf.yaml</code>:</p>
+<pre><code class="language-yaml"># Memory Sizing
+taskmanager.memory.process.size: 8192m
+taskmanager.memory.framework.heap.size: 1024m
+taskmanager.memory.task.heap.size: 3072m
+taskmanager.memory.managed.fraction: 0.4
+
+# Checkpoint Mechanics (Governs Snapshot Emission Frequency)
+execution.checkpointing.interval: 30s
+execution.checkpointing.mode: EXACTLY_ONCE
+execution.checkpointing.timeout: 5min
+execution.checkpointing.min-pause-between-checkpoints: 10s
+execution.checkpointing.max-concurrent-checkpoints: 1
+state.backend: rocksdb
+state.backend.incremental: true
+
+# S3 Object Storage Resiliency
+fs.s3a.attempts.maximum: 10
+fs.s3a.connection.timeout: 50000
+fs.s3a.retry.limit: 10
+</code></pre>
+<h3>4.2 Apache Trino (v435+) Analytics Integration</h3>
+<p>Trino natively discovers and queries Paimon tables via the official <code>paimon</code> connector. It executes cost-based pruning by parsing manifest metadata, eliminating the need to spin up JVM execution runtimes or read uncommitted L0 data.</p>
+<h4>Trino Catalog Configuration (<code>/etc/trino/catalog/paimon.properties</code>)</h4>
+<pre><code class="language-properties">connector.name=paimon
+warehouse=s3a://production-lakehouse-data/warehouse
+
+# S3 Configuration
+hive.s3.endpoint=https://s3.us-east-1.amazonaws.com
+hive.s3.path-style-access=false
+hive.s3.ssl.enabled=true
+hive.s3.aws-access-key=AKIAIOSFODNN7EXAMPLE
+hive.s3.aws-secret-key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+
+# Query Execution Optimizations
+paimon.max-split-size=128MB
+paimon.split-scan-parallelism=64
+</code></pre>
+<h4>Analytical Query Patterns in Trino</h4>
+<pre><code class="language-sql">-- Standard Analytical Point/Aggregation Query
+SELECT 
+    order_status,
+    COUNT(order_id) AS total_orders,
+    SUM(total_price) AS aggregate_gross_revenue
+FROM paimon.analytics_db.production_order_events
+WHERE event_time &gt;= CURRENT_TIMESTAMP - INTERVAL '24' HOUR
+GROUP BY order_status;
+
+-- Time-Travel Query via Snapshot ID
+SELECT * FROM paimon.analytics_db.production_order_events 
+/*+ VERSION AS OF 142 */
+WHERE order_id = 'ORD_94820194';
+
+-- Time-Travel Query via Timestamp (UTC)
+SELECT * FROM paimon.analytics_db.production_order_events 
+/*+ TIMESTAMP AS OF '2025-01-15 00:00:00 UTC' */
+WHERE customer_id = 992415;
+</code></pre>
+<hr />
+<h2>5. Deployment Topology &amp; Local Infrastructure Blueprint</h2>
+<p>Below is an environment configuration running MinIO, Apache Flink, and Trino locally with Apache Paimon for local development and continuous integration pipelines.</p>
+<h3>5.1 Docker Compose Infrastructure Blueprint</h3>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-01-18T22-51-28Z
+    container_name: lakehouse-minio
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password123
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    command: server /data --console-address &quot;:9001&quot;
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-01-17T20-50-40Z
+    container_name: lakehouse-minio-init
+    depends_on:
+      - minio
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      /usr/bin/mc alias set localminio http://minio:9000 admin password123;
+      /usr/bin/mc mb localminio/warehouse;
+      /usr/bin/mc anonymous set public localminio/warehouse;
+      exit 0;
+      &quot;
+
+  jobmanager:
+    image: flink:1.18.1-scala_2.12-java17
+    container_name: flink-jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        state.backend: filesystem
+        state.checkpoints.dir: s3a://warehouse/flink-checkpoints
+        s3.endpoint: http://minio:9000
+        s3.path-style-access: true
+        s3.access-key: admin
+        s3.secret-key: password123
+        classloader.resolve-order: parent-first
+    ports:
+      - &quot;8081:8081&quot;
+    command: jobmanager
+
+  taskmanager:
+    image: flink:1.18.1-scala_2.12-java17
+    container_name: flink-taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        s3.endpoint: http://minio:9000
+        s3.path-style-access: true
+        s3.access-key: admin
+        s3.secret-key: password123
+    command: taskmanager
+
+  trino:
+    image: trinodb/trino:435
+    container_name: lakehouse-trino
+    ports:
+      - &quot;8080:8080&quot;
+    volumes:
+      - ./trino-catalog:/etc/trino/catalog
+
+volumes:
+  minio_data:
+</code></pre>
+<hr />
+<h2>6. Production Tuning, Sizing, and Validation Playbook</h2>
+<h3>6.1 Capacity Sizing Rules of Thumb</h3>
+<ol>
+<li><strong>Bucket Cardinality Rule</strong>:</li>
+<li>Set target file sizes to <strong>128 MB</strong> or <strong>256 MB</strong>.</li>
+<li>Calculate bucket allocations based on peak ingestion throughput:
+     $$\text{Target Buckets} = \left\lceil \frac{\text{Daily Input Volume (MB)}}{1024 \times 2} \right\rceil$$</li>
+<li>
+<p>For continuous streaming writes via Flink, provision roughly:
+     $$\text{Number of Buckets} = k \times \text{TaskManager VCPUs}$$
+     <em>(where $k \in [0.5, 1.0]$ to balance parallelism without incurring excessive write handles).</em></p>
+</li>
+<li>
+<p><strong>Memory Allocation</strong>:</p>
+</li>
+<li>Configure <code>write-buffer-size</code>: Set to <strong>64MB</strong> or <strong>128MB</strong> per bucket.</li>
+<li>If memory pressure triggers out-of-memory errors on task managers:
+     <code>sql
+     'write-buffer-spillable' = 'true',
+     'write-buffer-spill-disk-paths' = '/tmp/paimon-spill'</code></li>
+</ol>
+<h3>6.2 LSM Compaction Tuning Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Tuning Flag</th>
+<th style="text-align: left;">Default</th>
+<th style="text-align: left;">Recommended Production Value</th>
+<th style="text-align: left;">Architectural Rationale</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>compaction.max-level</code></td>
+<td style="text-align: left;"><code>5</code></td>
+<td style="text-align: left;"><code>4</code> or <code>5</code></td>
+<td style="text-align: left;">Controls LSM depth. Smaller values decrease read amplification at the cost of higher compaction write overhead.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>compaction.min.file-num</code></td>
+<td style="text-align: left;"><code>5</code></td>
+<td style="text-align: left;"><code>4</code></td>
+<td style="text-align: left;">Minimum number of overlapping L0 files required to trigger a minor compaction cycle.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>compaction.max.file-num</code></td>
+<td style="text-align: left;"><code>10</code></td>
+<td style="text-align: left;"><code>8</code></td>
+<td style="text-align: left;">Maximum number of files processed during a single compaction task to prevent CPU/IO spikes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>target-file-size</code></td>
+<td style="text-align: left;"><code>128 mb</code></td>
+<td style="text-align: left;"><code>128 mb</code> (Fast Read) / <code>256 mb</code> (Bulk Batch)</td>
+<td style="text-align: left;">Controls output size for fully compacted level data files.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>num-sorted-run.stop-trigger</code></td>
+<td style="text-align: left;"><code>11</code></td>
+<td style="text-align: left;"><code>8</code></td>
+<td style="text-align: left;">Backpressure mechanism: pauses flushes if too many uncompacted sorted runs exist, preventing unbounded write amplification.</td>
+</tr>
+</tbody>
+</table>
+<h3>6.3 Pre-Production Validation Runbook</h3>
+<p>Run these checks to confirm the deployment is stable:</p>
+<pre><code class="language-bash"># 1. Validate that Flink checkpoints complete within acceptable duration
+# The delta between triggers should not diverge; duration must remain under 50% of the checkpoint window.
+curl -s http://localhost:8081/jobs/&lt;JOB_ID&gt;/checkpoints | jq '.latest.completed.end_to_end_duration'
+
+# 2. Confirm no uncontrolled Small-File Sprawl occurs on S3
+# Monitor total file counts vs. overall partition byte-sizes.
+aws --endpoint-url http://localhost:9000 s3 ls s3://warehouse/analytics.db/orders/dt=2025-01-15/ --recursive --summarize
+
+# 3. Detect LSM Write Stalls in Flink TaskManager logs
+# Look for: &quot;Too many sorted runs, wait for compaction finished...&quot;
+# Remediate by scaling up task manager memory, increasing bucket counts, or enabling dedicated compaction workers:
+# Run: 'num-sorted-run.compaction-trigger' = '4'
+</code></pre>
+<h3>6.4 Production Deployment Checklist</h3>
+<p>```text
+[ ] Catalog S3 credentials verified (IAM roles configured via WebIdentityToken or AssumeRole; no raw keys).
+[ ] Exactly-Once checkpointing enabled in Flink with an interval between 1</p>
+</body>
+</html>
