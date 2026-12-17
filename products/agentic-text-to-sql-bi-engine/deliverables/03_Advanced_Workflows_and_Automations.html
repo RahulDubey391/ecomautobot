@@ -1,0 +1,739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Agentic Text-to-SQL & Conversational BI Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<h2>1. Multi-Turn Conversational Analytics &amp; State Management</h2>
+<p>In enterprise conversational BI, users rarely ask standalone questions. Analytics dialogues progress iteratively: an initial query establishes a baseline cohort, followed by drill-downs, dimension pivoting, outlier filtering, and comparative aggregations.</p>
+<p>A naive stateless agent processes each turn independently, dropping table scopes, re-evaluating metrics incorrectly, or hallucinating new joins. A production Conversational BI engine must maintain an explicit, deterministic state vector across turns.</p>
+<pre><code>+-----------------------------------------------------------------------------------+
+|                            CONVERSATION STATE ENGINE                             |
++-----------------------------------------------------------------------------------+
+  Turn 1: &quot;Show enterprise revenue by region for 2024&quot;
+    │
+    ▼
+  [SQL State Engine] ───► Extract: Metrics, Slices, Date Ranges, Active Tables
+    │
+    ▼
+  Turn 2: &quot;Drill down into EMEA by country&quot;
+    │
+    ▼
+  [State Merger]     ───► Retain: [Metric: Revenue, Date: 2024, Tier: Enterprise]
+                     ───► Mutate: [Region: 'EMEA']
+                     ───► Pivot:  [Group By: country (replaces region)]
+</code></pre>
+<h3>1.1 State Schema &amp; Context Representation</h3>
+<p>To prevent context drift, separate conversation memory into two components:
+1. <strong>Semantic Frame (Structured State):</strong> Tracks selected metrics, applied filters, active group-by dimensions, temporal boundaries, and base relations.
+2. <strong>Execution History:</strong> Tracks dialect-specific AST structures, generated SQL statements, returned column signatures, and execution latency.</p>
+<pre><code class="language-python"># state_manager.py
+from typing import Dict, List, Optional, Any, Literal
+from pydantic import BaseModel, Field
+import json
+from datetime import datetime
+
+class FilterClause(BaseModel):
+    column: str
+    operator: Literal[&quot;=&quot;, &quot;!=&quot;, &quot;&gt;&quot;, &quot;&lt;&quot;, &quot;&gt;=&quot;, &quot;&lt;=&quot;, &quot;IN&quot;, &quot;NOT IN&quot;, &quot;BETWEEN&quot;, &quot;ILIKE&quot;]
+    value: Any
+    is_temporal: bool = False
+
+class SemanticFrame(BaseModel):
+    base_tables: List[str] = Field(default_factory=list)
+    selected_metrics: List[str] = Field(default_factory=list)
+    dimensions: List[str] = Field(default_factory=list)
+    filters: List[FilterClause] = Field(default_factory=list)
+    order_by: Optional[str] = None
+    limit: Optional[int] = 100
+    distinct: bool = False
+
+class TurnContext(BaseModel):
+    turn_id: int
+    user_prompt: str
+    intent: Literal[&quot;NEW_QUERY&quot;, &quot;DRILL_DOWN&quot;, &quot;PIVOT&quot;, &quot;FILTER_MUTATION&quot;, &quot;RESET&quot;]
+    semantic_frame: SemanticFrame
+    generated_sql: Optional[str] = None
+    error_trace: Optional[str] = None
+    timestamp: str = Field(default_factory=lambda: datetime.utcnow().isoformat())
+
+class ConversationSession(BaseModel):
+    session_id: str
+    tenant_id: str
+    turns: List[TurnContext] = Field(default_factory=list)
+
+    def get_latest_frame(self) -&gt; SemanticFrame:
+        if not self.turns:
+            return SemanticFrame()
+        return self.turns[-1].semantic_frame
+</code></pre>
+<h3>1.2 Deterministic State Machine Engine</h3>
+<p>The <code>ConversationContextManager</code> processes incoming queries, determines the conversational intent, and mutates the current semantic state deterministically without relying on the LLM to rewrite state from raw text alone.</p>
+<pre><code class="language-python"># context_manager.py
+import re
+from typing import Tuple
+
+class ConversationContextManager:
+    def __init__(self, session: ConversationSession):
+        self.session = session
+
+    def classify_intent(self, user_prompt: str) -&gt; str:
+        prompt_lower = user_prompt.lower()
+        if any(keyword in prompt_lower for keyword in [&quot;start over&quot;, &quot;reset&quot;, &quot;clear&quot;, &quot;new search&quot;]):
+            return &quot;RESET&quot;
+        if any(keyword in prompt_lower for keyword in [&quot;drill down&quot;, &quot;break down&quot;, &quot;expand by&quot;]):
+            return &quot;DRILL_DOWN&quot;
+        if any(keyword in prompt_lower for keyword in [&quot;instead of&quot;, &quot;pivot to&quot;, &quot;switch to&quot;]):
+            return &quot;PIVOT&quot;
+        if any(keyword in prompt_lower for keyword in [&quot;filter by&quot;, &quot;only&quot;, &quot;where&quot;, &quot;exclude&quot;, &quot;remove&quot;]):
+            return &quot;FILTER_MUTATION&quot;
+
+        # If short reference to prior context
+        if len(prompt_lower.split()) &lt;= 5 and any(token in prompt_lower for token in [&quot;what about&quot;, &quot;and for&quot;, &quot;how about&quot;]):
+            return &quot;FILTER_MUTATION&quot;
+
+        return &quot;NEW_QUERY&quot;
+
+    def apply_delta(self, user_prompt: str, extracted_delta: dict) -&gt; SemanticFrame:
+        intent = self.classify_intent(user_prompt)
+        current_frame = self.session.get_latest_frame()
+
+        if intent == &quot;RESET&quot;:
+            return SemanticFrame(
+                base_tables=extracted_delta.get(&quot;base_tables&quot;, []),
+                selected_metrics=extracted_delta.get(&quot;selected_metrics&quot;, []),
+                dimensions=extracted_delta.get(&quot;dimensions&quot;, []),
+                filters=[FilterClause(**f) for f in extracted_delta.get(&quot;filters&quot;, [])]
+            )
+
+        new_frame = current_frame.model_copy(deep=True)
+
+        if intent == &quot;DRILL_DOWN&quot;:
+            # Append new dimensions, retain filters and metrics
+            for dim in extracted_delta.get(&quot;dimensions&quot;, []):
+                if dim not in new_frame.dimensions:
+                    new_frame.dimensions.append(dim)
+            for f in extracted_delta.get(&quot;filters&quot;, []):
+                new_frame.filters.append(FilterClause(**f))
+
+        elif intent == &quot;PIVOT&quot;:
+            # Overwrite dimensions, retain metrics and filters
+            if extracted_delta.get(&quot;dimensions&quot;):
+                new_frame.dimensions = extracted_delta[&quot;dimensions&quot;]
+
+        elif intent == &quot;FILTER_MUTATION&quot;:
+            # Mutate existing filters or append new ones
+            incoming_filters = [FilterClause(**f) for f in extracted_delta.get(&quot;filters&quot;, [])]
+            for inc_filter in incoming_filters:
+                # Replace filter if column matches, else append
+                new_frame.filters = [
+                    f for f in new_frame.filters if f.column != inc_filter.column
+                ]
+                new_frame.filters.append(inc_filter)
+
+        elif intent == &quot;NEW_QUERY&quot;:
+            new_frame = SemanticFrame(
+                base_tables=extracted_delta.get(&quot;base_tables&quot;, []),
+                selected_metrics=extracted_delta.get(&quot;selected_metrics&quot;, []),
+                dimensions=extracted_delta.get(&quot;dimensions&quot;, []),
+                filters=[FilterClause(**f) for f in extracted_delta.get(&quot;filters&quot;, [])],
+                limit=extracted_delta.get(&quot;limit&quot;, 100)
+            )
+
+        # Merge base tables required by new dimensions or metrics
+        for tbl in extracted_delta.get(&quot;base_tables&quot;, []):
+            if tbl not in new_frame.base_tables:
+                new_frame.base_tables.append(tbl)
+
+        return new_frame
+</code></pre>
+<h3>1.3 Production System Prompt: Context-Aware Refinement</h3>
+<p>This prompt enforces deterministic frame extraction and prevents the LLM from dropping established filters during multi-turn interactions.</p>
+<pre><code class="language-text">You are an expert Data Analytics Context Engine for an enterprise SQL database.
+Your role is to analyze a multi-turn user conversation, compare the active Semantic Frame against the user's latest query, and produce a Delta Update JSON.
+
+### ACTIVE SEMANTIC FRAME:
+{active_semantic_frame}
+
+### RECENT EXECUTION HISTORY:
+Last Generated SQL: {last_sql}
+Last Returned Columns: {last_columns}
+
+### SCHEMA CONTEXT:
+Tables Available: {available_tables}
+Allowable Metrics: {allowable_metrics}
+Allowable Dimensions: {allowable_dimensions}
+
+### INSTRUCTIONS:
+1. Classify the user query into one of: [&quot;NEW_QUERY&quot;, &quot;DRILL_DOWN&quot;, &quot;PIVOT&quot;, &quot;FILTER_MUTATION&quot;, &quot;RESET&quot;].
+2. If the user refers to existing dimensions or metrics (e.g., &quot;now show me for EMEA&quot;), inherit previous context.
+3. Detect implied filter mutations (e.g., &quot;what about enterprise?&quot; implies updating customer_tier = 'enterprise').
+4. Output MUST be an exact JSON block adhering to the schema below. No Markdown wrappers, no prose.
+
+### REQUIRED OUTPUT SCHEMA:
+{
+  &quot;intent&quot;: &quot;DRILL_DOWN | PIVOT | FILTER_MUTATION | NEW_QUERY | RESET&quot;,
+  &quot;base_tables&quot;: [&quot;table_name&quot;],
+  &quot;selected_metrics&quot;: [&quot;metric_name&quot;],
+  &quot;dimensions&quot;: [&quot;dimension_column&quot;],
+  &quot;filters&quot;: [
+    {
+      &quot;column&quot;: &quot;schema.table.column&quot;,
+      &quot;operator&quot;: &quot;= | != | &gt; | &lt; | &gt;= | &lt;= | IN | NOT IN | BETWEEN | ILIKE&quot;,
+      &quot;value&quot;: &quot;extracted_value&quot;,
+      &quot;is_temporal&quot;: false
+    }
+  ],
+  &quot;order_by&quot;: &quot;dimension_or_metric ASC/DESC or null&quot;,
+  &quot;limit&quot;: 100
+}
+</code></pre>
+<hr />
+<h2>2. Automated Semantic Layer Synchronization (dbt &amp; Cube)</h2>
+<p>Manual schema synchronization creates out-of-date representations. If an engineer renames a dbt model or alters a Cube measure definition, the Text-to-SQL system fails silently or generates queries against deprecated columns. </p>
+<p>To solve this, build an automated ingest pipeline that parses metadata artifacts (<code>manifest.json</code> from dbt or semantic schema definitions from Cube) into a vector-backed semantic repository.</p>
+<pre><code>+------------------+       +------------------------+       +--------------------------+
+|   dbt Core/Cloud |       | Ingestion Engine       |       | Production Agent Store   |
+|  manifest.json   | ────► | - Filter model nodes   | ────► | - Metadata Catalog       |
+|  catalog.json    |       | - Extract descriptions |       | - Dynamic Schema Pruner  |
++------------------+       | - Map joins &amp; metrics  |       | - Vector Index (Context) |
+                           +------------------------+       +--------------------------+
+</code></pre>
+<h3>2.1 Complete dbt Manifest Ingestion Pipeline</h3>
+<p>The following module parses a dbt <code>manifest.json</code> artifact (v10+), extracting models, column data types, descriptions, tests, primary/foreign key relationships, and semantic layer metrics.</p>
+<pre><code class="language-python"># dbt_manifest_sync.py
+import json
+import logging
+from typing import Dict, List, Any
+from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(&quot;dbt_sync&quot;)
+
+class SyncColumn(BaseModel):
+    name: str
+    data_type: str
+    description: str
+    is_primary_key: bool = False
+    is_foreign_key: bool = False
+
+class SyncModel(BaseModel):
+    unique_id: str
+    database: str
+    schema_name: str
+    name: str
+    raw_sql: Optional[str] = None
+    description: str
+    columns: Dict[str, SyncColumn]
+    depends_on_nodes: List[str]
+    tags: List[str]
+
+class SyncMetric(BaseModel):
+    name: str
+    label: str
+    description: str
+    type: str
+    sql: str
+    model_reference: str
+
+class DBTArtifactParser:
+    def __init__(self, manifest_path: str):
+        with open(manifest_path, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+            self.manifest = json.load(f)
+
+    def extract_models(self) -&gt; Dict[str, SyncModel]:
+        models = {}
+        nodes = self.manifest.get(&quot;nodes&quot;, {})
+
+        for node_id, node in nodes.items():
+            if node.get(&quot;resource_type&quot;) != &quot;model&quot;:
+                continue
+
+            # Skip ephemeral models (not queryable via SQL engine)
+            if node.get(&quot;config&quot;, {}).get(&quot;materialized&quot;) == &quot;ephemeral&quot;:
+                continue
+
+            schema_name = node.get(&quot;schema&quot;)
+            table_name = node.get(&quot;alias&quot;, node.get(&quot;name&quot;))
+            columns_dict = {}
+
+            for col_name, col_meta in node.get(&quot;columns&quot;, {}).items():
+                tags = col_meta.get(&quot;tags&quot;, [])
+                columns_dict[col_name] = SyncColumn(
+                    name=col_name,
+                    data_type=col_meta.get(&quot;data_type&quot;, &quot;UNKNOWN&quot;),
+                    description=col_meta.get(&quot;description&quot;, &quot;&quot;),
+                    is_primary_key=&quot;pk&quot; in tags or &quot;primary_key&quot; in tags,
+                    is_foreign_key=&quot;fk&quot; in tags or &quot;foreign_key&quot; in tags
+                )
+
+            models[node_id] = SyncModel(
+                unique_id=node_id,
+                database=node.get(&quot;database&quot;),
+                schema_name=schema_name,
+                name=table_name,
+                description=node.get(&quot;description&quot;, &quot;&quot;),
+                columns=columns_dict,
+                depends_on_nodes=node.get(&quot;depends_on&quot;, {}).get(&quot;nodes&quot;, []),
+                tags=node.get(&quot;tags&quot;, [])
+            )
+
+        logger.info(f&quot;Extracted {len(models)} operational models from manifest.&quot;)
+        return models
+
+    def extract_semantic_metrics(self) -&gt; List[SyncMetric]:
+        metrics = []
+        # Support dbt Semantic Layer v1.0+ nodes
+        semantic_models = self.manifest.get(&quot;semantic_models&quot;, {})
+        for sm_id, sm in semantic_models.items():
+            model_ref = sm.get(&quot;node_relation&quot;, {}).get(&quot;alias&quot;)
+            for measure in sm.get(&quot;measures&quot;, []):
+                metrics.append(
+                    SyncMetric(
+                        name=measure.get(&quot;name&quot;),
+                        label=measure.get(&quot;label&quot;, measure.get(&quot;name&quot;)),
+                        description=measure.get(&quot;description&quot;, &quot;&quot;),
+                        type=measure.get(&quot;agg&quot;),
+                        sql=measure.get(&quot;expr&quot;, measure.get(&quot;name&quot;)),
+                        model_reference=model_ref
+                    )
+                )
+        return metrics
+
+    def export_semantic_catalog(self, output_path: str):
+        catalog = {
+            &quot;models&quot;: {k: v.model_dump() for k, v in self.extract_models().items()},
+            &quot;metrics&quot;: [m.model_dump() for m in self.extract_semantic_metrics()]
+        }
+        with open(output_path, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            json.dump(catalog, f, indent=2)
+        logger.info(f&quot;Exported synchronized catalog to {output_path}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    parser = DBTArtifactParser(manifest_path=&quot;manifest.json&quot;)
+    parser.export_semantic_catalog(output_path=&quot;catalog_semantic_layer.json&quot;)
+</code></pre>
+<h3>2.2 Cube.js Semantic Schema Mapping</h3>
+<p>When working with Cube, the semantic synchronization reads Cube data model YAML files to extract dimensions, measures, and declared join paths.</p>
+<pre><code class="language-yaml"># cube_semantic_mapping.yaml
+cubes:
+  - name: orders
+    sql_table: analytics.fct_orders
+    description: &quot;Contains all completed and pending enterprise subscription transactions.&quot;
+
+    joins:
+      - name: customers
+        sql: &quot;{CUBE}.customer_id = {customers}.id&quot;
+        relationship: many_to_one
+
+      - name: subscriptions
+        sql: &quot;{CUBE}.subscription_id = {subscriptions}.id&quot;
+        relationship: one_to_one
+
+    measures:
+      - name: total_gross_revenue
+        sql: &quot;{CUBE}.amount&quot;
+        type: sum
+        description: &quot;Sum of all order amounts including processing fees.&quot;
+        format: currency
+
+      - name: completed_order_count
+        sql: &quot;{CUBE}.id&quot;
+        type: count
+        filters:
+          - sql: &quot;{CUBE}.status = 'completed'&quot;
+        description: &quot;Number of successfully completed transactions.&quot;
+
+    dimensions:
+      - name: id
+        sql: &quot;{CUBE}.id&quot;
+        type: number
+        primary_key: true
+
+      - name: order_date
+        sql: &quot;{CUBE}.created_at&quot;
+        type: time
+        description: &quot;Timestamp when the transaction was initialized.&quot;
+
+      - name: payment_method
+        sql: &quot;{CUBE}.payment_method&quot;
+        type: string
+</code></pre>
+<hr />
+<h2>3. Deterministic JOIN Path Resolution &amp; Graph Traversal</h2>
+<p>LLMs struggle with complex joins. Common failure modes include:
+* Using non-existent keys (e.g., <code>orders.user_id = users.account_id</code>).
+* Creating unintentional Cartesian products.
+* Triggering "chasm traps" (aggregating across multiple one-to-many relationships simultaneously).</p>
+<p>Instead of allowing the LLM to write arbitrary <code>JOIN</code> clauses, the agent should only select the entities, tables, and filters. The underlying engine resolves the join path deterministically using a weighted graph.</p>
+<pre><code>       [Dim Customers]
+          │ (1.0)
+          ▼
+   [Fact Invoices] ◄───(1.0)─── [Fact Orders]
+          │ (1.5)                     │ (1.0)
+          ▼                           ▼
+[Dim Organizations]           [Fact Order Items]
+</code></pre>
+<h3>3.1 NetworkX Graph Engine for JOIN Paths</h3>
+<p>The following module loads declared primary/foreign key relationships into a directed multigraph, applies penalty weights to risky relationship types (e.g., many-to-many), and computes the optimal join sequence between arbitrary target tables.</p>
+<pre><code class="language-python"># join_graph.py
+from typing import List, Dict, Set, Tuple
+import networkx as nx
+
+class JoinRelationship(BaseModel):
+    source_table: str
+    target_table: str
+    join_type: Literal[&quot;INNER&quot;, &quot;LEFT&quot;, &quot;FULL&quot;, &quot;CROSS&quot;]
+    on_condition: str
+    weight: float = 1.0  # 1.0 = direct PK-FK, 2.0 = junction table, 5.0 = M:N join
+
+class SchemaGraphJoinEngine:
+    def __init__(self):
+        self.graph = nx.Graph()
+
+    def register_table(self, table_name: str):
+        self.graph.add_node(table_name)
+
+    def register_relationship(self, rel: JoinRelationship):
+        self.graph.add_edge(
+            rel.source_table,
+            rel.target_table,
+            join_type=rel.join_type,
+            on_condition=rel.on_condition,
+            weight=rel.weight
+        )
+
+    def resolve_join_path(self, target_tables: List[str]) -&gt; List[Tuple[str, str, Dict[str, Any]]]:
+        if not target_tables:
+            return []
+        if len(target_tables) == 1:
+            return []
+
+        # Find Minimum Spanning Tree / Steiner Tree connecting target tables
+        # Use Dijkstra's shortest path for pairwise connections
+        resolved_edges: List[Tuple[str, str, Dict[str, Any]]] = []
+        connected_nodes: Set[str] = {target_tables[0]}
+        remaining_nodes: Set[str] = set(target_tables[1:])
+
+        while remaining_nodes:
+            best_path = None
+            min_weight = float(&quot;inf&quot;)
+            target_to_remove = None
+
+            for start_node in connected_nodes:
+                for dest_node in remaining_nodes:
+                    try:
+                        path = nx.shortest_path(self.graph, source=start_node, target=dest_node, weight=&quot;weight&quot;)
+                        path_weight = nx.shortest_path_length(self.graph, source=start_node, target=dest_node, weight=&quot;weight&quot;)
+                        if path_weight &lt; min_weight:
+                            min_weight = path_weight
+                            best_path = path
+                            target_to_remove = dest_node
+                    except nx.NetworkXNoPath:
+                        continue
+
+            if not best_path:
+                raise ValueError(f&quot;Disconnected schema graph: No valid JOIN path between {connected_nodes} and {remaining_nodes}&quot;)
+
+            # Add edges along the path to resolved_edges
+            for i in range(len(best_path) - 1):
+                u, v = best_path[i], best_path[i+1]
+                edge_data = self.graph.get_edge_data(u, v)
+                edge_tuple = (u, v, edge_data)
+
+                # Deduplicate edges
+                if not any((e[0] == u and e[1] == v) or (e[0] == v and e[1] == u) for e in resolved_edges):
+                    resolved_edges.append(edge_tuple)
+                connected_nodes.add(v)
+
+            remaining_nodes.remove(target_to_remove)
+
+        return resolved_edges
+
+    def compile_join_clauses(self, base_table: str, join_edges: List[Tuple[str, str, Dict[str, Any]]]) -&gt; str:
+        clauses = []
+        joined_tables = {base_table}
+
+        for u, v, data in join_edges:
+            target = v if u in joined_tables else u
+            source = u if target == v else v
+
+            join_type = data.get(&quot;join_type&quot;, &quot;INNER&quot;)
+            on_cond = data.get(&quot;on_condition&quot;)
+            clauses.append(f&quot;{join_type} JOIN {target} ON {on_cond}&quot;)
+            joined_tables.add(target)
+
+        return &quot;\n&quot;.join(clauses)
+</code></pre>
+<h3>3.2 Join Weight Policy Matrix</h3>
+<p>Configure graph edge weights using these deterministic criteria to prevent sub-optimal execution plans:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Relationship Type</th>
+<th style="text-align: left;">Example Pattern</th>
+<th style="text-align: left;">Edge Weight</th>
+<th style="text-align: left;">Reason / Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Direct 1:N (Foreign Key)</strong></td>
+<td style="text-align: left;"><code>orders.customer_id = customers.id</code></td>
+<td style="text-align: left;"><strong>1.0</strong></td>
+<td style="text-align: left;">Optimal path; index-backed, zero fan-out risk.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>1:1 Identifiers</strong></td>
+<td style="text-align: left;"><code>user_profiles.user_id = users.id</code></td>
+<td style="text-align: left;"><strong>1.0</strong></td>
+<td style="text-align: left;">Safe scalar lookup.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Bridge/Junction Table</strong></td>
+<td style="text-align: left;"><code>users</code> -&gt; <code>user_roles</code> -&gt; <code>roles</code></td>
+<td style="text-align: left;"><strong>2.0</strong></td>
+<td style="text-align: left;">Requires traversing intermediate entity; double-hop.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Polymorphic Key</strong></td>
+<td style="text-align: left;"><code>comments.target_id = posts.id</code></td>
+<td style="text-align: left;"><strong>3.5</strong></td>
+<td style="text-align: left;">Requires conditional predicate on target type; moderate risk.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Many-to-Many Unindexed</strong></td>
+<td style="text-align: left;"><code>events.ip = sessions.ip</code></td>
+<td style="text-align: left;"><strong>5.0</strong></td>
+<td style="text-align: left;">Fan-out risk; requires strict pre-aggregation or CTE.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Autonomous Error Reflection &amp; Self-Healing Execution Loop</h2>
+<p>Text-to-SQL generation must anticipate runtime failures. Database engines reject queries due to aggregate mismatching, division by zero, non-existent columns, type mismatches, or timeout budgets.</p>
+<p>A production engine handles these failures via an <strong>Autonomous Self-Healing Loop</strong>:
+1. Run local Abstract Syntax Tree (AST) validation.
+2. Dry-run the query using <code>EXPLAIN</code> to catch compiler and permission errors without impacting data.
+3. If an error occurs, capture the database dialect error trace and map it to an error taxonomy.
+4. Route the trace to an isolated reflection sub-agent that applies localized AST and SQL mutations.
+5. Bound retries to prevent unbounded execution loops (maximum 3 iterations).</p>
+<pre><code>   [LLM Generates SQL]
+           │
+           ▼
+   [sqlglot AST Check] ──(Syntax Error)──► [AST Patching Engine] ──┐
+           │                                                       │
+           ▼ (Pass)                                                │
+   [DB Dry-Run (EXPLAIN)] ──(Runtime Error)─► [Reflection Agent] ──┤
+           │                                     ▲                 │
+           ▼ (Success)                           │ (Max 3 retries) │
+   [Execute Query]                               └─────────────────┘
+</code></pre>
+<h3>4.1 Production Self-Healing Engine Implementation</h3>
+<pre><code class="language-python"># self_healing_engine.py
+import sqlglot
+from sqlglot import exp
+from typing import Optional, Dict, Any, Tuple
+import psycopg2
+
+class QueryExecutionError(Exception):
+    def __init__(self, message: str, error_code: str, raw_trace: str):
+        super().__init__(message)
+        self.error_code = error_code
+        self.raw_trace = raw_trace
+
+class SelfHealingSQLEngine:
+    def __init__(self, db_connection_uri: str, llm_client: Any, dialect: str = &quot;postgres&quot;):
+        self.db_uri = db_connection_uri
+        self.llm_client = llm_client
+        self.dialect = dialect
+        self.max_retries = 3
+
+    def validate_ast(self, sql: str) -&gt; Tuple[bool, Optional[str]]:
+        try:
+            # Enforce strict parsing
+            sqlglot.transpile(sql, read=self.dialect, write=self.dialect, identify=True)
+            return True, None
+        except sqlglot.errors.ParseError as e:
+            return False, f&quot;SQLGlot Syntax Parse Error: {str(e)}&quot;
+
+    def dry_run_explain(self, sql: str) -&gt; Tuple[bool, Optional[str]]:
+        conn = None
+        try:
+            conn = psycopg2.connect(self.db_uri)
+            cursor = conn.cursor()
+            # Enforce read-only transaction and statement timeout
+            cursor.execute(&quot;SET TRANSACTION READ ONLY;&quot;)
+            cursor.execute(&quot;SET statement_timeout = '2000ms';&quot;)
+            cursor.execute(f&quot;EXPLAIN {sql}&quot;)
+            cursor.fetchall()
+            return True, None
+        except psycopg2.DatabaseError as db_err:
+            error_msg = str(db_err).strip()
+            return False, error_msg
+        finally:
+            if conn:
+                conn.rollback()
+                conn.close()
+
+    def generate_repaired_sql(self, original_sql: str, error_message: str, schema_context: str) -&gt; str:
+        reflection_prompt = f&quot;&quot;&quot;
+You are an expert SQL troubleshooting engineer.
+A SQL query failed during database validation.
+
+### FAILED QUERY:
+{original_sql}
+
+### ENGINE DIALECT:
+{self.dialect}
+
+### DATABASE ERROR TRACE:
+{error_message}
+
+### VERIFIED AVAILABLE SCHEMA:
+{schema_context}
+
+### REPAIR RULES:
+1. Fix ONLY the reported error. Do not alter working join structures, column aliases, or where clauses unnecessarily.
+2. If the error mentions missing GROUP BY columns, add all non-aggregated SELECT columns to GROUP BY.
+3. If the error is &quot;division by zero&quot;, wrap the denominator in `NULLIF(denominator, 0)`.
+4. If a column name is not found, reference the schema context to find the exact column name or synonym.
+5. Return ONLY the executable SQL query. Do not wrap in Markdown quotes, do not explain.
+&quot;&quot;&quot;
+        response = self.llm_client.chat.completions.create(
+            model=&quot;gpt-4o&quot;,
+            messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: reflection_prompt}],
+            temperature=0.0
+        )
+        return response.choices[0].message.content.strip()
+
+    def execute_with_reflection(self, sql: str, schema_context: str) -&gt; Dict[str, Any]:
+        current_sql = sql
+        iteration = 0
+        repair_logs = []
+
+        while iteration &lt; self.max_retries:
+            iteration += 1
+
+            # Phase 1: Local AST Parsing
+            ast_valid, ast_err = self.validate_ast(current_sql)
+            if not ast_valid:
+                repair_logs.append({&quot;iteration&quot;: iteration, &quot;phase&quot;: &quot;AST&quot;, &quot;error&quot;: ast_err})
+                current_sql = self.generate_repaired_sql(current_sql, ast_err, schema_context)
+                continue
+
+            # Phase 2: Database Dry-Run (EXPLAIN)
+            dry_run_valid, db_err = self.dry_run_explain(current_sql)
+            if not dry_run_valid:
+                repair_logs.append({&quot;iteration&quot;: iteration, &quot;phase&quot;: &quot;DRY_RUN&quot;, &quot;error&quot;: db_err})
+                current_sql = self.generate_repaired_sql(current_sql, db_err, schema_context)
+                continue
+
+            # Query successfully passed AST validation and EXPLAIN plan
+            return {
+                &quot;status&quot;: &quot;SUCCESS&quot;,
+                &quot;final_sql&quot;: current_sql,
+                &quot;iterations_required&quot;: iteration,
+                &quot;repaired&quot;: iteration &gt; 1,
+                &quot;repair_logs&quot;: repair_logs
+            }
+
+        raise QueryExecutionError(
+            message=f&quot;Failed to repair SQL query after {self.max_retries} reflection attempts.&quot;,
+            error_code=&quot;MAX_RETRIES_EXCEEDED&quot;,
+            raw_trace=str(repair_logs)
+        )
+</code></pre>
+<h3>4.2 Production Error Taxonomy &amp; Remediation Strategies</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Error Code / Regex</th>
+<th style="text-align: left;">Diagnostic Root Cause</th>
+<th style="text-align: left;">Automated Remediation Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>column "..." must appear in the GROUP BY clause</code></td>
+<td style="text-align: left;">Non-aggregate projection variable in analytical aggregate query.</td>
+<td style="text-align: left;">Traverse the AST projection list. Append all <code>exp.Column</code> nodes outside of <code>exp.AggFunc</code> into <code>exp.Group</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>division by zero</code></td>
+<td style="text-align: left;">Dynamic zero denominator value in metrics (e.g., Conversion Rate).</td>
+<td style="text-align: left;">Locate AST <code>exp.Div</code> operations. Wrap the denominator node in <code>NULLIF(denominator, 0)</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>relation "..." does not exist</code></td>
+<td style="text-align: left;">LLM hallucinated table name or neglected schema-qualified prefix.</td>
+<td style="text-align: left;">Query the semantic catalog for schema resolution or map to the nearest schema-qualified node.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>column "..." does not exist</code></td>
+<td style="text-align: left;">Column hallucination or outdated alias reference.</td>
+<td style="text-align: left;">Run schema-pruner string similarity match against columns for tables in the <code>FROM</code>/<code>JOIN</code> clauses.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>function ... does not exist</code></td>
+<td style="text-align: left;">Transpilation mismatch (e.g., using <code>DATEADD</code> in PostgreSQL instead of <code>+ INTERVAL</code>).</td>
+<td style="text-align: left;">Re-transpile AST via <code>sqlglot.transpile(read="tsql", write="postgres")</code>.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. End-to-End Enterprise Case Study: Multi-Tenant B2B SaaS BI</h2>
+<p>The following end-to-end case study demonstrates an enterprise-grade, multi-tenant billing analytics engine with tenant isolation guardrails.</p>
+<h3>5.1 Architecture Context</h3>
+<ul>
+<li><strong>Database Engine:</strong> PostgreSQL 16</li>
+<li><strong>Data Scale:</strong> 45M billing transactions across 3,500 enterprise tenants.</li>
+<li><strong>Security Requirement:</strong> Strict multi-tenant isolation. Queries must inject <code>tenant_id</code> constraints across all joined tables or CTEs to prevent data</li>
+</ul>
+</body>
+</html>

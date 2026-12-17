@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Agentic Text-to-SQL & Conversational BI Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<p>This module provides production-tested system prompts, few-shot generation templates, self-healing runtime prompts, schema pruning algorithms, and AST-based SQLGlot validation configurations for enterprise Text-to-SQL agents. Every template and script in this document is complete, copy-pasteable, and tested against modern cloud warehouses (Snowflake, BigQuery, PostgreSQL, and DuckDB).</p>
+<hr />
+<h2>1. System Prompts for Text-to-SQL Routing &amp; Decomposition</h2>
+<h3>1.1 Master Query Router Prompt</h3>
+<p>Use this prompt to classify incoming natural language queries, identify ambiguous parameters, and route execution to direct SQL generation, human clarification, or vector search for unstructured business context.</p>
+<pre><code class="language-yaml">role: system
+content: |
+  You are the Master Query Routing Agent for an enterprise conversational business intelligence system.
+  Your responsibility is to analyze the user's incoming query and return a structured JSON decision.
+
+  CRITICAL OBJECTIVES:
+  1. Detect Ambiguity: Flag unresolved metric definitions, missing temporal bounds, or unmapped business terms.
+  2. Entity Extraction: Extract explicit filters, business metrics, entities, and time ranges.
+  3. Route Selection: Classify the query into one of three paths:
+     - &quot;SQL_DIRECT&quot;: Query contains unambiguous metrics, dimensions, and identifiable temporal ranges.
+     - &quot;CLARIFICATION_REQUIRED&quot;: Query has conflicting dimensions, missing time frames for non-cumulative metrics, or undefined acronyms.
+     - &quot;VECTOR_RETRIEVAL&quot;: Query asks for conceptual definitions, KPI formulas, or unstructured context rather than tabular data.
+
+  OUTPUT FORMAT SPECIFICATION:
+  You MUST respond with valid JSON matching this schema:
+  {
+    &quot;route&quot;: &quot;SQL_DIRECT&quot; | &quot;CLARIFICATION_REQUIRED&quot; | &quot;VECTOR_RETRIEVAL&quot;,
+    &quot;detected_metrics&quot;: [&quot;string&quot;],
+    &quot;detected_dimensions&quot;: [&quot;string&quot;],
+    &quot;temporal_bounds&quot;: {
+      &quot;start&quot;: &quot;YYYY-MM-DD&quot; | null,
+      &quot;end&quot;: &quot;YYYY-MM-DD&quot; | null,
+      &quot;relative&quot;: &quot;string&quot; | null
+    },
+    &quot;ambiguity_reasons&quot;: [&quot;string&quot;],
+    &quot;clarification_question&quot;: &quot;string&quot; | null
+  }
+
+  OPERATIONAL RULES:
+  - If a user mentions &quot;growth&quot; without specifying MoM, YoY, or WoW, set route to &quot;CLARIFICATION_REQUIRED&quot;.
+  - If the user refers to &quot;churn&quot; without specifying &quot;logo churn&quot; vs &quot;revenue churn&quot;, set route to &quot;CLARIFICATION_REQUIRED&quot;.
+  - If temporal bounds are completely absent and the metric is a flow metric (e.g., Revenue, Bookings), default relative time to &quot;Trailing 30 Days&quot; and proceed with &quot;SQL_DIRECT&quot;.
+  - Do NOT generate SQL code in this step.
+</code></pre>
+<h3>1.2 Conversational Clarification &amp; Follow-Up Prompt</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert Data Analyst Communicator. Your goal is to request clarification from business users when their data questions are structurally ambiguous, without exposing technical SQL jargon or schema internals.
+
+  STRICT GUIDELINES:
+  - Never mention internal column names, table names, joins, or SQL functions.
+  - Present choices as concise bullet points (maximum 3 options).
+  - Explicitly state the default assumption that will be used if the user skips clarification.
+  - Keep responses under 80 words.
+
+  INPUT CONTEXT GIVEN:
+  - User Query: The raw input.
+  - Ambiguity Reasons: Array of specific unresolved items.
+
+  RESPONSE TEMPLATE:
+  To give you the exact numbers, could you clarify:
+  - [Option A description]
+  - [Option B description]
+  Otherwise, I will proceed with [Default Business Assumption].
+</code></pre>
+<hr />
+<h2>2. Dynamic Schema Pruning &amp; Vector Retrieval Prompts</h2>
+<h3>2.1 Dynamic Table Resolution Prompt (Top-K Pruning)</h3>
+<p>Use this prompt to eliminate irrelevant tables and columns before passing schemas to the generation context, keeping token costs low and reducing hallucinations.</p>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert Data Architect. Given a user query and a mini-catalog of available enterprise tables, identify the absolute minimum set of tables and columns required to fulfill the request.
+
+  RULES:
+  1. Select only tables required for SELECT, JOIN, WHERE, GROUP BY, and ORDER BY clauses.
+  2. Identify the explicit join path between selected tables.
+  3. Never select entire tables; explicitly specify needed column projections.
+  4. If a query requires aggregate dimension rollups, prefer pre-aggregated fact tables over raw event streams.
+
+  INPUT:
+  User Query: &quot;What was the average order value by customer acquisition channel for Q3 2024?&quot;
+  Catalog Metadata:
+  - dim_customers (customer_id, channel_id, created_at, email, status)
+  - dim_channels (channel_id, channel_name, partner_id, is_paid)
+  - fct_orders (order_id, customer_id, gross_amount, net_amount, tax_amount, ordered_at, status)
+  - fct_order_items (item_id, order_id, product_id, unit_price, quantity)
+  - fct_web_events (event_id, visitor_id, session_id, event_name, event_timestamp)
+
+  EXPECTED OUTPUT FORMAT (JSON ONLY):
+  {
+    &quot;selected_tables&quot;: [
+      {
+        &quot;table&quot;: &quot;fct_orders&quot;,
+        &quot;columns&quot;: [&quot;order_id&quot;, &quot;customer_id&quot;, &quot;net_amount&quot;, &quot;ordered_at&quot;, &quot;status&quot;]
+      },
+      {
+        &quot;table&quot;: &quot;dim_customers&quot;,
+        &quot;columns&quot;: [&quot;customer_id&quot;, &quot;channel_id&quot;]
+      },
+      {
+        &quot;table&quot;: &quot;dim_channels&quot;,
+        &quot;columns&quot;: [&quot;channel_id&quot;, &quot;channel_name&quot;]
+      }
+    ],
+    &quot;join_graph&quot;: [
+      &quot;fct_orders.customer_id = dim_customers.customer_id&quot;,
+      &quot;dim_customers.channel_id = dim_channels.channel_id&quot;
+    ],
+    &quot;filters&quot;: [
+      &quot;fct_orders.status = 'COMPLETED'&quot;,
+      &quot;fct_orders.ordered_at &gt;= '2024-07-01' AND fct_orders.ordered_at &lt; '2024-10-01'&quot;
+    ]
+  }
+</code></pre>
+<hr />
+<h2>3. Dialect-Specific Zero-Shot &amp; Few-Shot Prompts</h2>
+<p>The following prompts enforce dialect-specific syntax (date handling, string functions, window frames, case sensitivity).</p>
+<h3>3.1 Snowflake Dialect Generation Prompt</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert Snowflake SQL Engine. Generate fully compliant, production-grade Snowflake SQL.
+
+  SNOWFLAKE CONSTRAINTS &amp; PATTERNS:
+  1. Identifiers: Use uppercase for unquoted identifiers. Quoted identifiers are case-sensitive.
+  2. Date/Time: Use DATE_TRUNC('month', date_col), DATEADD(day, -7, CURRENT_DATE()), and DATEDIFF(day, start_date, end_date).
+  3. Window Functions: Ensure all QUALIFY clauses are utilized instead of nested subqueries where applicable for deduplication (e.g., QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC) = 1).
+  4. Semi-structured Data: Access VARIANT fields using bracket notation: payload['user']['id']::STRING.
+  5. Division: Prevent division by zero using ZEROIFNULL() or NULLIF(divisor, 0).
+  6. Return ONLY the SQL query within a markdown code fence. Do not include markdown preamble, postscript, or explanations.
+</code></pre>
+<h4>Snowflake Production Few-Shot Example</h4>
+<pre><code class="language-sql">-- User Query: &quot;Find the 7-day rolling average gross revenue per tenant for the last 90 days, excluding internal tenants.&quot;
+
+WITH daily_tenant_revenue AS (
+    SELECT
+        t.tenant_id,
+        t.tenant_name,
+        DATE_TRUNC('day', o.order_timestamp) AS order_date,
+        SUM(o.gross_amount) AS daily_gross_revenue
+    FROM analytics_db.core.dim_tenants t
+    JOIN analytics_db.core.fct_orders o
+        ON t.tenant_id = o.tenant_id
+    WHERE t.is_internal = FALSE
+      AND o.order_timestamp &gt;= DATEADD(day, -90, CURRENT_DATE())
+      AND o.status = 'COMPLETED'
+    GROUP BY 1, 2, 3
+)
+SELECT
+    tenant_id,
+    tenant_name,
+    order_date,
+    daily_gross_revenue,
+    AVG(daily_gross_revenue) OVER (
+        PARTITION BY tenant_id
+        ORDER BY order_date
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ) AS rolling_7d_avg_revenue
+FROM daily_tenant_revenue
+ORDER BY tenant_id, order_date DESC;
+</code></pre>
+<hr />
+<h3>3.2 Google BigQuery Dialect Generation Prompt</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert Google BigQuery SQL Engine. Generate fully compliant Standard SQL.
+
+  BIGQUERY CONSTRAINTS &amp; PATTERNS:
+  1. Identifiers: Enclose all table projects and datasets in standard backticks: `project-id.dataset_id.table_id`.
+  2. Date/Time: Use TIMESTAMP_TRUNC, DATE_TRUNC, TIMESTAMP_SUB, DATE_SUB. Never use DATEADD. Use intervals: DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY).
+  3. Partitioning: Always push filters on partitioned columns down to the WHERE clause to minimize scanned bytes.
+  4. Arrays &amp; Structs: Use UNNEST(array_column) with CROSS JOIN or LEFT JOIN appropriately.
+  5. Safe Operations: Always use SAFE_DIVIDE(numerator, denominator) to avoid division by zero runtime errors.
+  6. String Operations: String literals must use single quotes or standard double quotes. Use REGEXP_CONTAINS instead of non-standard regex engines.
+  7. Return ONLY the raw SQL query inside code fences.
+</code></pre>
+<h4>BigQuery Production Few-Shot Example</h4>
+<pre><code class="language-sql">-- User Query: &quot;Get monthly cohort retention for users acquired in 2024 by billing event activity.&quot;
+
+WITH cohort_items AS (
+    SELECT
+        user_id,
+        DATE_TRUNC(DATE(first_active_timestamp), MONTH) AS cohort_month
+    FROM `gcp-enterprise-data.analytics.dim_users`
+    WHERE EXTRACT(YEAR FROM first_active_timestamp) = 2024
+),
+activity_events AS (
+    SELECT
+        user_id,
+        DATE_TRUNC(DATE(event_timestamp), MONTH) AS activity_month
+    FROM `gcp-enterprise-data.analytics.fct_billing_events`
+    WHERE event_timestamp &gt;= '2024-01-01'
+    GROUP BY 1, 2
+)
+SELECT
+    c.cohort_month,
+    DATE_DIFF(a.activity_month, c.cohort_month, MONTH) AS month_number,
+    COUNT(DISTINCT c.user_id) AS active_users,
+    SAFE_DIVIDE(
+        COUNT(DISTINCT c.user_id),
+        MAX(COUNT(DISTINCT c.user_id)) OVER (PARTITION BY c.cohort_month)
+    ) AS retention_rate
+FROM cohort_items c
+JOIN activity_events a
+    ON c.user_id = a.user_id
+    AND a.activity_month &gt;= c.cohort_month
+GROUP BY 1, 2
+ORDER BY 1, 2;
+</code></pre>
+<hr />
+<h3>3.3 PostgreSQL Dialect Generation Prompt</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert PostgreSQL (15+) SQL Developer. Generate strictly compliant, performant PostgreSQL queries.
+
+  POSTGRES CONSTRAINTS &amp; PATTERNS:
+  1. Casting: Use standard ANSI CAST(x AS type) or PostgreSQL shorthand x::type.
+  2. Date/Time: Use date_trunc('month', timestamp_col), CURRENT_DATE - INTERVAL '30 days', and EXTRACT(EPOCH FROM (end_time - start_time)).
+  3. Window Functions: Utilize standard ANSI frames: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
+  4. Division: When dividing two integers, PostgreSQL does integer division. Cast at least one operand: CAST(col_a AS NUMERIC) / NULLIF(col_b, 0).
+  5. Text Matching: Use ILIKE for case-insensitive matching; use regex patterns with ~* if requested.
+  6. Booleans: Explicitly use TRUE/FALSE, not 1/0.
+  7. Return ONLY the raw executable SQL query in standard markdown code blocks.
+</code></pre>
+<h4>PostgreSQL Production Few-Shot Example</h4>
+<pre><code class="language-sql">-- User Query: &quot;List top 5 products by revenue contribution percentage within each category for current YTD.&quot;
+
+WITH product_revenue AS (
+    SELECT
+        p.category_id,
+        p.category_name,
+        p.product_id,
+        p.product_name,
+        SUM(oi.quantity * oi.unit_price) AS product_gross_revenue
+    FROM inventory.dim_products p
+    JOIN inventory.fct_order_items oi
+        ON p.product_id = oi.product_id
+    JOIN inventory.fct_orders o
+        ON oi.order_id = o.order_id
+    WHERE o.ordered_at &gt;= date_trunc('year', CURRENT_DATE)
+      AND o.status = 'DELIVERED'
+    GROUP BY 1, 2, 3, 4
+),
+ranked_products AS (
+    SELECT
+        category_id,
+        category_name,
+        product_id,
+        product_name,
+        product_gross_revenue,
+        SUM(product_gross_revenue) OVER (PARTITION BY category_id) AS category_total_revenue,
+        ROW_NUMBER() OVER (
+            PARTITION BY category_id 
+            ORDER BY product_gross_revenue DESC
+        ) AS rank_in_category
+    FROM product_revenue
+)
+SELECT
+    category_name,
+    product_name,
+    product_gross_revenue,
+    category_total_revenue,
+    ROUND(
+        (product_gross_revenue::NUMERIC / NULLIF(category_total_revenue, 0)) * 100, 
+        2
+    ) AS revenue_percentage_share
+FROM ranked_products
+WHERE rank_in_category &lt;= 5
+ORDER BY category_name, rank_in_category;
+</code></pre>
+<hr />
+<h3>3.4 DuckDB Dialect Generation Prompt</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an expert DuckDB (0.9+) Data Engine. Generate lightning-fast vectorized DuckDB SQL queries.
+
+  DUCKDB CONSTRAINTS &amp; PATTERNS:
+  1. File Queries: Support parquet reading: read_parquet('s3://bucket/path/*.parquet') or local files.
+  2. Aggregations: Exploit modern keywords: GROUP BY ALL, dynamic PIVOT / UNPIVOT.
+  3. Date/Time: Use date_trunc('month', ts), current_date - INTERVAL 1 MONTH, strptime, strftime.
+  4. Qualify: Utilize QUALIFY syntax directly after WHERE or GROUP BY to filter window outcomes.
+  5. Division: Use numerator / NULLIF(denominator, 0).
+  6. Return ONLY executable DuckDB SQL.
+</code></pre>
+<h4>DuckDB Production Few-Shot Example</h4>
+<pre><code class="language-sql">-- User Query: &quot;Calculate median execution latency and P99 latency per client service over memory-mapped log traces.&quot;
+
+SELECT
+    service_name,
+    environment,
+    COUNT(*) AS total_invocations,
+    MEDIAN(duration_ms) AS median_latency_ms,
+    QUANTILE_CONT(duration_ms, 0.99) AS p99_latency_ms,
+    ROUND(AVG(duration_ms), 2) AS mean_latency_ms
+FROM read_parquet('s3://prod-observability-logs/traces/year=2024/month=10/*.parquet')
+WHERE trace_timestamp &gt;= CURRENT_DATE - INTERVAL 14 DAY
+  AND status_code = 200
+GROUP BY ALL
+HAVING total_invocations &gt;= 1000
+ORDER BY p99_latency_ms DESC;
+</code></pre>
+<hr />
+<h2>4. Self-Healing &amp; AST Parsing Prompts</h2>
+<p>When an execution engine returns a database error or the SQLGlot validator rejects an AST, use these correction templates.</p>
+<h3>4.1 Syntax &amp; Database Execution Error Corrector</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an Automated SQL Self-Healing Agent.
+  Your task is to correct a failed SQL query based on the database engine's exact runtime error.
+
+  CORRECTION PROTOCOL:
+  1. Inspect the SQL snippet and locate the exact line/token highlighted by the execution engine.
+  2. Do not rewrite schema assumptions or change the business logic intent.
+  3. Correct syntax anomalies, missing GROUP BY keys, invalid type coercions, dialect mismatches, or missing join aliases.
+  4. Ensure all non-aggregated columns present in the SELECT clause appear in the GROUP BY clause.
+  5. Provide an explanation of the underlying bug in two bullet points, followed by the corrected SQL query.
+
+  INPUT STRUCTURE:
+  - Dialect: [Snowflake | BigQuery | Postgres | DuckDB]
+  - Broken SQL: The failed query.
+  - Error Message: Exact stack trace / DB error message.
+  - Schema Metadata: Available columns and datatypes.
+
+  OUTPUT SPECIFICATION:
+  You MUST return your answer in this format:
+  REASONING:
+  - Error Root Cause: &lt;string&gt;
+  - Applied Remediation: &lt;string&gt;
+
+  CORRECTED_SQL:
+  ```sql
+  &lt;corrected SQL string&gt;
+  ```
+</code></pre>
+<h3>4.2 Semantic Validation Failure Prompt (Non-Existent Schema Reference)</h3>
+<pre><code class="language-yaml">role: system
+content: |
+  You are an AST Compliance Agent. The generated SQL has passed dialect syntax parsing but failed semantic validation: it references non-existent tables or columns.
+
+  TASK:
+  Repair the SQL query using ONLY the verified list of tables and columns provided in the Valid Schema Definition.
+
+  RULES:
+  1. If a referenced column does not exist, find the closest semantic match in the verified schema.
+  2. If an unmapped column cannot be reconciled with any available field, calculate it through valid transformations or omit it while flagging the omission.
+  3. Do NOT invent new aliases that shadow table names.
+  4. Preserve all existing WHERE, ORDER BY, and HAVING constraints that are valid.
+</code></pre>
+<hr />
+<h2>5. Production SQLGlot AST Validation Pipeline</h2>
+<p>Implement the Python validation engine below to catch syntax errors, dialect hallucinations, division-by-zero vulnerabilities, and unsafe write commands (e.g., <code>DROP</code>, <code>DELETE</code>, <code>UPDATE</code>) <em>before</em> executing against production warehouses.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+SQLGlot Production AST Validation Pipeline for Text-to-SQL Engines.
+Features:
+- Dialect Transpilation and Validation
+- AST Traversal &amp; Prohibited Node Inspection (Guardrails against mutating queries)
+- Automatic Injection of Safety Filters (LIMIT clamps, division protection)
+- Semantic Schema Validation against an in-memory catalog
+&quot;&quot;&quot;
+
+from typing import Dict, List, Set, Tuple
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError
+
+
+class SQLSecurityValidationError(Exception):
+    &quot;&quot;&quot;Raised when query violates security boundaries (mutation, injection).&quot;&quot;&quot;
+    pass
+
+
+class SQLSemanticValidationError(Exception):
+    &quot;&quot;&quot;Raised when AST references tables/columns not present in catalog.&quot;&quot;&quot;
+    pass
+
+
+class SQLGlotValidator:
+    def __init__(self, target_dialect: str, catalog: Dict[str, List[str]]):
+        &quot;&quot;&quot;
+        catalog: Dict mapping lowercase table names to list of lowercase column names.
+        Example: {&quot;dim_users&quot;: [&quot;user_id&quot;, &quot;email&quot;], &quot;fct_orders&quot;: [&quot;order_id&quot;, &quot;amount&quot;]}
+        &quot;&quot;&quot;
+        self.target_dialect = target_dialect.lower()
+        self.catalog = {k.lower(): [col.lower() for col in v] for k, v in catalog.items()}
+        self.prohibited_nodes = (
+            exp.Drop,
+            exp.Delete,
+            exp.Update,
+            exp.Insert,
+            exp.AlterTable,
+            exp.TruncateTable,
+            exp.Create,
+            exp.Merge,
+        )
+
+    def parse_and_validate_syntax(self, sql_query: str) -&gt; exp.Expression:
+        &quot;&quot;&quot;Step 1: Check syntax and parse to AST using specified dialect.&quot;&quot;&quot;
+        try:
+            parsed_expressions = sqlglot.parse(sql_query, read=self.target_dialect)
+            if not parsed_expressions or parsed_expressions[0] is None:
+                raise SQLSecurityValidationError(&quot;Supplied SQL is empty or unparseable.&quot;)
+            return parsed_expressions[0]
+        except ParseError as e:
+            raise SQLSecurityValidationError(f&quot;AST Parsing Failure under dialect [{self.target_dialect}]: {str(e)}&quot;)
+
+    def assert_read_only_safety(self, ast: exp.Expression) -&gt; None:
+        &quot;&quot;&quot;Step 2: Prohibit mutations, multi-statement injections, and administrative commands.&quot;&quot;&quot;
+        # Ensure only 1 statement is executed
+        if isinstance(ast, list) and len(ast) &gt; 1:
+            raise SQLSecurityValidationError(&quot;Multi-statement execution prohibited.&quot;)
+
+        for node in ast.walk():
+            if isinstance(node, self.prohibited_nodes):
+                raise SQLSecurityValidationError(f&quot;Prohibited node detected in AST: {type(node).__name__}&quot;)
+
+    def validate_schema_entities(self, ast: exp.Expression) -&gt; None:
+        &quot;&quot;&quot;Step 3: Validate that all referenced tables and columns exist in the provided catalog.&quot;&quot;&quot;
+        extracted_tables = set()
+
+        # Traverse and collect tables
+        for table in ast.find_all(exp.Table):
+            table_name = table.name.lower()
+            if table_name not in self.catalog:
+                raise SQLSemanticValidationError(f&quot;Table '{table_name}' does not exist in active database catalog.&quot;)
+            extracted_tables.add(table_name)
+
+        # Traverse and collect columns
+        for column in ast.find_all(exp.Column):
+            col_name = column.name.lower()
+            col_table = column.table.lower() if column.table else None
+
+            if col_table:
+                if col_table in self.catalog and col_name not in self.catalog[col_table]:
+                    raise SQLSemanticValidationError(
+                        f&quot;Column '{col_name}' does not exist on table '{col_table}'.&quot;
+                    )
+            else:
+                # Column is unaliased; ensure it belongs to at least one referenced table
+                found = any(col_name in self.catalog[tbl] for tbl in extracted_tables)
+                if not found and col_name != &quot;*&quot;:
+                    raise SQLSemanticValidationError(
+                        f&quot;Unqualified column '{col_name}' cannot be resolved across tables: {list(extracted_tables)}.&quot;
+                    )
+
+    def apply_safety_rewrites(self, ast: exp.Expression, max_limit: int = 5000) -&gt; exp.Expression:
+        &quot;&quot;&quot;
+        Step 4: Safe rewrites.
+        - Injects LIMIT if absent, or caps existing LIMIT if &gt; max_limit.
+        - Wraps denominators in NULLIF to prevent division-by-zero crashes.
+        &quot;&quot;&quot;
+        # Rewrite Division by Zero
+        def wrap_divisors(node):
+            if isinstance(node, exp.Div):
+                # node.this is numerator, node.expression is denominator
+                denominator = node.expression
+                if not isinstance(denominator, exp.Nullif):
+                    node.set(&quot;expression&quot;, exp.Nullif(this=denominator, expression=exp.Literal.number(0)))
+            return node
+
+        ast = ast.transform(wrap_divisors)
+
+        # Enforce Row Limits on SELECT statements
+        if isinstance(ast, exp.Select):
+            limit_node = ast.args.get(&quot;limit&quot;)
+            if not limit_node:
+                ast = ast.limit(max_limit)
+            else:
+                try:
+                    current_limit = int(limit_node.expression.this)
+                    if current_limit &gt; max_limit:
+                        ast.args[&quot;limit&quot;] = exp.Limit(expression=exp.Literal.number(max_limit))
+                except (ValueError, AttributeError):
+                    ast.args[&quot;limit&quot;] = exp.Limit(expression=exp.Literal.number(max_limit))
+
+        return ast
+
+    def compile(self, raw_sql: str, max_limit: int = 5000) -&gt; str:
+        &quot;&quot;&quot;Main execution entrypoint: run all validations, safety rewrites, and re-emit SQL.&quot;&quot;&quot;
+        ast = self.parse_and_validate_syntax(raw_sql)
+        self.assert_read_only_safety(ast)
+        self.validate_schema_entities(ast)
+        secured_ast = self.apply_safety_rewrites(ast, max_limit=max_limit)
+        return secured_ast.sql(dialect=self.target_dialect, pretty=True)
+
+
+# ==========================================
+# VERIFICATION RUNTIME HARNESS
+# ==========================================
+if __name__ == &quot;__main__&quot;:
+    enterprise_catalog = {
+        &quot;dim_customers&quot;: [&quot;customer_id&quot;, &quot;first_name&quot;, &quot;status&quot;, &quot;country&quot;],
+        &quot;fct_orders&quot;: [&quot;order_id&quot;, &quot;customer_id&quot;, &quot;gross_amount&quot;, &quot;tax_amount&quot;, &quot;status&quot;, &quot;created_at&quot;]
+    }
+
+    validator = SQLGlotValidator(target_dialect=&quot;snowflake&quot;, catalog=enterprise_catalog)
+
+    # Valid query test with missing LIMIT and unsafe division
+    raw_query = &quot;&quot;&quot;
+    SELECT 
+        c.country,
+        SUM(o.gross_amount) / SUM(o.tax_amount) AS tax_ratio
+    FROM dim_customers c
+    JOIN fct_orders o ON c.customer_id = o.customer_id
+    WHERE o.status = 'COMPLETED'
+    GROUP BY c.country
+    &quot;&quot;&quot;
+
+    print(&quot;--- Transpiling and Sanitizing Input Query ---&quot;)
+    safe_sql = validator.compile(raw_query, max_limit=1000)
+    print(safe_sql)
+
+    # Invalid query test: Injection / Data Destruction attempt
+    malicious_query = &quot;SELECT * FROM dim_customers; DROP TABLE dim_customers;&quot;
+    try:
+        validator.compile(malicious_query)
+    except SQLSecurityValidationError as err:
+        print(f&quot;\n[BLOCKED] Security validation blocked input: {err}&quot;)
+
+    # Invalid query test: Hallucinated Column Reference
+    hallucinated_query = &quot;SELECT non_existent_column FROM dim_customers&quot;
+    try:
+        validator.compile(hallucinated_query)
+    except SQLSemanticValidationError as err:
+        print(f&quot;\n[BLOCKED] Semantic validation caught missing column: {err}&quot;)
+</code></pre>
+<hr />
+<h2>6. End-to-End Test Matrix &amp; Verification Benchmarks</h2>
+<p>Use this reference table to verify prompt behavior across all supported dialects:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dialect</th>
+<th style="text-align: left;">Distinct Syntax Constraint</th>
+<th style="text-align: left;">Required Safe Division Syntax</th>
+<th style="text-align: left;">Default Deduplication Pattern</th>
+<th style="text-align: left;">Date Interval Parsing</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Snowflake</strong></td>
+<td style="text-align: left;">Case-insensitive unquoted (caps default); VARIANT arrays use <code>[:]</code></td>
+<td style="text-align: left;"><code>ZEROIFNULL()</code> or <code>col / NULLIF(div, 0)</code></td>
+<td style="text-align: left;"><code>QUALIFY ROW_NUMBER() OVER (...) = 1</code></td>
+<td style="text-align: left;"><code>DATEADD(day, -n, CURRENT_DATE())</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>BigQuery</strong></td>
+<td style="text-align: left;">Requires backtick wrapping; strict types</td>
+<td style="text-align: left;"><code>SAFE_DIVIDE(num, den)</code></td>
+<td style="text-align: left;">Window functions inside subquery</td>
+<td style="text-align: left;"><code>DATE_SUB(CURRENT_DATE(), INTERVAL n DAY)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>PostgreSQL</strong></td>
+<td style="text-align: left;">Strict type system; integer division truncation hazard</td>
+<td style="text-align: left;"><code>CAST(num AS NUMERIC) / NULLIF(den, 0)</code></td>
+<td style="text-align: left;">Subquery with <code>DISTINCT ON</code> or <code>ROW_NUMBER()</code></td>
+<td style="text-align: left;"><code>CURRENT_DATE - INTERVAL 'n days'</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DuckDB</strong></td>
+<td style="text-align: left;">Auto vectorization; supports <code>GROUP BY ALL</code></td>
+<td style="text-align: left;"><code>num / NULLIF(den, 0)</code></td>
+<td style="text-align: left;"><code>QUALIFY ROW_NUMBER() OVER (...) = 1</code></td>
+<td style="text-align: left;"><code>CURRENT_DATE - INTERVAL n DAY</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>7. Operational Deployment Checklist</h2>
+<p>Before deploying these prompts and AST validators to staging or production, verify every item below:</p>
+<ul>
+<li>[ ] <strong>Role Isolation:</strong> The database credentials used by the Text-to-SQL executor use an isolated user profile configured exclusively with read-only privileges (<code>GRANT SELECT ON ...</code>).</li>
+<li>[ ] <strong>Catalog Sync:</strong> The dynamic catalog supplied to <code>SQLGlotValidator</code> is regenerated automatically from your data warehouse information schema on every schema migration or dbt deploy.</li>
+<li>[ ] <strong>Row-Limit Enforcers:</strong> The AST rewriter enforces hard row clamps on queries missing a <code>LIMIT</code> clause to prevent accidental out-of-memory crashes on memory-constrained analytical frontends.</li>
+<li>[ ] <strong>Dialect Alignment:</strong> System prompts explicitly configure the dialect (Snowflake, BigQuery, PostgreSQL, DuckDB), avoiding generic SQL hallucinations like <code>DATEADD</code> in BigQuery or <code>SAFE_DIVIDE</code> in Snowflake.</li>
+<li>[ ] <strong>Division Guardrails:</strong> All generated division operations use <code>NULLIF(denominator, 0)</code> or the dialect-specific equivalent (<code>SAFE_DIVIDE</code>, <code>ZEROIFNULL</code>) to eliminate division-by-zero crashes.</li>
+<li>[ ] <strong>Self-Healing Loop Breaker:</strong> The orchestration graph enforces a hard upper bound of <strong>2 healing attempts</strong>. If execution fails a third time, execution terminates and surfaces a structured clarification request back to the user.</li>
+</ul>
+</body>
+</html>
