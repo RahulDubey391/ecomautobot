@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Enterprise LLM Gateway & Semantic Routing Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<p>This playbook provides the end-to-end production architecture, system design specifications, and deployment runbooks for an enterprise-grade LLM Gateway and Semantic Routing Engine. Built on top of an orchestrated layer utilizing LiteLLM Proxy, Redis Stack (RediSearch/HNSW vector indexes), and dynamic model provider fallbacks, this infrastructure handles mission-critical traffic across OpenAI, Anthropic, AWS Bedrock, and self-hosted vLLM clusters.</p>
+<hr />
+<h2>1. Enterprise LLM Gateway Architecture Blueprint</h2>
+<p>The enterprise AI gateway sits between upstream internal client applications (microservices, agents, internal tools) and downstream model providers. It acts as an authoritative reverse proxy responsible for:
+- <strong>Zero-Trust Token Management &amp; Quota Enforcement:</strong> Cryptographic validation of API keys and real-time ledger accounting.
+- <strong>Sub-50ms Semantic Vector Caching:</strong> Bypassing inference pipelines entirely for semantically equivalent queries using exact-match and Cosine/HNSW vector caching.
+- <strong>Latency-Budget Aware Routing:</strong> Dynamic target selection based on active circuit breakers, round-trip latency (p95/p99), and enterprise service level agreements (SLAs).
+- <strong>Graceful Failover Execution:</strong> Deterministic routing cascades preventing customer-facing downtime during regional provider outages or rate-limit saturation.</p>
+<h3>Complete System Topology</h3>
+<pre><code>                                  [ Upstream Client Applications ]
+                                                 │
+                                                 │ (HTTPS / Bearer Virtual Key)
+                                                 ▼
+               ┌──────────────────────────────────────────────────────────────────┐
+               │              Edge Ingress &amp; TLS Termination (Envoy)              │
+               └─────────────────────────────────┬────────────────────────────────┘
+                                                 │
+                                                 ▼
+┌───────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                          ENTERPRISE LLM GATEWAY (LiteLLM Proxy Tier)                              │
+│                                                                                                   │
+│  ┌────────────────────────┐  ┌───────────────────────────┐  ┌──────────────────────────────────┐  │
+│  │ Authenticator &amp; Quota  │  │   Semantic Vector Cache   │  │ Dynamic SLA &amp; Latency Router     │  │
+│  │ Interceptor            │  │   Interceptor             │  │ Engine                           │  │
+│  │ (Sliding Window Redis) │  │ (FastEmbed + Redis Vector)│  │ (p95 SLA Budget Watcher)         │  │
+│  └───────────┬────────────┘  └─────────────┬─────────────┘  └────────────────┬─────────────────┘  │
+└──────────────┼─────────────────────────────┼─────────────────────────────────┼────────────────────┘
+               │                             │                                 │
+               ▼                             ▼                                 ▼
+┌───────────────────────────────┐ ┌──────────────────────────────────────┐     │
+│       Redis Stack Clustered   │ │       Enterprise Telemetry           │     │
+│ - Virtual Key Token Buckets   │ │ - Prometheus Metrics Exporter        │     │
+│ - Team Spend Accruals         │ │ - OpenTelemetry Distributed Traces   │     │
+│ - Vector Index (HNSW, Cosine) │ │ - Long-Term S3/Postgres Audit Logs   │     │
+│ - 384-dim / 1536-dim Embeddings│ └──────────────────────────────────────┘     │
+└───────────────────────────────┘                                              │
+                                                                               │
+               ┌───────────────────────────────────────────────────────────────┴─┐
+               │                 Dynamic Provider Routing Matrix                 │
+               └───────┬─────────────────┬───────────────────┬───────────────────┘
+                       │                 │                   │
+                       ▼                 ▼                   ▼
+             ┌─────────────────┐ ┌───────────────┐ ┌─────────────────┐ ┌────────────────────┐
+             │ Primary Tier    │ │ Secondary     │ │ Local Sovereign │ │ Fallback Degrad.   │
+             │                 │ │ Cloud Mirror  │ │ Engine          │ │ Tier               │
+             │ Anthropic Direct│ │ AWS Bedrock   │ │ vLLM Cluster    │ │ Azure OpenAI       │
+             │ Claude 3.5      │ │ Claude 3.5    │ │ Llama-3.1-70B   │ │ GPT-4o-Mini        │
+             │ Sonnet          │ │ Sonnet        │ │ (Local TensorRT)│ │ (Strict Quota Res) │
+             └─────────────────┘ └───────────────┘ └─────────────────┘ └────────────────────┘
+</code></pre>
+<h3>Architectural Tenets</h3>
+<ol>
+<li><strong>Never Block on Observability:</strong> Metrics, tracing, and token billing ledger writes are performed out-of-band via asynchronous background workers to maintain a gateway overhead target under 15 milliseconds.</li>
+<li><strong>Deterministic Fallbacks:</strong> Fallback paths are strictly pre-calculated. A 429 (Rate Limit) or 503 (Provider Unavailable) triggers instant zero-delay failover to the designated secondary route without bouncing errors back to the caller.</li>
+<li><strong>Cache Exact and Semantic Separately:</strong> High-frequency, deterministic queries bypass the embedding model entirely using SHA-256 exact match keys in Redis; unstructured natural language requests invoke the local/embedded vector similarity lookup.</li>
+</ol>
+<hr />
+<h2>2. Production LiteLLM Configuration: Multi-Provider Engine</h2>
+<p>The core gateway runtime is defined in the configuration below. It configures multi-region provider fallbacks, routing strategies based on latency, model retry profiles, and rate-limiting triggers.</p>
+<p>Save this file directly to <code>/etc/litellm/config.yaml</code>.</p>
+<pre><code class="language-yaml">general_settings:
+  master_key: &quot;sk-enterprise-admin-master-key-must-be-changed&quot;
+  store_model_in_db: true
+  proxy_batch_write_at: 10
+  database_url: &quot;postgresql://postgres:production_db_password@postgres.internal:5432/litellm_proxy&quot;
+  telemetry: false
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  request_timeout: 45.0
+  json_logs: true
+  num_retries: 2
+  retry_after: 1.0
+  allowed_fails: 3
+  cooldown_time: 30.0
+  routing_strategy: &quot;latency-based-routing&quot;
+
+router_settings:
+  routing_strategy: &quot;latency-based-routing&quot;
+  model_group_alias:
+    &quot;enterprise-reasoning&quot;: &quot;claude-3-5-sonnet&quot;
+    &quot;enterprise-fast&quot;: &quot;gpt-4o-mini&quot;
+    &quot;enterprise-sovereign&quot;: &quot;vllm-llama-3-1-70b&quot;
+
+model_list:
+  # --- PRIMARY MODEL GROUP: enterprise-reasoning ---
+  - model_name: &quot;claude-3-5-sonnet&quot;
+    litellm_params:
+      model: &quot;anthropic/claude-3-5-sonnet-20241022&quot;
+      api_key: &quot;os.environ/ANTHROPIC_API_KEY&quot;
+      rpm: 4000
+      tpm: 400000
+      timeout: 30
+      stream_timeout: 10
+
+  - model_name: &quot;claude-3-5-sonnet&quot;
+    litellm_params:
+      model: &quot;bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0&quot;
+      aws_access_key_id: &quot;os.environ/AWS_ACCESS_KEY_ID&quot;
+      aws_secret_access_key: &quot;os.environ/AWS_SECRET_ACCESS_KEY&quot;
+      aws_region_name: &quot;us-east-1&quot;
+      rpm: 3000
+      tpm: 300000
+      timeout: 30
+
+  - model_name: &quot;claude-3-5-sonnet&quot;
+    litellm_params:
+      model: &quot;azure/gpt-4o&quot;
+      api_base: &quot;https://enterprise-eastus.openai.azure.com/&quot;
+      api_key: &quot;os.environ/AZURE_OPENAI_KEY&quot;
+      api_version: &quot;2024-08-01-preview&quot;
+      rpm: 5000
+      tpm: 500000
+      timeout: 35
+
+  # --- SOVEREIGN ON-PREMISE ENGINE ---
+  - model_name: &quot;vllm-llama-3-1-70b&quot;
+    litellm_params:
+      model: &quot;openai/meta-llama/Llama-3.1-70B-Instruct&quot;
+      api_base: &quot;http://vllm-cluster.internal:8000/v1&quot;
+      api_key: &quot;none&quot;
+      rpm: 10000
+      tpm: 1000000
+      timeout: 60
+
+  # --- LOW-COST TIER: enterprise-fast ---
+  - model_name: &quot;gpt-4o-mini&quot;
+    litellm_params:
+      model: &quot;openai/gpt-4o-mini-2024-07-18&quot;
+      api_key: &quot;os.environ/OPENAI_API_KEY&quot;
+      rpm: 10000
+      tpm: 2000000
+      timeout: 20
+
+  - model_name: &quot;gpt-4o-mini&quot;
+    litellm_params:
+      model: &quot;azure/gpt-4o-mini&quot;
+      api_base: &quot;https://enterprise-secondary.openai.azure.com/&quot;
+      api_key: &quot;os.environ/AZURE_SECONDARY_KEY&quot;
+      api_version: &quot;2024-08-01-preview&quot;
+      rpm: 8000
+      tpm: 1500000
+      timeout: 20
+
+  # --- EMBEDDING ENGINE FOR CACHING &amp; SEARCH ---
+  - model_name: &quot;text-embedding-3-small&quot;
+    litellm_params:
+      model: &quot;openai/text-embedding-3-small&quot;
+      api_key: &quot;os.environ/OPENAI_API_KEY&quot;
+      rpm: 10000
+      tpm: 5000000
+
+# Strict Fallback Hierarchies across Providers
+fallbacks:
+  - &quot;claude-3-5-sonnet&quot;: [&quot;bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0&quot;, &quot;azure/gpt-4o&quot;, &quot;vllm-llama-3-1-70b&quot;]
+  - &quot;gpt-4o-mini&quot;: [&quot;azure/gpt-4o-mini&quot;, &quot;vllm-llama-3-1-70b&quot;]
+</code></pre>
+<hr />
+<h2>3. Low-Latency Semantic Vector Caching with Redis Stack</h2>
+<p>Traditional exact-match caches fail on prompts that differ by formatting, trivial tokens, or punctuation. The gateway utilizes a two-tier cache strategy:
+1. <strong>Tier 1 (L1):</strong> Cryptographic SHA-256 exact match over <code>(model, temperature, system_prompt, sanitized_input)</code>. Latency: <code>&lt; 2ms</code>.
+2. <strong>Tier 2 (L2):</strong> Cosine Similarity Vector Search using RediSearch on normalized prompt embeddings. Latency: <code>&lt; 35ms</code>.</p>
+<p>The following self-contained script handles index initialization, vector inference using ONNX locally (avoiding remote API embedding latency overhead), and continuous proxy interception.</p>
+<h3>Production Semantic Cache Engine: <code>semantic_cache.py</code></h3>
+<pre><code class="language-python">import hashlib
+import json
+import logging
+import os
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import redis
+from redis.commands.search.field import (
+    NumericField,
+    TextField,
+    VectorField,
+)
+from redis.commands.search.indexDefinition import IndexDefinition, IndexType
+from redis.commands.search.query import Query
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(&quot;semantic-cache&quot;)
+
+class EnterpriseSemanticCache:
+    def __init__(
+        self,
+        redis_host: str = &quot;redis-stack.internal&quot;,
+        redis_port: int = 6379,
+        redis_password: Optional[str] = &quot;redis_secure_password&quot;,
+        embedding_dim: int = 384,
+        similarity_threshold: float = 0.88,
+        ttl_seconds: int = 86400 * 7,  # 7-day retention
+    ):
+        self.similarity_threshold = similarity_threshold
+        # Distance threshold = 1 - Cosine Similarity
+        self.distance_threshold = 1.0 - self.similarity_threshold
+        self.ttl_seconds = ttl_seconds
+        self.index_name = &quot;idx:llm_semantic_cache&quot;
+        self.embedding_dim = embedding_dim
+
+        self.r = redis.Redis(
+            host=redis_host,
+            port=redis_port,
+            password=redis_password,
+            decode_responses=False,
+            socket_timeout=2.0,
+            socket_connect_timeout=2.0,
+        )
+
+        self._init_local_embedder()
+        self._ensure_index_exists()
+
+    def _init_local_embedder(self):
+        &quot;&quot;&quot;Initializes a local ONNX embedding engine to prevent upstream dependencies.&quot;&quot;&quot;
+        try:
+            from fastembed import TextEmbedding
+            # BAAI/bge-small-en-v1.5 produces 384-dimensional embeddings locally
+            self.embedder = TextEmbedding(model_name=&quot;BAAI/bge-small-en-v1.5&quot;)
+            logger.info(&quot;Local ONNX text embedder (bge-small-en-v1.5) initialized successfully.&quot;)
+        except ImportError:
+            raise RuntimeError(&quot;FastEmbed is required. Install via: pip install fastembed&quot;)
+
+    def _get_embedding(self, text: str) -&gt; np.ndarray:
+        &quot;&quot;&quot;Converts input text into a normalized float32 vector embedding.&quot;&quot;&quot;
+        embeddings_generator = self.embedder.embed([text])
+        vector = list(embeddings_generator)[0]
+        norm = np.linalg.norm(vector)
+        if norm &gt; 0:
+            vector = vector / norm
+        return vector.astype(np.float32)
+
+    def _ensure_index_exists(self):
+        &quot;&quot;&quot;Creates the RediSearch HNSW vector index if it does not already exist.&quot;&quot;&quot;
+        try:
+            self.r.ft(self.index_name).info()
+            logger.info(f&quot;RediSearch index '{self.index_name}' already exists.&quot;)
+        except redis.exceptions.ResponseError:
+            logger.warning(f&quot;Index '{self.index_name}' not found. Creating HNSW index schema...&quot;)
+            schema = (
+                TextField(&quot;exact_hash&quot;, no_stem=True),
+                TextField(&quot;model&quot;),
+                NumericField(&quot;created_at&quot;),
+                TextField(&quot;response_payload&quot;),
+                VectorField(
+                    &quot;prompt_vector&quot;,
+                    &quot;HNSW&quot;,
+                    {
+                        &quot;TYPE&quot;: &quot;FLOAT32&quot;,
+                        &quot;DIM&quot;: self.embedding_dim,
+                        &quot;DISTANCE_METRIC&quot;: &quot;COSINE&quot;,
+                        &quot;M&quot;: 16,
+                        &quot;EF_CONSTRUCTION&quot;: 200,
+                    },
+                ),
+            )
+            definition = IndexDefinition(prefix=[&quot;cache:&quot;], index_type=IndexType.HASH)
+            self.r.ft(self.index_name).create_index(schema, definition=definition)
+            logger.info(f&quot;Index '{self.index_name}' created successfully.&quot;)
+
+    @staticmethod
+    def _compute_exact_hash(model: str, messages: List[Dict[str, str]]) -&gt; str:
+        serialized = json.dumps({&quot;model&quot;: model, &quot;messages&quot;: messages}, sort_keys=True)
+        return hashlib.sha256(serialized.encode(&quot;utf-8&quot;)).hexdigest()
+
+    def lookup(
+        self, model: str, messages: List[Dict[str, str]]
+    ) -&gt; Tuple[Optional[Dict[str, Any]], str]:
+        &quot;&quot;&quot;
+        Runs dual-tier cache verification:
+        Returns: (CachedPayload, HitType) where HitType is 'EXACT', 'SEMANTIC', or 'MISS'
+        &quot;&quot;&quot;
+        # Formulate representation from last user input
+        query_text = messages[-1].get(&quot;content&quot;, &quot;&quot;)
+        exact_hash = self._compute_exact_hash(model, messages)
+
+        # 1. Tier 1: Exact Match Check via Primary Key Search
+        exact_record = self.r.hgetall(f&quot;cache:{exact_hash}&quot;.encode(&quot;utf-8&quot;))
+        if exact_record:
+            try:
+                payload = json.loads(exact_record[b&quot;response_payload&quot;].decode(&quot;utf-8&quot;))
+                return payload, &quot;EXACT&quot;
+            except Exception as e:
+                logger.error(f&quot;Failed to decode exact match cache: {e}&quot;)
+
+        # 2. Tier 2: Vector Search via RediSearch HNSW Index
+        query_vector = self._get_embedding(query_text)
+        q = (
+            Query(f&quot;(@model:{model})=&gt;[KNN 1 @prompt_vector $BLOB AS score]&quot;)
+            .sort_by(&quot;score&quot;)
+            .return_fields(&quot;response_payload&quot;, &quot;score&quot;)
+            .dialect(2)
+        )
+        params = {&quot;BLOB&quot;: query_vector.tobytes()}
+
+        try:
+            results = self.r.ft(self.index_name).search(q, query_params=params)
+            if results and len(results.docs) &gt; 0:
+                top_doc = results.docs[0]
+                cosine_distance = float(top_doc.score)
+                # Redis HNSW Cosine distance: 0 = identical, 2 = opposite
+                if cosine_distance &lt;= self.distance_threshold:
+                    payload = json.loads(top_doc.response_payload)
+                    return payload, &quot;SEMANTIC&quot;
+        except Exception as e:
+            logger.error(f&quot;Vector search failed during cache lookup: {e}&quot;)
+
+        return None, &quot;MISS&quot;
+
+    def store(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        response_payload: Dict[str, Any],
+    ) -&gt; None:
+        &quot;&quot;&quot;Persists successful completion into both Exact and Vector indexes.&quot;&quot;&quot;
+        query_text = messages[-1].get(&quot;content&quot;, &quot;&quot;)
+        exact_hash = self._compute_exact_hash(model, messages)
+        query_vector = self._get_embedding(query_text)
+        key = f&quot;cache:{exact_hash}&quot;
+
+        mapping = {
+            &quot;exact_hash&quot;: exact_hash,
+            &quot;model&quot;: model,
+            &quot;created_at&quot;: int(time.time()),
+            &quot;response_payload&quot;: json.dumps(response_payload),
+            &quot;prompt_vector&quot;: query_vector.tobytes(),
+        }
+
+        pipe = self.r.pipeline()
+        pipe.hset(key, mapping=mapping)
+        pipe.expire(key, self.ttl_seconds)
+        pipe.execute()
+</code></pre>
+<hr />
+<h2>4. Tiered Rate Limiting &amp; Team Token Quota Management</h2>
+<p>Enforcing rate limits at the model API layer leads to catastrophic cascading failure under traffic spikes. The gateway uses an upstream Sliding Window Counter and Token Bucket strategy via Redis.</p>
+<h3>Team Hierarchy &amp; Quota Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Tier Level</th>
+<th style="text-align: left;">Application Profile</th>
+<th style="text-align: left;">Guaranteed RPM</th>
+<th style="text-align: left;">Maximum TPM</th>
+<th style="text-align: left;">Monthly Spend Cap (USD)</th>
+<th style="text-align: left;">Over-Budget Policy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Tier 1 (Core)</strong></td>
+<td style="text-align: left;">Real-time Customer Copilot, Payments API</td>
+<td style="text-align: left;">5,000</td>
+<td style="text-align: left;">1,000,000</td>
+<td style="text-align: left;">$25,000.00</td>
+<td style="text-align: left;">Failover to Azure Mirror, Alert PagerDuty</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 2 (Internal)</strong></td>
+<td style="text-align: left;">Internal BI, Slack Bots, Executive Search</td>
+<td style="text-align: left;">500</td>
+<td style="text-align: left;">150,000</td>
+<td style="text-align: left;">$3,500.00</td>
+<td style="text-align: left;">Degrade to <code>vllm-llama-3-1-70b</code> (Zero Cost)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 3 (Batch)</strong></td>
+<td style="text-align: left;">Nightly ETL, Synthetic Data, R&amp;D Labs</td>
+<td style="text-align: left;">100</td>
+<td style="text-align: left;">50,000</td>
+<td style="text-align: left;">$1,000.00</td>
+<td style="text-align: left;">HTTP 429 Throttle; Sleep/Retry Header</td>
+</tr>
+</tbody>
+</table>
+<h3>Virtual Key Database &amp; Ledger Initialization Script</h3>
+<p>Execute this Python script during tenant provisioning to register a team, instantiate their quotas, and issue a cryptographic, trackable gateway virtual key.</p>
+<pre><code class="language-python">import uuid
+import psycopg2
+import redis
+import requests
+
+def provision_enterprise_tenant(
+    team_name: str,
+    tier_level: str,
+    monthly_budget_usd: float,
+    tpm_limit: int,
+    rpm_limit: int,
+    litellm_proxy_admin_url: str = &quot;http://localhost:4000&quot;,
+    master_key: str = &quot;sk-enterprise-admin-master-key-must-be-changed&quot;,
+) -&gt; str:
+    &quot;&quot;&quot;
+    Provisions a virtual API key configured with strict token limits and spend trackers.
+    &quot;&quot;&quot;
+    endpoint = f&quot;{litellm_proxy_admin_url}/key/generate&quot;
+    headers = {
+        &quot;Authorization&quot;: f&quot;Bearer {master_key}&quot;,
+        &quot;Content-Type&quot;: &quot;application/json&quot;,
+    }
+
+    payload = {
+        &quot;key_alias&quot;: f&quot;{team_name}_{tier_level.lower()}&quot;,
+        &quot;duration&quot;: &quot;720h&quot;,  # 30-day lease
+        &quot;max_budget&quot;: monthly_budget_usd,
+        &quot;budget_duration&quot;: &quot;30d&quot;,
+        &quot;tpm_limit&quot;: tpm_limit,
+        &quot;rpm_limit&quot;: rpm_limit,
+        &quot;metadata&quot;: {
+            &quot;team&quot;: team_name,
+            &quot;tier&quot;: tier_level,
+            &quot;cost_center&quot;: f&quot;CC-{uuid.uuid4().hex[:6].upper()}&quot;,
+            &quot;enforce_degrade&quot;: tier_level == &quot;TIER_2&quot;,
+        },
+    }
+
+    response = requests.post(endpoint, json=payload, headers=headers)
+    if response.status_code != 200:
+        raise RuntimeError(f&quot;Tenant provisioning failed: {response.text}&quot;)
+
+    data = response.json()
+    virtual_key = data[&quot;key&quot;]
+    print(f&quot;Provisioned key for {team_name} [{tier_level}]: {virtual_key}&quot;)
+    return virtual_key
+
+if __name__ == &quot;__main__&quot;:
+    # Example execution provisioning standard teams
+    provision_enterprise_tenant(&quot;CheckoutEngine&quot;, &quot;TIER_1&quot;, 25000.0, 1000000, 5000)
+    provision_enterprise_tenant(&quot;DataAnalyticsBI&quot;, &quot;TIER_2&quot;, 3500.0, 150000, 500)
+    provision_enterprise_tenant(&quot;ExperimentalLabs&quot;, &quot;TIER_3&quot;, 1000.0, 50000, 100)
+</code></pre>
+<hr />
+<h2>5. Latency-Budget SLA Optimization &amp; Fallback Routing Matrices</h2>
+<p>When customer-facing endpoints have strict latency targets (e.g., SLAs where P95 must be under $1,200\text{ ms}$), queries cannot wait for Anthropic's multi-step timeouts before attempting a fallback. </p>
+<p>The SLA Router continuously computes remaining latency capacity using the formula:</p>
+<p>$$\text{Budget}<em _text_Allocated>{\text{Remaining}} = \text{SLA}</em>)$$}} - (\Delta T_{\text{Ingress}} + \Delta T_{\text{SemanticCache}</p>
+<p>If $\text{Budget}_{\text{Remaining}} &lt; 800\text{ ms}$, the gateway dynamically routes around slow, high-tier reasoning engines (e.g., Claude 3.5 Sonnet cold start) directly to ultra-fast local engines or low-parameter variants.</p>
+<h3>Production Incident Routing Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Trigger Condition</th>
+<th style="text-align: left;">Primary Status</th>
+<th style="text-align: left;">Instant Action / Next Route</th>
+<th style="text-align: left;">Cooldown Period</th>
+<th style="text-align: left;">Automated Alert Severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>HTTP 429 (Rate Limit)</strong></td>
+<td style="text-align: left;">Claude-Direct</td>
+<td style="text-align: left;">Fallback to Bedrock Claude 3.5 Sonnet</td>
+<td style="text-align: left;">60 seconds</td>
+<td style="text-align: left;">P3 (Info - Auto Remediated)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>HTTP 500 / 503</strong></td>
+<td style="text-align: left;">Any Provider</td>
+<td style="text-align: left;">Fallback to Azure OpenAI GPT-4o Mirror</td>
+<td style="text-align: left;">120 seconds</td>
+<td style="text-align: left;">P2 (Degraded Performance)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>P95 Latency &gt; 2,000ms</strong></td>
+<td style="text-align: left;">Claude-Direct</td>
+<td style="text-align: left;">Switch model alias to Azure GPT-4o</td>
+<td style="text-align: left;">300 seconds</td>
+<td style="text-align: left;">P2 (SLA Degradation)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Provider Auth Failure</strong></td>
+<td style="text-align: left;">Bedrock</td>
+<td style="text-align: left;">Quarantine Bedrock, route to Direct Anthropic</td>
+<td style="text-align: left;">Indefinite</td>
+<td style="text-align: left;">P1 (Urgent Secret Invalidation)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Monthly Budget Reached</strong></td>
+<td style="text-align: left;">Tier 2 Tenant</td>
+<td style="text-align: left;">Force route rewrite to <code>vllm-llama-3-1-70b</code></td>
+<td style="text-align: left;">Billing Cycle</td>
+<td style="text-align: left;">P4 (Accounting Advisory)</td>
+</tr>
+</tbody>
+</table>
+<h3>Dynamic Latency Watcher &amp; Model Decider</h3>
+<p>The following middleware interceptor determines whether an upstream call may proceed to the requested model group, or if it must be downgraded due to an exhausted latency budget.</p>
+<pre><code class="language-python">import time
+from typing import Dict, Any
+
+class LatencyBudgetExceeded(Exception):
+    &quot;&quot;&quot;Raised when the downstream SLA budget cannot accommodate the primary target.&quot;&quot;&quot;
+    pass
+
+class LatencyBudgetOptimizer:
+    def __init__(self, target_sla_ms: float = 1200.0):
+        self.target_sla_ms = target_sla_ms
+
+    def evaluate_route(
+        self,
+        request_start_timestamp: float,
+        requested_model: str,
+        current_p95_latencies: Dict[str, float],
+    ) -&gt; str:
+        &quot;&quot;&quot;
+        Determines the viable model target given the remaining execution window.
+        &quot;&quot;&quot;
+        now = time.time()
+        elapsed_ms = (now - request_start_timestamp) * 1000.0
+        remaining_budget_ms = self.target_sla_ms - elapsed_ms
+
+        primary_expected_p95 = current_p95_latencies.get(requested_model, 1500.0)
+
+        # Sufficient latency budget remains
+        if remaining_budget_ms &gt;= primary_expected_p95:
+            return requested_model
+
+        # Budget is constrained, evaluate fast fallbacks
+        logger.warning(
+            f&quot;Latency budget breached! Remaining: {remaining_budget_ms:.1f}ms, &quot;
+            f&quot;Expected {requested_model}: {primary_expected_p95:.1f}ms. Executing SLA Divert.&quot;
+        )
+
+        if remaining_budget_ms &gt; 450.0:
+            # Medium-tier fallback (Azure GPT-4o-Mini)
+            return &quot;enterprise-fast&quot;
+
+        # Ultra-low latency emergency sovereignty tier (vLLM on NVMe/Infiniband)
+        return &quot;enterprise-sovereign&quot;
+</code></pre>
+<hr />
+<h2>6. Production Deployment &amp; Verification Playbook</h2>
+<h3>Infrastructure Deployment: <code>docker-compose.yml</code></h3>
+<p>This manifest defines the multi-container stack: the LiteLLM Proxy core engine, Redis Stack with persistent vector storage, and Prometheus for monitoring.</p>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  redis-stack:
+    image: redis/redis-stack-server:7.2.0-v9
+    container_name: enterprise-llm-redis
+    restart: always
+    environment:
+      - REDIS_ARGS=--requirepass redis_secure_password --save 60 1
+    ports:
+      - &quot;6379:6379&quot;
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;redis-cli&quot;, &quot;-a&quot;, &quot;redis_secure_password&quot;, &quot;ping&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  litellm-proxy:
+    image: ghcr.io/berriai/litellm:main-v1.50.0
+    container_name: enterprise-llm-gateway
+    restart: always
+    depends_on:
+      redis-stack:
+        condition: service_healthy
+    ports:
+      - &quot;4000:4000&quot;
+    environment:
+      - DATABASE_URL=postgresql://postgres:production_db_password@postgres.internal:5432/litellm_proxy
+      - REDIS_HOST=redis-stack
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=redis_secure_password
+      - ANTHROPIC_API_KEY=sk-ant-prod-live-example-key-value
+      - AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+      - AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+      - OPENAI_API_KEY=sk-proj-live-openai-key-value
+      - AZURE_OPENAI_KEY=live-azure-key-value
+      - AZURE_SECONDARY_KEY=live-secondary-key-value
+      - MASTER_KEY=sk-enterprise-admin-master-key-must-be-changed
+    volumes:
+      - ./config.yaml:/etc/litellm/config.yaml
+    command: [&quot;--config&quot;, &quot;/etc/litellm/config.yaml&quot;, &quot;--port&quot;, &quot;4000&quot;, &quot;--num_workers&quot;, &quot;8&quot;]
+
+volumes:
+  redis_data:
+    driver: local
+</code></pre>
+<h3>Verification and Operational Test Suite</h3>
+<p>Run these validation commands from a bastion or operator node to verify routing, semantic caching, rate limiting, and failover behavior.</p>
+<h4>1. Initial Request (Cold Miss, High Upstream Inference Latency)</h4>
+<p>```bash
+curl -i -X POST http://localhost:4000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-enterprise-admin-master-key-must-be-changed" \
+  -d '{
+    "model": "enterprise-reasoning",
+    "messages": [
+      {"role": "system", "content": "You are an enterprise support architect."},
+      {"role": "user", "content": "How do we rotate an expired TLS cert</p>
+</body>
+</html>

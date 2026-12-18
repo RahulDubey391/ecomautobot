@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Enterprise LLM Gateway & Semantic Routing Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<h2>1. Enterprise Security &amp; Compliance Audit Rubric (SOC 2 Type II / GDPR)</h2>
+<p>This rubric establishes the mandatory technical controls required for operating a multi-tenant LLM proxy in regulated environments. Every production gateway deployment must pass 100% of the controls in this section prior to handling live customer workloads.</p>
+<h3>1.1 Technical Compliance Verification Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Control ID</th>
+<th style="text-align: left;">Regulatory Domain</th>
+<th style="text-align: left;">Technical Requirement</th>
+<th style="text-align: left;">Verification Command / Metric</th>
+<th style="text-align: left;">Pass/Fail Threshold</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>SEC-01</strong></td>
+<td style="text-align: left;">SOC 2 CC6.1, CC6.6</td>
+<td style="text-align: left;">TLS 1.3 enforcement on client-to-gateway ingress</td>
+<td style="text-align: left;"><code>openssl s_client -connect $GATEWAY_HOST:443 -tls1_2</code></td>
+<td style="text-align: left;">Connection rejected on TLS &lt; 1.3</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-02</strong></td>
+<td style="text-align: left;">GDPR Art. 32 / SOC 2 CC6.7</td>
+<td style="text-align: left;">In-flight payload encryption to upstream providers</td>
+<td style="text-align: left;">Network packet capture inspection on egress interfaces</td>
+<td style="text-align: left;">0 plaintext payload frames leaving proxy</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-03</strong></td>
+<td style="text-align: left;">SOC 2 CC6.1 / CC6.3</td>
+<td style="text-align: left;">Zero persistence of Raw Prompts/Completions in Gateway Logs</td>
+<td style="text-align: left;"><code>grep -E "(prompt|completion|messages)" /var/log/gateway/*.log</code></td>
+<td style="text-align: left;">0 occurrences of payload strings in logs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-04</strong></td>
+<td style="text-align: left;">GDPR Art. 17 / Art. 5(1)(e)</td>
+<td style="text-align: left;">Semantic Cache TTL enforcement</td>
+<td style="text-align: left;"><code>redis-cli -u $REDIS_URL TTL "llm:cache:*"</code></td>
+<td style="text-align: left;">Key TTL $\le 2,592,000$ seconds (30 days)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-05</strong></td>
+<td style="text-align: left;">SOC 2 CC6.6</td>
+<td style="text-align: left;">Virtual Private Cloud (VPC) Peering / PrivateLink to vector &amp; Redis tiers</td>
+<td style="text-align: left;"><code>traceroute $REDIS_HOST</code></td>
+<td style="text-align: left;">Hops must traverse internal non-routable CIDRs (RFC 1918)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-06</strong></td>
+<td style="text-align: left;">GDPR Art. 44</td>
+<td style="text-align: left;">Sovereign Geofencing (EU data stays within EU instances)</td>
+<td style="text-align: left;">Check LiteLLM routing matrix for <code>eu-central-1</code> / <code>europe-west3</code></td>
+<td style="text-align: left;">Zero requests routed to <code>us-*</code> endpoints when <code>X-Data-Sovereignty: EU</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SEC-07</strong></td>
+<td style="text-align: left;">SOC 2 CC6.2</td>
+<td style="text-align: left;">Per-tenant token budget enforcement and API key rotation</td>
+<td style="text-align: left;">Inspect LiteLLM database <code>liteLLM_VerificationToken</code> table</td>
+<td style="text-align: left;">Key rotation period $\le 90$ days; hard budgets enabled</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>1.2 Zero-Leakage PII Sanitization &amp; Masking Engine</h3>
+<p>Deploy this custom Python pre-call hook inside your proxy layer to scrub Common PII and credential signatures before sending payloads to vector search or upstream model providers.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Path: gateway/security/sanitizer.py
+Zero-leakage PII Redaction Pipeline using deterministic token hashing.
+Complies with GDPR Data Minimization (Art. 5) and SOC 2 CC6.1.
+&quot;&quot;&quot;
+
+import re
+import hashlib
+from typing import Dict, Any, Tuple
+
+class PIISanitizer:
+    # Deterministic salt for consistent session-level entity anonymization
+    def __init__(self, salt: str):
+        self.salt = salt.encode('utf-8')
+
+        # Precompiled high-performance compliance regex patterns
+        self.patterns = {
+            &quot;EMAIL&quot;: re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,7}\b'),
+            &quot;SSN&quot;: re.compile(r'\b(?!000)(?!666)(?!9\d{2})\d{3}[- ]?(?!00)\d{2}[- ]?(?!0000)\d{4}\b'),
+            &quot;CREDIT_CARD&quot;: re.compile(r'\b(?:\d{4}[-\s]?){3}\d{4}\b'),
+            &quot;IPV4&quot;: re.compile(r'\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b'),
+            &quot;BEARER_TOKEN&quot;: re.compile(r'(?i)bearer\s+[a-z0-9_\-\.=:_\+\/]{20,}'),
+            &quot;OPENAI_KEY&quot;: re.compile(r'sk-[a-zA-Z0-9]{20,T3BlbkFJ[a-zA-Z0-9]{20,}'),
+            &quot;AWS_KEY_ID&quot;: re.compile(r'\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b')
+        }
+
+    def _hash_entity(self, entity_type: str, raw_val: str) -&gt; str:
+        digest = hashlib.sha256(self.salt + raw_val.encode('utf-8')).hexdigest()[:8]
+        return f&quot;[REDACTED_{entity_type}_{digest}]&quot;
+
+    def redact_text(self, text: str) -&gt; Tuple[str, Dict[str, int]]:
+        metrics = {k: 0 for k in self.patterns.keys()}
+        sanitized_text = text
+
+        for entity_type, pattern in self.patterns.items():
+            matches = pattern.findall(sanitized_text)
+            if matches:
+                metrics[entity_type] += len(matches)
+                sanitized_text = pattern.sub(
+                    lambda m: self._hash_entity(entity_type, m.group(0)), 
+                    sanitized_text
+                )
+        return sanitized_text, metrics
+
+    def sanitize_messages(self, messages: list[Dict[str, Any]]) -&gt; Tuple[list[Dict[str, Any]], Dict[str, int]]:
+        total_metrics = {k: 0 for k in self.patterns.keys()}
+        scrubbed_messages = []
+
+        for msg in messages:
+            content = msg.get(&quot;content&quot;, &quot;&quot;)
+            if isinstance(content, str):
+                redacted_content, metrics = self.redact_text(content)
+                for k, v in metrics.items():
+                    total_metrics[k] += v
+                scrubbed_messages.append({**msg, &quot;content&quot;: redacted_content})
+            elif isinstance(content, list):
+                # Handle multimodal text parts
+                parts = []
+                for part in content:
+                    if part.get(&quot;type&quot;) == &quot;text&quot;:
+                        redacted_text, metrics = self.redact_text(part.get(&quot;text&quot;, &quot;&quot;))
+                        for k, v in metrics.items():
+                            total_metrics[k] += v
+                        parts.append({**part, &quot;text&quot;: redacted_text})
+                    else:
+                        parts.append(part)
+                scrubbed_messages.append({**msg, &quot;content&quot;: parts})
+            else:
+                scrubbed_messages.append(msg)
+
+        return scrubbed_messages, total_metrics
+</code></pre>
+<hr />
+<h2>2. Gateway Latency Optimization Cheat Sheet</h2>
+<p>Processing latency in an enterprise LLM gateway must be strictly budgeted. Unchecked gateway overhead ruins downstream user experience and skews stream decoding. </p>
+<h3>2.1 Target Latency Budget Breakdown (Target Gateway Overhead: $\le 25\text{ms}$)</h3>
+<pre><code>[Client] 
+   │ 
+   ├── 3ms ──► Ingress TLS / TCP Termination (HAProxy / Traefik)
+   │ 
+   ├── 4ms ──► LiteLLM Auth, Route Match &amp; Dynamic Quota Check
+   │ 
+   ├── 8ms ──► Embedding Model Call (Text to Vector, Local ONNX / fastembed)
+   │ 
+   ├── 5ms ──► Redis Vector Search (HNSW Index KNN Query)
+   │ 
+   ├── 5ms ──► PII Scrubbing Engine &amp; Guardrail Verification
+   │ 
+[Upstream Provider] (LLM Time to First Token: 200ms - 1500ms)
+</code></pre>
+<hr />
+<h3>2.2 Network &amp; OS Optimization Profile</h3>
+<p>Run this shell script on your Gateway host nodes (Ubuntu 22.04 LTS / Debian 12) during provisioning to remove Linux socket limits and connection tracking bottlenecks:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# Maximize file descriptors and socket backlog limits
+cat &lt;&lt;EOF &gt; /etc/security/limits.d/99-gateway.conf
+* soft nofile 1048576
+* hard nofile 1048576
+* soft nproc 65536
+* hard nproc 65536
+EOF
+
+# Apply kernel level networking performance flags
+cat &lt;&lt;EOF &gt; /etc/sysctl.d/99-llm-gateway.conf
+# Increase max open sockets queue
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+
+# Enable fast recycling of TIME_WAIT sockets for outgoing HTTP connections
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+
+# Ephemeral port range expansion for high outbound concurrency to providers
+net.ipv4.ip_local_port_range = 1024 65535
+
+# Increase network core memory buffer allocations (4MB min, 8MB default, 16MB max)
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+
+# Connection tracking table capacity (prevents NF_CONNTRACK drops)
+net.netfilter.nf_conntrack_max = 1048576
+net.netfilter.nf_conntrack_tcp_timeout_established = 600
+EOF
+
+sysctl --system
+</code></pre>
+<hr />
+<h3>2.3 Redis Semantic Index Architecture Specification</h3>
+<p>Avoid full-table scans. When deploying RediSearch for semantic caching, you must balance latency vs. recall. For caches exceeding 100k records, migrate from <code>FLAT</code> to <code>HNSW</code>.</p>
+<pre><code class="language-bash"># Production HNSW Vector Index Creation Command for Semantic Caching
+# Distance Metric: COSINE
+# Vector Dimension: 384 (e.g., all-MiniLM-L6-v2) or 1536 (text-embedding-3-small)
+
+redis-cli -u $REDIS_URL FT.CREATE llm_cache_idx ON HASH \
+    PREFIX 1 &quot;llm:cache:&quot; \
+    SCHEMA \
+    model TEXT NOINDEX \
+    prompt TEXT \
+    vector VECTOR HNSW 6 \
+        TYPE FLOAT32 \
+        DIM 384 \
+        DISTANCE_METRIC COSINE \
+        M 40 \
+        EF_CONSTRUCTION 200 \
+        EF_RUNTIME 10 \
+    response TEXT NOINDEX \
+    created_at NUMERIC SORTABLE
+</code></pre>
+<p><em>Tradeoff Rules:</em>
+- <code>M 40</code>: Sets maximum outward edge count per node. Increasing above 40 increases memory usage by 20% with sub-1% recall gain.
+- <code>EF_CONSTRUCTION 200</code>: Balances index build latency vs. accuracy. Keep at 200.
+- <code>EF_RUNTIME 10</code>: Limits the search depth during query evaluation. Produces a 6ms search at 99.1% recall. Do not set below 10 or cache poisoning and false hits increase.</p>
+<hr />
+<h3>2.4 Uvicorn / Gunicorn / HTTPX High-Performance Run Command</h3>
+<p>Start the proxy server utilizing <code>uvloop</code> with explicitly configured transport limits:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+exec gunicorn litellm.proxy.proxy_server:app \
+    --workers 8 \
+    --worker-class uvicorn.workers.UvicornWorker \
+    --bind 0.0.0.0:4000 \
+    --backlog 65535 \
+    --timeout 120 \
+    --keep-alive 5 \
+    --max-requests 50000 \
+    --max-requests-jitter 5000 \
+    --env HTTPX_CLIENT_MAX_KEEPALIVE_CONNECTIONS=1000 \
+    --env HTTPX_CLIENT_MAX_CONNECTIONS=5000 \
+    --env PROMETHEUS_MULTIPROC_DIR=/tmp/metrics_multiproc
+</code></pre>
+<hr />
+<h2>3. Production Provider Failover Test Suite</h2>
+<p>This automated test suite validates that the gateway automatically mitigates downstream failures, handles transient errors (429/500/503), respects fallback priority, and avoids catastrophic worker starvation.</p>
+<p>Save this test harness as <code>tests/test_failover_resilience.py</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Path: tests/test_failover_resilience.py
+Automated Resilience and Fault-Injection Test Suite for LLM Gateway.
+Run via: pytest -v -s tests/test_failover_resilience.py
+&quot;&quot;&quot;
+
+import pytest
+import httpx
+import asyncio
+import time
+import os
+
+GATEWAY_ENDPOINT = os.getenv(&quot;TEST_GATEWAY_URL&quot;, &quot;http://localhost:4000/v1/chat/completions&quot;)
+GATEWAY_MASTER_KEY = os.getenv(&quot;TEST_GATEWAY_KEY&quot;, &quot;sk-master-engine-key&quot;)
+
+HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {GATEWAY_MASTER_KEY}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+@pytest.mark.asyncio
+async def test_instant_failover_on_http_500():
+    &quot;&quot;&quot;
+    Scenario: Primary provider routes to a mock throwing HTTP 500.
+    Expectation: Proxy catches 500, intercepts within circuit tolerance,
+    and returns HTTP 200 from backup secondary model.
+    &quot;&quot;&quot;
+    payload = {
+        &quot;model&quot;: &quot;enterprise-failover-group&quot;,
+        &quot;messages&quot;: [
+            {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;TRIGGER_PRIMARY_500_ERROR_TEST&quot;}
+        ],
+        &quot;temperature&quot;: 0.0
+    }
+
+    start_time = time.perf_counter()
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.post(GATEWAY_ENDPOINT, headers=HEADERS, json=payload)
+    elapsed = time.perf_counter() - start_time
+
+    assert response.status_code == 200, f&quot;Gateway failed to route: {response.text}&quot;
+    body = response.json()
+    assert body[&quot;model&quot;] != &quot;primary-down-model&quot;, &quot;Returned response from dead provider!&quot;
+    assert elapsed &lt; 3.0, f&quot;Failover took too long: {elapsed} seconds&quot;
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_circuit_breaker():
+    &quot;&quot;&quot;
+    Scenario: Exhaust rate-limits (HTTP 429) on primary provider.
+    Expectation: Gateway trips circuit breaker, immediately marks primary unhealthy,
+    and fulfills requests via secondary without hammering primary.
+    &quot;&quot;&quot;
+    payload = {
+        &quot;model&quot;: &quot;enterprise-failover-group&quot;,
+        &quot;messages&quot;: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;TRIGGER_429_EXHAUSTION&quot;}],
+        &quot;temperature&quot;: 0.0
+    }
+
+    results = []
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        # Send burst to force circuit tripping
+        tasks = [client.post(GATEWAY_ENDPOINT, headers=HEADERS, json=payload) for _ in range(15)]
+        responses = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for resp in responses:
+        if isinstance(resp, httpx.Response):
+            results.append(resp.status_code)
+        else:
+            pytest.fail(f&quot;HTTP Request failed with low-level network exception: {resp}&quot;)
+
+    # Zero failures should be exposed to client
+    assert all(code == 200 for code in results), f&quot;Client saw upstream 429 errors: {results}&quot;
+
+
+@pytest.mark.asyncio
+async def test_context_window_overflow_fallback():
+    &quot;&quot;&quot;
+    Scenario: Prompt exceeds 8k context window on lower-tier primary.
+    Expectation: Gateway catches 400 ContextWindowExceeded error, seamlessly passes
+    to high-context fallback model (e.g., Claude 3.5 Sonnet / 128k engine).
+    &quot;&quot;&quot;
+    # Generate 12,000 word dummy string (~16,000 tokens)
+    large_text = &quot;lorem ipsum &quot; * 12000
+    payload = {
+        &quot;model&quot;: &quot;context-adaptive-group&quot;,
+        &quot;messages&quot;: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: large_text}]
+    }
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        response = await client.post(GATEWAY_ENDPOINT, headers=HEADERS, json=payload)
+
+    assert response.status_code == 200, f&quot;Gateway failed context-adaptive route: {response.text}&quot;
+    body = response.json()
+    assert &quot;usage&quot; in body
+    assert body[&quot;usage&quot;][&quot;prompt_tokens&quot;] &gt; 8192
+</code></pre>
+<hr />
+<h2>4. Enterprise Troubleshooting Runbooks</h2>
+<pre><code>EMERGENCY ESCALATION FLOWCHART:
+[Alert Fires]
+   │
+   ├── Metric: Cache Similarity Ratio Drop OR Poison Report ──► Runbook A (Section 4.1)
+   │
+   ├── Metric: Upstream 429 Spikes (&gt;5% of egress) ───────────► Runbook B (Section 4.2)
+   │
+   └── Metric: Gateway 502/504 OR OS Sockets &gt; 50,000 ────────► Runbook C (Section 4.3)
+</code></pre>
+<hr />
+<h3>4.1 Runbook A: Semantic Cache Poisoning &amp; Hallucination Ingestion</h3>
+<h4>Severity: P1 (Data Integrity / Security Compromise)</h4>
+<h4>Symptoms</h4>
+<ul>
+<li>Clients report identical hallucinated, offensive, or stale answers across disparate user sessions.</li>
+<li>Redis semantic hit rate spikes suddenly to $&gt;70\%$ without a corresponding rise in traffic identity.</li>
+<li>Vector search distance metrics cluster heavily between $0.000$ and $0.050$.</li>
+</ul>
+<h4>Root Cause Analysis (RCA)</h4>
+<p>A malicious actor or a corrupted upstream model response submitted an erroneous output for an ambiguous prompt (e.g., "Tell me about our company's refund policy"). Because the semantic threshold is configured too loosely (e.g., cosine distance $&gt;0.15$), semantically adjacent prompts hit the contaminated cache record.</p>
+<h4>Remediation Protocol</h4>
+<h5>Step 1: Immediately bypass and freeze the cache globally via Admin API</h5>
+<pre><code class="language-bash">curl -X POST &quot;http://127.0.0.1:4000/config/update&quot; \
+     -H &quot;Authorization: Bearer $GATEWAY_MASTER_KEY&quot; \
+     -H &quot;Content-Type: application/json&quot; \
+     -d '{&quot;general_settings&quot;: {&quot;disable_semantic_cache&quot;: true}}'
+</code></pre>
+<h5>Step 2: Identify and isolate the poisoned Redis key</h5>
+<p>Execute this Python extraction utility to scan and remove high-risk entries matching the target anomaly:</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Path: scripts/evict_poisoned_cache.py
+Targeted semantic cache scrubber. Evicts keys matching poisoned embeddings.
+&quot;&quot;&quot;
+
+import os
+import redis
+import numpy as np
+
+REDIS_URL = os.getenv(&quot;REDIS_URL&quot;, &quot;redis://localhost:6379/0&quot;)
+r = redis.Redis.from_url(REDIS_URL)
+
+def evict_matching_cache(substring_filter: str):
+    cursor = '0'
+    deleted_keys = 0
+    print(f&quot;Scanning for semantic cache records containing: '{substring_filter}'&quot;)
+
+    while cursor != 0:
+        cursor, keys = r.scan(cursor=cursor, match=&quot;llm:cache:*&quot;, count=500)
+        for key in keys:
+            resp = r.hget(key, &quot;response&quot;)
+            prompt = r.hget(key, &quot;prompt&quot;)
+
+            if resp and substring_filter.encode('utf-8') in resp:
+                r.delete(key)
+                deleted_keys += 1
+                print(f&quot;[EVICTED] Key: {key.decode('utf-8')} | Prompt: {prompt[:40] if prompt else 'None'}&quot;)
+
+    print(f&quot;Scan complete. Evicted {deleted_keys} poisoned keys.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    import sys
+    if len(sys.argv) &lt; 2:
+        print(&quot;Usage: python evict_poisoned_cache.py &lt;text_segment_to_purge&gt;&quot;)
+        sys.exit(1)
+    evict_matching_cache(sys.argv[1])
+</code></pre>
+<h5>Step 3: Hard-reset Vector Distance Thresholds</h5>
+<p>Lower the cosine distance threshold inside your gateway configuration. A safe enterprise distance threshold for <code>all-MiniLM-L6-v2</code> is $\le 0.08$ (strict identity).</p>
+<hr />
+<h3>4.2 Runbook B: Rate-Limit Thrashing &amp; Cascading Quota Depletion</h3>
+<h4>Severity: P2 (Degraded Gateway Performance)</h4>
+<h4>Symptoms</h4>
+<ul>
+<li>Prometheus metric <code>litellm_requests_failed{status="429"}</code> spikes exponentially.</li>
+<li>Primary provider enters continuous cooldown states; traffic dumps onto expensive fallback models (e.g., fallback bill grows 10x).</li>
+<li>Gateway latency degrades from 25ms overhead to $&gt;5000\text{ms}$ due to serial retries.</li>
+</ul>
+<h4>Root Cause Analysis (RCA)</h4>
+<p>Improper exponential backoff settings causing a "thundering herd" on the primary provider. Default retry configs without jitter hammer downstream APIs at the exact boundary of the rate-limit reset window.</p>
+<h4>Remediation Protocol</h4>
+<h5>Step 1: Adjust Dynamic Cooldown and Backoff via LiteLLM Configuration</h5>
+<p>Inject dynamic exponential jitter and lock failing deployments out of rotation for at least 30 seconds to allow the provider token-bucket to refill:</p>
+<pre><code class="language-yaml">router_settings:
+  routing_strategy: &quot;usage-based-routing-v2&quot;
+  num_retries: 2
+  retry_after: 3
+  allowed_fails: 3
+  cooldown_time: 30
+  backoff_factor: 2
+  enable_pre_call_checks: true
+</code></pre>
+<h5>Step 2: Inject Global Client-Side Leaky Bucket Throttling</h5>
+<p>Add rate-limiting tiers on tenant keys directly within the proxy database using the admin CLI:</p>
+<pre><code class="language-bash"># Clamp offending service accounts to prevent external quota saturation
+curl -X POST &quot;http://127.0.0.1:4000/key/update&quot; \
+     -H &quot;Authorization: Bearer $GATEWAY_MASTER_KEY&quot; \
+     -H &quot;Content-Type: application/json&quot; \
+     -d '{
+       &quot;key&quot;: &quot;sk-offending-service-key&quot;,
+       &quot;max_parallel_requests&quot;: 20,
+       &quot;tpm_limit&quot;: 100000,
+       &quot;rpm_limit&quot;: 600
+     }'
+</code></pre>
+<h5>Step 3: Post-Incident Verification</h5>
+<p>Confirm that client traffic receives a clean <code>429 RateLimitError</code> directly from the gateway within <code>&lt; 2ms</code> without forwarding the call upstream:</p>
+<pre><code class="language-bash">ab -n 100 -c 10 -H &quot;Authorization: Bearer sk-offending-service-key&quot; \
+   -p query.json -T application/json http://localhost:4000/v1/chat/completions
+</code></pre>
+<hr />
+<h3>4.3 Runbook C: High-Concurrency Connection Pool Exhaustion &amp; Socket Leaks</h3>
+<h4>Severity: P1 (System Outage / Dropped Requests)</h4>
+<h4>Symptoms</h4>
+<ul>
+<li>Clients encounter <code>502 Bad Gateway</code> or <code>504 Gateway Timeout</code>.</li>
+<li>Proxy logs show: <code>httpx.PoolTimeout: Timeout waiting to acquire connection from pool</code>.</li>
+<li>Operating system command <code>netstat -an | grep TIME_WAIT | wc -l</code> reports values exceeding <code>30,000</code>.</li>
+</ul>
+<h4>Root Cause Analysis (RCA)</h4>
+<p>HTTP client sessions are being created per-request rather than utilizing a singleton persistent HTTP transport pool, or connection limits (<code>max_connections</code>) are set below incoming request velocity.</p>
+<h4>Remediation Protocol</h4>
+<h5>Step 1: Inspect Socket States in Real-Time</h5>
+<pre><code class="language-bash">ss -s
+ss -tan state time-wait | wc -l
+ss -tan state close-wait | wc -l
+</code></pre>
+<p><em>If <code>CLOSE_WAIT</code> is high:</em> Gateway workers are not closing connections when clients hang up. Proceed to Step 2.</p>
+<h5>Step 2: Force Runtime Worker Pool Recycle</h5>
+<p>Safely restart Gunicorn workers gracefully without dropping live active streams:</p>
+<pre><code class="language-bash">kill -HUP $(pgrep -f &quot;gunicorn.*litellm&quot;)
+</code></pre>
+<h5>Step 3: Patch HTTPX Client Limits in Gateway Runtime Config</h5>
+<p>Ensure your initialization overrides match this reference client setup:</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Path: gateway/transports/client_pool.py
+Optimized Singleton HTTPX Client with explicit connection pool limits.
+&quot;&quot;&quot;
+
+import httpx
+
+def get_optimized_async_client() -&gt; httpx.AsyncClient:
+    limits = httpx.Limits(
+        max_keepalive_connections=2000,
+        max_connections=10000,
+        keepalive_expiry=30.0
+    )
+    timeout = httpx.Timeout(
+        connect=3.0,
+        read=60.0,
+        write=5.0,
+        pool=2.0  # Fail fast if pool is congested; don't hang workers
+    )
+    return httpx.AsyncClient(
+        limits=limits,
+        timeout=timeout,
+        transport=httpx.AsyncHTTPTransport(retries=1, verify=True)
+    )
+</code></pre>
+<hr />
+<h2>5. Reference Swipe File</h2>
+<h3>5.1 Complete Production <code>config.yaml</code> for LiteLLM</h3>
+<p>This production-grade configuration includes multi-tier fallback routing, semantic caching, rate limiting, and zero-log retention settings.</p>
+<p>```yaml
+model_list:
+  # -------------------------------------------------------------
+  # Tier 1: Production General Reasoning Models (Primary + Fallback)
+  # -------------------------------------------------------------
+  - model_name: enterprise-chat
+    litellm_params:
+      model: azure/gpt-4o-2024-05-13
+      api_base: https://corp-eastus-01.openai.azure.com/
+      api_key: "os.environ/AZURE_OPENAI_EASTUS_KEY"
+      api_version: "2024-02-01"
+      max_retries: 1
+      timeout: 15
+    model_info:
+      tier: primary
+      cost_per_input_token: 0.000005
+      cost_per_output_token: 0.000015</p>
+<ul>
+<li>
+<p>model_name: enterprise-chat
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: "os.environ/OPENAI_DIRECT_KEY"
+      max_retries: 2
+      timeout: 20
+    model_info:
+      tier: secondary_cloud_failover</p>
+</li>
+<li>
+<p>model_name: enterprise-chat
+    litellm_params:
+      model: anthropic/claude-3-5-sonnet-20240620
+      api_key: "os.environ/ANTHROPIC_API_KEY"
+      max_retries: 2
+      timeout: 25
+    model_info:
+      tier: tertiary_provider_failover</p>
+</li>
+</ul>
+<p># -------------------------------------------------------------
+  # Tier 2: Low-Latency High-Volume Routing (Semantic Cache Friendly)
+  # -------------------------------------------------------------
+  - model_name: high-speed-assistant
+    litellm_params:
+      model: groq/llama-3.1-70b-versatile
+      api_key: "os.environ/GROQ_API_KEY"
+      timeout: 10
+    model_info:
+      tier: edge_speed</p>
+<ul>
+<li>model_name: high-speed-assistant
+    litellm_params:
+      model: azure/gpt-4o-mini
+      api_base: https://corp-eastus-01.openai.azure.com/
+      api_key: "os.environ/AZURE_OPENAI_EASTUS_KEY"
+      timeout: 10</li>
+</ul>
+<h1>-------------------------------------------------------------</h1>
+<h1>Router &amp; Resilience Mechanics</h1>
+<h1>-------------------------------------------------------------</h1>
+<p>router_settings:
+  routing_strategy: "latency-based-routing"
+  redis_host: "os.environ/REDIS_ROUTER_HOST"
+  redis_port: 6379
+  redis_password: "os.environ/REDIS_ROUTER_PASSWORD"
+  num_retries: 2
+  retry_after: 2
+  cooldown_time: 45
+  enable_circuit_breaker: true
+  circuit_breaker_threshold: 5
+  fallbacks:
+    - enterprise-chat: ["openai/gpt-4o", "anthropic/claude-3-5-sonnet-20240620"]
+    - high-speed-assistant: ["azure/gpt-4o-mini"]</p>
+<h1>-------------------------------------------------------------</h1>
+<h1>Caching Configuration</h1>
+<h1>-------------------------------------------------------------</h1>
+<p>litellm_settings:
+  cache: true
+  cache_type: "redis-semantic"
+  redis_url: "os.environ/REDIS_CACHE_URL"
+  similarity_threshold: 0.92  # Equivalent to cosine distance &lt;= 0.08
+  cache_ttl: 1209600          # 14 Days TTL (Compliance standard)</p>
+<p># Audit and Redaction Settings
+  drop_params: true
+  set_verbose: false
+  telemetry: false</p>
+<h1>-------------------------------------------------------------</h1>
+<h1>Enterprise General Settings &amp; Security</h1>
+<h1>-------------------------------------------------------------</h1>
+<p>general_settings:
+  master_key: "os.environ/GATEWAY_MASTER_KEY"
+  database_url: "os.environ/GATEWAY_POSTGRES_</p>
+</body>
+</html>

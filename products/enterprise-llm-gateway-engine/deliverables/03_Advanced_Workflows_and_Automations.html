@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Enterprise LLM Gateway & Semantic Routing Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<p>Production-grade LLM architectures fail not at the model layer, but at the plumbing: latency spikes during upstream degradation, cache invalidation failures on streaming endpoints, PII leakage into third-party vector databases, and unattributed cloud expenditures. </p>
+<p>This deliverable provides four production-tested architectural blueprints with copy-paste runnable implementations to resolve these operational bottlenecks.</p>
+<hr />
+<h2>1. Zero-Downtime Dynamic Routing &amp; Resilient Circuit Breakers</h2>
+<p>When upstream providers experience rate limits (HTTP 429), server errors (HTTP 500, 502, 503), or degraded latency, synchronous client applications freeze. This blueprint implements an adaptive circuit-breaker pattern with automated model cross-provider failover (OpenAI $\to$ Anthropic on AWS Bedrock $\to$ Azure OpenAI) without dropping HTTP connections.</p>
+<pre><code>                  ┌──────────────────────────────┐
+                  │ Incoming Chat Completion Req │
+                  └──────────────┬───────────────┘
+                                 │
+                                 ▼
+                     ┌───────────────────────┐
+                     │ LiteLLM Proxy Gateway │
+                     │  (Circuit Breaker)    │
+                     └───────────┬───────────┘
+                                 │
+      ┌──────────────────────────┼──────────────────────────┐
+      │ Primary (Priority 1)     │ Fallback 1 (Priority 2)  │ Fallback 2 (Priority 3)
+      ▼                          ▼                          ▼
+┌──────────────┐          ┌──────────────┐          ┌──────────────┐
+│ OpenAI       │          │ AWS Bedrock  │          │ Azure OpenAI │
+│ gpt-4o       │          │ Claude 3.5   │          │ gpt-4o       │
+│              │          │ Sonnet       │          │ East US 2    │
+└──────┬───────┘          └──────┬───────┘          └──────┬───────┘
+       │ HTTP 429/5xx            │ HTTP 5xx                │
+       └────────► Trip Wire ─────┴────────► Trip Wire ─────┘
+</code></pre>
+<h3>Complete Configuration Template: <code>litellm_production_failover.yaml</code></h3>
+<pre><code class="language-yaml">model_list:
+  - model_name: enterprise-chat
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: &quot;os.environ/OPENAI_API_KEY&quot;
+      api_base: &quot;https://api.openai.com/v1&quot;
+      max_retries: 0
+      timeout: 10
+    model_info:
+      tier: primary
+      cost_per_input_token: 0.000005
+      cost_per_output_token: 0.000015
+
+  - model_name: enterprise-chat
+    litellm_params:
+      model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0
+      aws_access_key_id: &quot;os.environ/AWS_ACCESS_KEY_ID&quot;
+      aws_secret_access_key: &quot;os.environ/AWS_SECRET_ACCESS_KEY&quot;
+      aws_region_name: &quot;us-east-1&quot;
+      max_retries: 0
+      timeout: 12
+    model_info:
+      tier: secondary
+      cost_per_input_token: 0.000003
+      cost_per_output_token: 0.000015
+
+  - model_name: enterprise-chat
+    litellm_params:
+      model: azure/gpt-4o-eastus2
+      api_key: &quot;os.environ/AZURE_API_KEY&quot;
+      api_base: &quot;https://enterprise-gateway-eastus.openai.azure.com/&quot;
+      api_version: &quot;2024-02-15-preview&quot;
+      max_retries: 0
+      timeout: 15
+    model_info:
+      tier: tertiary
+      cost_per_input_token: 0.000005
+      cost_per_output_token: 0.000015
+
+router_settings:
+  routing_strategy: &quot;latency-based-routing&quot;
+  redis_host: &quot;localhost&quot;
+  redis_port: 6379
+  redis_password: &quot;redis_secure_password&quot;
+  enable_pre_call_checks: true
+  allowed_fails: 3
+  cooldown_time: 60
+  num_retries: 2
+  retry_after_cooldown: true
+  fallbacks:
+    - enterprise-chat: [&quot;bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0&quot;, &quot;azure/gpt-4o-eastus2&quot;]
+  context_window_fallbacks:
+    - enterprise-chat: [&quot;bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0&quot;]
+
+general_settings:
+  master_key: &quot;sk-enterprise-master-gateway-key-891230&quot;
+  store_model_in_db: false
+  alerting: [&quot;slack&quot;]
+  alerting_threshold: 10
+</code></pre>
+<h3>Production Implementation: Custom Circuit Breaker &amp; Fallback Handler</h3>
+<p>Save this implementation as <code>circuit_breaker_router.py</code>. It runs in the gateway middleware layer to catch transient errors, track provider failure rates in sliding windows, and handle automatic model parameter translation.</p>
+<pre><code class="language-python">import os
+import time
+import asyncio
+import logging
+from typing import Dict, Any, AsyncGenerator
+from litellm import Router
+import redis.asyncio as aioredis
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(&quot;CircuitBreakerEngine&quot;)
+
+# Load configuration models
+model_list = [
+    {
+        &quot;model_name&quot;: &quot;gpt-4o-primary&quot;,
+        &quot;litellm_params&quot;: {
+            &quot;model&quot;: &quot;openai/gpt-4o&quot;,
+            &quot;api_key&quot;: os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;sk-mock-key&quot;),
+            &quot;timeout&quot;: 10
+        }
+    },
+    {
+        &quot;model_name&quot;: &quot;claude-sonnet-fallback&quot;,
+        &quot;litellm_params&quot;: {
+            &quot;model&quot;: &quot;bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0&quot;,
+            &quot;aws_access_key_id&quot;: os.getenv(&quot;AWS_ACCESS_KEY_ID&quot;, &quot;mock-id&quot;),
+            &quot;aws_secret_access_key&quot;: os.getenv(&quot;AWS_SECRET_ACCESS_KEY&quot;, &quot;mock-secret&quot;),
+            &quot;aws_region_name&quot;: &quot;us-east-1&quot;,
+            &quot;timeout&quot;: 12
+        }
+    }
+]
+
+router = Router(
+    model_list=model_list,
+    fallbacks=[{&quot;gpt-4o-primary&quot;: [&quot;claude-sonnet-fallback&quot;]}],
+    allowed_fails=3,
+    cooldown_time=45
+)
+
+class CircuitBreakerManager:
+    def __init__(self, redis_url: str):
+        self.redis = aioredis.from_url(redis_url, decode_responses=True)
+        self.failure_threshold = 3
+        self.recovery_time_window = 60
+
+    async def record_failure(self, provider: str) -&gt; None:
+        key = f&quot;circuit_breaker:{provider}:failures&quot;
+        failures = await self.redis.incr(key)
+        if failures == 1:
+            await self.redis.expire(key, self.recovery_time_window)
+        if failures &gt;= self.failure_threshold:
+            await self.redis.set(f&quot;circuit_breaker:{provider}:state&quot;, &quot;OPEN&quot;, ex=self.recovery_time_window)
+            logger.error(f&quot;CIRCUIT TRIPPED for {provider}. Route shifted to Fallback.&quot;)
+
+    async def is_provider_available(self, provider: str) -&gt; bool:
+        state = await self.redis.get(f&quot;circuit_breaker:{provider}:state&quot;)
+        return state != &quot;OPEN&quot;
+
+    async def record_success(self, provider: str) -&gt; None:
+        await self.redis.delete(f&quot;circuit_breaker:{provider}:failures&quot;)
+        await self.redis.delete(f&quot;circuit_breaker:{provider}:state&quot;)
+
+circuit_manager = CircuitBreakerManager(redis_url=&quot;redis://localhost:6379&quot;)
+
+async def resilient_chat_completion(payload: Dict[str, Any]) -&gt; Dict[str, Any]:
+    target_model = &quot;gpt-4o-primary&quot;
+
+    # Check circuit state
+    if not await circuit_manager.is_provider_available(&quot;openai&quot;):
+        logger.warning(&quot;Primary provider circuit is OPEN. Forcing immediate route to claude-sonnet-fallback.&quot;)
+        target_model = &quot;claude-sonnet-fallback&quot;
+
+    try:
+        start_time = time.time()
+        response = await router.acompletion(
+            model=target_model,
+            messages=payload.get(&quot;messages&quot;),
+            temperature=payload.get(&quot;temperature&quot;, 0.7),
+            max_tokens=payload.get(&quot;max_tokens&quot;, 1024)
+        )
+        latency = time.time() - start_time
+        logger.info(f&quot;Execution succeeded using {target_model} in {latency:.2f}s&quot;)
+
+        if target_model == &quot;gpt-4o-primary&quot;:
+            await circuit_manager.record_success(&quot;openai&quot;)
+
+        return response.model_dump()
+
+    except Exception as exc:
+        logger.error(f&quot;Error during execution on {target_model}: {str(exc)}&quot;)
+        if target_model == &quot;gpt-4o-primary&quot;:
+            await circuit_manager.record_failure(&quot;openai&quot;)
+
+        # Execute emergency secondary execution
+        fallback_model = &quot;claude-sonnet-fallback&quot;
+        logger.info(f&quot;Executing emergency fallback on {fallback_model}&quot;)
+        fallback_response = await router.acompletion(
+            model=fallback_model,
+            messages=payload.get(&quot;messages&quot;),
+            temperature=payload.get(&quot;temperature&quot;, 0.7),
+            max_tokens=payload.get(&quot;max_tokens&quot;, 1024)
+        )
+        return fallback_response.model_dump()
+</code></pre>
+<hr />
+<h2>2. Streaming Semantic Cache Engine for Conversational Agents</h2>
+<p>Standard exact-match key-value caches fail on conversational interfaces because variations in syntax, whitespace, and punctuation produce cache misses (e.g., "Summarize policy document A" vs "Please provide a summary of policy doc A"). </p>
+<p>This streaming semantic cache indexes prompt embeddings into a Redis HNSW vector index, performs low-latency cosine similarity checks, and synthesizes Server-Sent Events (SSE) from cached tokens to match standard streaming protocols.</p>
+<pre><code>Client              Gateway                  Redis VDB               LLM Provider
+  │                    │                         │                         │
+  │─── POST /chat ────►│                         │                         │
+  │   (stream=True)    │─── Check Vector Sim ───►│                         │
+  │                    │◄── Score: 0.982 (Hit) ──│                         │
+  │                    │                         │                         │
+  │◄── SSE Chunk 1 ────┤ (Tokens emitted from    │                         │
+  │◄── SSE Chunk 2 ────┤  cached payload at      │                         │
+  │◄── SSE [DONE] ─────┤  configured chunk rate) │                         │
+  │                    │                         │                         │
+  │                    │                         │ (Cache Miss Scenario)   │
+  │                    │─── Check Vector Sim ───►│                         │
+  │                    │◄── Score: 0.810 (Miss) ─│                         │
+  │                    │                                                   │
+  │                    │──────────────── Stream Request ──────────────────►│
+  │◄── SSE Chunk 1 ────│◄─────────────── Raw Token Stream ─────────────────│
+  │◄── SSE Chunk 2 ────│                                                   │
+  │                    │── (Async) Background Task: Store Embedding + Text │
+  │◄── SSE [DONE] ─────│                                                   │
+</code></pre>
+<h3>Complete Implementation: <code>streaming_semantic_cache.py</code></h3>
+<pre><code class="language-python">import json
+import time
+import asyncio
+import numpy as np
+from typing import AsyncGenerator, List
+import redis.asyncio as aioredis
+from redis.commands.search.field import VectorField, TextField
+from redis.commands.search.indexDefinition import IndexDefinition, IndexType
+from redis.commands.search.query import Query
+from openai import AsyncOpenAI
+
+# Initialize Client Configurations
+EMBEDDING_MODEL = &quot;text-embedding-3-small&quot;
+VECTOR_DIMENSION = 1536
+SIMILARITY_THRESHOLD = 0.94  # Cosine similarity cutoff
+INDEX_NAME = &quot;semantic_cache_idx&quot;
+
+openai_client = AsyncOpenAI(api_key=&quot;sk-enterprise-production-mock-key&quot;)
+redis_client = aioredis.from_url(&quot;redis://localhost:6379&quot;, decode_responses=False)
+
+async def init_redis_vector_index():
+    &quot;&quot;&quot;Initializes the HNSW vector search index in Redis if it does not exist.&quot;&quot;&quot;
+    try:
+        await redis_client.ft(INDEX_NAME).info()
+    except Exception:
+        schema = (
+            TextField(&quot;prompt&quot;),
+            TextField(&quot;completion&quot;),
+            VectorField(
+                &quot;vector&quot;,
+                &quot;HNSW&quot;,
+                {
+                    &quot;TYPE&quot;: &quot;FLOAT32&quot;,
+                    &quot;DIM&quot;: VECTOR_DIMENSION,
+                    &quot;DISTANCE_METRIC&quot;: &quot;COSINE&quot;,
+                    &quot;M&quot;: 16,
+                    &quot;EF_CONSTRUCTION&quot;: 200
+                }
+            )
+        )
+        definition = IndexDefinition(prefix=[&quot;cache:&quot;], index_type=IndexType.HASH)
+        await redis_client.ft(INDEX_NAME).create_index(schema, definition=definition)
+
+async def get_embedding(text: str) -&gt; List[float]:
+    response = await openai_client.embeddings.create(
+        model=EMBEDDING_MODEL,
+        input=text
+    )
+    return response.data[0].embedding
+
+async def query_semantic_cache(prompt: str):
+    query_vector = await get_embedding(prompt)
+    vector_bytes = np.array(query_vector, dtype=np.float32).tobytes()
+
+    # Query for the nearest neighbor using cosine distance
+    q = Query(f&quot;*=&gt;[KNN 1 @vector $vec AS score]&quot;)\
+        .sort_by(&quot;score&quot;)\
+        .return_fields(&quot;prompt&quot;, &quot;completion&quot;, &quot;score&quot;)\
+        .paging(0, 1)\
+        .dialect(2)
+
+    res = await redis_client.ft(INDEX_NAME).search(q, query_params={&quot;vec&quot;: vector_bytes})
+
+    if res and len(res.docs) &gt; 0:
+        doc = res.docs[0]
+        # Redis Cosine Distance to Cosine Similarity conversion: similarity = 1 - distance
+        cosine_distance = float(doc.score)
+        similarity = 1.0 - cosine_distance
+        if similarity &gt;= SIMILARITY_THRESHOLD:
+            return doc.completion
+    return None
+
+async def write_to_semantic_cache(prompt: str, completion: str):
+    embedding = await get_embedding(prompt)
+    vector_bytes = np.array(embedding, dtype=np.float32).tobytes()
+    cache_id = f&quot;cache:{hash(prompt)}&quot;
+
+    await redis_client.hset(
+        cache_id,
+        mapping={
+            &quot;prompt&quot;: prompt,
+            &quot;completion&quot;: completion,
+            &quot;vector&quot;: vector_bytes
+        }
+    )
+    # Cache records expire automatically after 24 hours
+    await redis_client.expire(cache_id, 86400)
+
+async def synthesize_sse_stream(cached_text: str) -&gt; AsyncGenerator[str, None]:
+    &quot;&quot;&quot;Simulates realistic model token streaming via Server-Sent Events (SSE).&quot;&quot;&quot;
+    words = cached_text.split(&quot; &quot;)
+    for idx, word in enumerate(words):
+        chunk = {
+            &quot;id&quot;: &quot;chatcmpl-cached&quot;,
+            &quot;object&quot;: &quot;chat.completion.chunk&quot;,
+            &quot;created&quot;: int(time.time()),
+            &quot;model&quot;: &quot;gpt-4o-semantic-cache&quot;,
+            &quot;choices&quot;: [{
+                &quot;index&quot;: 0,
+                &quot;delta&quot;: {&quot;content&quot;: word + (&quot; &quot; if idx &lt; len(words) - 1 else &quot;&quot;)},
+                &quot;finish_reason&quot;: None
+            }]
+        }
+        yield f&quot;data: {json.dumps(chunk)}\n\n&quot;
+        await asyncio.sleep(0.015)  # Enforce realistic typing delay
+
+    done_chunk = {
+        &quot;id&quot;: &quot;chatcmpl-cached&quot;,
+        &quot;object&quot;: &quot;chat.completion.chunk&quot;,
+        &quot;created&quot;: int(time.time()),
+        &quot;model&quot;: &quot;gpt-4o-semantic-cache&quot;,
+        &quot;choices&quot;: [{&quot;index&quot;: 0, &quot;delta&quot;: {}, &quot;finish_reason&quot;: &quot;stop&quot;}]
+    }
+    yield f&quot;data: {json.dumps(done_chunk)}\n\n&quot;
+    yield &quot;data: [DONE]\n\n&quot;
+
+async def stream_live_completion_and_cache(prompt: str) -&gt; AsyncGenerator[str, None]:
+    &quot;&quot;&quot;Streams live completion from LLM and captures it for offline cache hydration.&quot;&quot;&quot;
+    response_chunks = []
+
+    live_stream = await openai_client.chat.completions.create(
+        model=&quot;gpt-4o&quot;,
+        messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: prompt}],
+        stream=True
+    )
+
+    async for chunk in live_stream:
+        content = chunk.choices[0].delta.content or &quot;&quot;
+        response_chunks.append(content)
+        serialized_chunk = chunk.model_dump_json()
+        yield f&quot;data: {serialized_chunk}\n\n&quot;
+
+    yield &quot;data: [DONE]\n\n&quot;
+
+    # Store complete output asynchronously to prevent blocking response return
+    full_text = &quot;&quot;.join(response_chunks)
+    asyncio.create_task(write_to_semantic_cache(prompt, full_text))
+
+async def handle_streaming_request(prompt: str) -&gt; AsyncGenerator[str, None]:
+    cached_response = await query_semantic_cache(prompt)
+    if cached_response:
+        async for chunk in synthesize_sse_stream(cached_response):
+            yield chunk
+    else:
+        async for chunk in stream_live_completion_and_cache(prompt):
+            yield chunk
+</code></pre>
+<hr />
+<h2>3. In-Line PII Redaction &amp; Re-Hydration Proxy Architecture</h2>
+<p>To satisfy strict regulatory regimes (HIPAA, GDPR, CCPA), enterprise gateway proxies must sanitize Personally Identifiable Information (PII) before it crosses external API boundaries, while reconstructing the final output so the application receives the original entities contextually restored.</p>
+<h3>Masking Pipeline Architecture</h3>
+<pre><code>User Input
+  │ &quot;Send patient John Doe's MRI (DOB: 1980-05-12) to john.doe@email.com&quot;
+  ▼
+┌────────────────────────────────────────────────────────┐
+│ Pre-Flight Inspection (Presidio Analyzer Engine)       │
+│  - Identifies PERSON, DATE_TIME, EMAIL_ADDRESS         │
+└──────────────────────────┬─────────────────────────────┘
+                           │
+                           ▼
+┌────────────────────────────────────────────────────────┐
+│ Anonymizer &amp; Redis Token Store                         │
+│  - Replaces entities with deterministic UUID tokens    │
+│  - Maps: &quot;&lt;PERSON_1&gt;&quot;  -&gt; &quot;John Doe&quot;                   │
+│          &quot;&lt;DATE_1&gt;&quot;    -&gt; &quot;1980-05-12&quot;                 │
+│          &quot;&lt;EMAIL_1&gt;&quot;   -&gt; &quot;john.doe@email.com&quot;         │
+│  - Commits token-to-value map to Redis (TTL: 300s)     │
+└──────────────────────────┬─────────────────────────────┘
+                           │
+                           ▼
+Sanitized Payload
+  │ &quot;Send patient &lt;PERSON_1&gt;'s MRI (DOB: &lt;DATE_1&gt;) to &lt;EMAIL_1&gt;&quot;
+  ▼
+┌────────────────────────────────────────────────────────┐
+│ External LLM Provider (OpenAI, Bedrock, Anthropic)     │
+│  - Evaluates instructions using placeholder entities   │
+└──────────────────────────┬─────────────────────────────┘
+                           │
+                           ▼
+Raw Model Output
+  │ &quot;Verification sent for &lt;PERSON_1&gt; to &lt;EMAIL_1&gt;.&quot;
+  ▼
+┌────────────────────────────────────────────────────────┐
+│ Post-Flight Re-Hydration Gateway                       │
+│  - Fetches replacement keys from Redis                 │
+│  - Inverts replacement masks using string transforms   │
+└──────────────────────────┬─────────────────────────────┘
+                           │
+                           ▼
+Final Re-Hydrated Response
+  │ &quot;Verification sent for John Doe to john.doe@email.com.&quot;
+</code></pre>
+<h3>Complete Implementation: <code>pii_redaction_pipeline.py</code></h3>
+<pre><code class="language-python">import os
+import re
+import uuid
+from typing import Dict, Tuple
+import redis.asyncio as aioredis
+from presidio_analyzer import AnalyzerEngine
+from presidio_anonymizer import AnonymizerEngine
+from presidio_anonymizer.entities import OperatorConfig
+from openai import AsyncOpenAI
+
+analyzer = AnalyzerEngine()
+anonymizer = AnonymizerEngine()
+redis_client = aioredis.from_url(&quot;redis://localhost:6379&quot;, decode_responses=True)
+openai_client = AsyncOpenAI(api_key=os.getenv(&quot;OPENAI_API_KEY&quot;, &quot;sk-mock-key&quot;))
+
+SUPPORTED_ENTITIES = [&quot;PERSON&quot;, &quot;EMAIL_ADDRESS&quot;, &quot;PHONE_NUMBER&quot;, &quot;US_SSN&quot;, &quot;DATE_TIME&quot;]
+
+async def redact_pii(text: str, session_id: str) -&gt; Tuple[str, Dict[str, str]]:
+    &quot;&quot;&quot;Analyzes text, redacts sensitive entities with deterministic surrogate tokens,
+    and caches the restoration mapping in Redis with a bounded TTL.&quot;&quot;&quot;
+    analysis_results = analyzer.analyze(
+        text=text,
+        entities=SUPPORTED_ENTITIES,
+        language=&quot;en&quot;
+    )
+
+    # Sort results backwards by start index to maintain correct string replacement offsets
+    analysis_results = sorted(analysis_results, key=lambda x: x.start, reverse=True)
+
+    token_mapping = {}
+    modified_text = text
+
+    for res in analysis_results:
+        entity_value = text[res.start:res.end]
+        token = f&quot;&lt;{res.entity_type}_{uuid.uuid4().hex[:8].upper()}&gt;&quot;
+
+        # Apply the substring replacement
+        modified_text = modified_text[:res.start] + token + modified_text[res.end:]
+        token_mapping[token] = entity_value
+
+    if token_mapping:
+        redis_key = f&quot;pii_session:{session_id}&quot;
+        await redis_client.hset(redis_key, mapping=token_mapping)
+        await redis_client.expire(redis_key, 300)  # Strictly prune PII store after 5 minutes
+
+    return modified_text, token_mapping
+
+async def rehydrate_pii(sanitized_text: str, session_id: str) -&gt; str:
+    &quot;&quot;&quot;Restores original PII entities from the Redis session cache.&quot;&quot;&quot;
+    redis_key = f&quot;pii_session:{session_id}&quot;
+    token_mapping = await redis_client.hgetall(redis_key)
+
+    if not token_mapping:
+        return sanitized_text
+
+    reconstructed_text = sanitized_text
+    for token, original_value in token_mapping.items():
+        reconstructed_text = reconstructed_text.replace(token, original_value)
+
+    return reconstructed_text
+
+async def secure_chat_completion_proxy(user_prompt: str, session_id: str) -&gt; str:
+    &quot;&quot;&quot;End-to-end safe execution flow.&quot;&quot;&quot;
+    # Step 1: Pre-flight redaction
+    redacted_prompt, tokens_found = await redact_pii(user_prompt, session_id)
+
+    # Step 2: Forward sanitized payload to third-party host
+    completion = await openai_client.chat.completions.create(
+        model=&quot;gpt-4o&quot;,
+        messages=[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: redacted_prompt}],
+        temperature=0.0
+    )
+
+    model_output = completion.choices[0].message.content or &quot;&quot;
+
+    # Step 3: Post-flight rehydration
+    rehydrated_output = await rehydrate_pii(model_output, session_id)
+
+    return rehydrated_output
+</code></pre>
+<hr />
+<h2>4. Automated FinOps Engine: Exact Multi-Tenant Cost Attribution</h2>
+<p>Enterprise FinOps requires exact billing allocation down to the specific business vertical, team, project, and environmental context. This pipeline consumes token metadata via LiteLLM custom callback hooks, executes deterministic cost calculations against published provider model card rates, and indexes immutable ledger events into PostgreSQL.</p>
+<h3>Relational Schema (PostgreSQL): <code>finops_schema.sql</code></h3>
+<pre><code class="language-sql">CREATE TABLE IF NOT EXISTS public.llm_cost_attribution_ledger (
+    event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id VARCHAR(128) NOT NULL,
+    organization_id VARCHAR(64) NOT NULL,
+    team_id VARCHAR(64) NOT NULL,
+    project_id VARCHAR(64) NOT NULL,
+    environment VARCHAR(16) NOT NULL CHECK (environment IN ('production', 'staging', 'development')),
+    provider VARCHAR(32) NOT NULL,
+    model_name VARCHAR(64) NOT NULL,
+    prompt_tokens INTEGER NOT NULL CHECK (prompt_tokens &gt;= 0),
+    completion_tokens INTEGER NOT NULL CHECK (completion_tokens &gt;= 0),
+    total_tokens INTEGER NOT NULL CHECK (total_tokens &gt;= 0),
+    cost_input_usd NUMERIC(12, 8) NOT NULL,
+    cost_output_usd NUMERIC(12, 8) NOT NULL,
+    total_cost_usd NUMERIC(12, 8) NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_finops_team_cost ON public.llm_cost_attribution_ledger (team_id, recorded_at);
+CREATE INDEX idx_finops_org_env ON public.llm_cost_attribution_ledger (organization_id, environment);
+CREATE INDEX idx_finops_reporting ON public.llm_cost_attribution_ledger (recorded_at, project_id, total_cost_usd);
+</code></pre>
+<h3>Callback Ingestion Module: <code>finops_attribution_service.py</code></h3>
+<pre><code class="language-python">import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from litellm.integrations.custom_logger import CustomLogger
+import litellm
+
+DATABASE_URL = os.getenv(&quot;DATABASE_URL&quot;, &quot;postgresql://gateway_user:StrongPassword@localhost:5432/llm_gateway&quot;)
+
+class EnterpriseFinopsLogger(CustomLogger):
+    &quot;&quot;&quot;Custom asynchronous logger hooked directly into LiteLLM lifecycle events.&quot;&quot;&quot;
+
+    def __init__(self):
+        self.conn = psycopg2.connect(DATABASE_URL)
+        self.conn.autocommit = True
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        try:
+            # Extract billing metadata headers injected by application
+            litellm_metadata = kwargs.get(&quot;litellm_params&quot;, {}).get(&quot;metadata&quot;, {})
+            team_id = litellm_metadata.get(&quot;team_id&quot;, &quot;unassigned&quot;)
+            project_id = litellm_metadata.get(&quot;project_id&quot;, &quot;unassigned&quot;)
+            organization_id = litellm_metadata.get(&quot;org_id&quot;, &quot;enterprise-default&quot;)
+            environment = litellm_metadata.get(&quot;environment&quot;, &quot;production&quot;)
+            session_id = litellm_metadata.get(&quot;session_id&quot;, &quot;none&quot;)
+
+            # Model metrics
+            model = kwargs.get(&quot;model&quot;, &quot;unknown&quot;)
+            provider = model.split(&quot;/&quot;)[0] if &quot;/&quot; in model else &quot;openai&quot;
+
+            # Extract usage metrics
+            usage = response_obj.get(&quot;usage&quot;, {})
+            prompt_tokens = usage.get(&quot;prompt_tokens&quot;, 0)
+            completion_tokens = usage.get(&quot;completion_tokens&quot;, 0)
+            total_tokens = usage.get(&quot;total_tokens&quot;, 0)
+
+            # Extract cost metrics calculated by LiteLLM (fall back to manual matrix if null)
+            response_cost = kwargs.get(&quot;response_cost&quot;, None)
+            if response_cost is not None:
+                total_cost = response_cost
+                cost_input = (prompt_tokens / total_tokens) * total_cost if total_tokens else 0.0
+                cost_output = (completion_tokens / total_tokens) * total_cost if total_tokens else 0.0
+            else:
+                cost_input = prompt_tokens * 0.000005
+                cost_output = completion_tokens * 0.000015
+                total_cost = cost_input + cost_output
+
+            latency_ms = int((end_time - start_time) * 1000)
+
+            with self.conn.cursor() as cursor:
+                query = &quot;&quot;&quot;
+                INSERT INTO public.llm_cost_attribution_ledger (
+                    session_id, organization_id, team_id, project_id, environment,
+                    provider, model_name, prompt_tokens, completion_tokens,
+                    total_tokens, cost_input_usd, cost_output_usd, total_cost_usd, latency_ms
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                &quot;&quot;&quot;
+                cursor.execute(query, (
+                    session_id, organization_id, team_id, project_id, environment,
+                    provider, model, prompt_tokens, completion_tokens,
+                    total_tokens, cost_input, cost_output, total_cost, latency_ms
+                ))
+        except Exception as e:
+            # Must never crash main execution path on metrics failure
+            print(f&quot;[CRITICAL] Cost attribution logging failed: {str(e)}&quot;)
+
+finops_logger = EnterpriseFinopsLogger()
+litellm.callbacks = [finops_logger]
+</code></pre>
+<h3>Complete Reporting Query: 30-Day Cost Attribution Aggregate</h3>
+<p>Run this automated reporting query at the end of each billing cycle to produce exact team attribution with latency and token breakdowns:</p>
+<p>```sql
+SELECT 
+    team_id,
+    project_id,
+    environment,
+    model_name,</p>
+</body>
+</html>

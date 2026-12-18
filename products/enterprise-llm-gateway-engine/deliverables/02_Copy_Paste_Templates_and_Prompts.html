@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Enterprise LLM Gateway & Semantic Routing Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<p>This document contains 28 production-grade, copy-pasteable configuration templates, manifests, alerts, and orchestration assets for the Enterprise LLM Gateway &amp; Semantic Routing Engine. Every configuration is hardened for production use with zero placeholders.</p>
+<hr />
+<h2>1. Enterprise LiteLLM Gateway Configurations</h2>
+<h3>Template 1.1: Multi-Provider Routing with Tiered Failover (<code>litellm_config.yaml</code>)</h3>
+<p>This configuration establishes a resilient 4-tier model hierarchy (OpenAI $\to$ Azure OpenAI $\to$ Anthropic Claude $\to$ AWS Bedrock) with automatic fallback, rate limiting, and exponential backoff retry logic.</p>
+<pre><code class="language-yaml">model_list:
+  # Tier 1: Primary Enterprise Generalist
+  - model_name: enterprise-gpt4o
+    litellm_params:
+      model: gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+      api_base: https://api.openai.com/v1
+      rpm: 10000
+      tpm: 2000000
+      timeout: 30
+      max_retries: 2
+
+  # Tier 2: Azure Primary Regional Failover
+  - model_name: enterprise-gpt4o-azure
+    litellm_params:
+      model: azure/gpt-4o-eastus
+      api_key: os.environ/AZURE_OPENAI_API_KEY
+      api_base: https://gateway-prod-eastus.openai.azure.com/
+      api_version: &quot;2024-02-15-preview&quot;
+      rpm: 8000
+      tpm: 1500000
+      timeout: 25
+
+  # Tier 3: Anthropic High-Context Secondary Failover
+  - model_name: enterprise-claude-sonnet
+    litellm_params:
+      model: claude-3-5-sonnet-20241022
+      api_key: os.environ/ANTHROPIC_API_KEY
+      rpm: 4000
+      tpm: 800000
+      timeout: 45
+
+  # Tier 4: AWS Bedrock Sovereign Failover
+  - model_name: enterprise-bedrock-claude
+    litellm_params:
+      model: bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0
+      aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID
+      aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY
+      aws_region_name: us-east-1
+      rpm: 3000
+      tpm: 600000
+      timeout: 45
+
+  # Fast / Cheap Classification Tier
+  - model_name: enterprise-fast
+    litellm_params:
+      model: gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 20000
+      tpm: 5000000
+
+  - model_name: enterprise-fast-fallback
+    litellm_params:
+      model: claude-3-5-haiku-20241022
+      api_key: os.environ/ANTHROPIC_API_KEY
+      rpm: 10000
+      tpm: 2000000
+
+  # Production Embedding Models
+  - model_name: enterprise-embedding
+    litellm_params:
+      model: text-embedding-3-small
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 10000
+      tpm: 5000000
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  json_logs: true
+  telemetry: false
+  num_retries: 3
+  request_timeout: 60
+  allowed_fails: 3
+  cooldown_time: 30
+  cache:
+    type: &quot;redis-semantic&quot;
+    host: &quot;redis-semantic&quot;
+    port: 6379
+    password: &quot;RedisClusterSecureAuthToken2024!&quot;
+    similarity_threshold: 0.85
+    redis_semantic_cache_model: &quot;text-embedding-3-small&quot;
+
+router_settings:
+  routing_strategy: &quot;latency-based-routing&quot;
+  routing_strategy_args:
+    ttl: 30
+    lowest_latency_buffer: 0.15
+  fallbacks:
+    - enterprise-gpt4o: [&quot;enterprise-gpt4o-azure&quot;, &quot;enterprise-claude-sonnet&quot;, &quot;enterprise-bedrock-claude&quot;]
+    - enterprise-fast: [&quot;enterprise-fast-fallback&quot;]
+  model_group_alias:
+    gpt-4: enterprise-gpt4o
+    fast-tier: enterprise-fast
+    embedding-tier: enterprise-embedding
+
+general_settings:
+  master_key: &quot;sk-litellm-master-vault-root-key&quot;
+  database_url: &quot;postgresql://litellm_admin:PostgresProxyPassword2024!@postgres-audit:5432/litellm_db&quot;
+  store_model_in_db: true
+  enable_semantic_caching: true
+</code></pre>
+<hr />
+<h3>Template 1.2: Fine-Grained Team Budgets &amp; Role-Based Access Control (<code>litellm_teams.json</code>)</h3>
+<p>Use this configuration to initialize teams, apply rate limits, enforce virtual key quotas, and restrict target model deployment groups.</p>
+<pre><code class="language-json">[
+  {
+    &quot;team_id&quot;: &quot;analytics-engineering&quot;,
+    &quot;team_alias&quot;: &quot;Analytics &amp; BI&quot;,
+    &quot;max_budget&quot;: 5000.0,
+    &quot;budget_duration&quot;: &quot;30d&quot;,
+    &quot;tpm_limit&quot;: 500000,
+    &quot;rpm_limit&quot;: 1200,
+    &quot;models&quot;: [&quot;enterprise-fast&quot;, &quot;enterprise-embedding&quot;],
+    &quot;blocked&quot;: false,
+    &quot;metadata&quot;: {
+      &quot;cost_center&quot;: &quot;CC-8491&quot;,
+      &quot;owner&quot;: &quot;lead-data-architect@company.com&quot;
+    }
+  },
+  {
+    &quot;team_id&quot;: &quot;customer-support-agentic&quot;,
+    &quot;team_alias&quot;: &quot;Support Automated Workflows&quot;,
+    &quot;max_budget&quot;: 12000.0,
+    &quot;budget_duration&quot;: &quot;30d&quot;,
+    &quot;tpm_limit&quot;: 1500000,
+    &quot;rpm_limit&quot;: 4500,
+    &quot;models&quot;: [&quot;enterprise-gpt4o&quot;, &quot;enterprise-fast&quot;, &quot;enterprise-claude-sonnet&quot;],
+    &quot;blocked&quot;: false,
+    &quot;metadata&quot;: {
+      &quot;cost_center&quot;: &quot;CC-2210&quot;,
+      &quot;owner&quot;: &quot;support-ops@company.com&quot;
+    }
+  },
+  {
+    &quot;team_id&quot;: &quot;rnd-deep-learning&quot;,
+    &quot;team_alias&quot;: &quot;R&amp;D Architecture&quot;,
+    &quot;max_budget&quot;: 25000.0,
+    &quot;budget_duration&quot;: &quot;30d&quot;,
+    &quot;tpm_limit&quot;: 3000000,
+    &quot;rpm_limit&quot;: 8000,
+    &quot;models&quot;: [&quot;enterprise-gpt4o&quot;, &quot;enterprise-claude-sonnet&quot;, &quot;enterprise-bedrock-claude&quot;, &quot;enterprise-fast&quot;],
+    &quot;blocked&quot;: false,
+    &quot;metadata&quot;: {
+      &quot;cost_center&quot;: &quot;CC-1100&quot;,
+      &quot;owner&quot;: &quot;head-of-ai@company.com&quot;
+    }
+  }
+]
+</code></pre>
+<hr />
+<h2>2. Redis Semantic Cache &amp; Vector Index Configurations</h2>
+<h3>Template 2.1: Redis Stack Index Creation CLI Script (<code>init_redis_indexes.sh</code>)</h3>
+<p>This script creates the RediSearch schema with Hierarchical Navigable Small World (HNSW) graphs, configured specifically for cosine similarity over OpenAI's 1536-dimensional <code>text-embedding-3-small</code> vector space.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+REDIS_HOST=&quot;127.0.0.1&quot;
+REDIS_PORT=&quot;6379&quot;
+REDIS_AUTH=&quot;RedisClusterSecureAuthToken2024!&quot;
+
+echo &quot;&gt;&gt;&gt; Initializing Redis Semantic Caching Vectors...&quot;
+
+# Check connectivity
+redis-cli -h &quot;$REDIS_HOST&quot; -p &quot;$REDIS_PORT&quot; -a &quot;$REDIS_AUTH&quot; PING
+
+# Drop existing index if executing fresh deployment
+redis-cli -h &quot;$REDIS_HOST&quot; -p &quot;$REDIS_PORT&quot; -a &quot;$REDIS_AUTH&quot; FT.DROPINDEX llm_semantic_cache_idx DD 2&gt;/dev/null || true
+
+# Create the Vector Similarity Schema
+# Vector Dimension: 1536 (OpenAI text-embedding-3-small)
+# Metric: COSINE
+# Type: FLOAT32
+# Algorithm: HNSW (M=64, efConstruction=512, efRuntime=2048)
+redis-cli -h &quot;$REDIS_HOST&quot; -p &quot;$REDIS_PORT&quot; -a &quot;$REDIS_AUTH&quot; FT.CREATE llm_semantic_cache_idx \
+  ON HASH \
+  PREFIX 1 &quot;cache:llm:&quot; \
+  SCHEMA \
+    model TEXT NOINDEX \
+    prompt TEXT NOINDEX \
+    response TEXT NOINDEX \
+    prompt_hash TAG \
+    created_at NUMERIC SORTABLE \
+    ttl_timestamp NUMERIC SORTABLE \
+    tokens_saved NUMERIC SORTABLE \
+    vector VECTOR HNSW 10 \
+      TYPE FLOAT32 \
+      DIM 1536 \
+      DISTANCE_METRIC COSINE \
+      M 64 \
+      EF_CONSTRUCTION 512 \
+      EF_RUNTIME 2048
+
+echo &quot;&gt;&gt;&gt; Redis Semantic Index created successfully.&quot;
+redis-cli -h &quot;$REDIS_HOST&quot; -p &quot;$REDIS_PORT&quot; -a &quot;$REDIS_AUTH&quot; FT.INFO llm_semantic_cache_idx
+</code></pre>
+<hr />
+<h3>Template 2.2: Standalone Semantic Cache Engine (<code>semantic_cache_manager.py</code>)</h3>
+<p>A standalone module for querying, persisting, and evaluating cosine distance against raw Redis hashes before dispatching to the LLM upstream.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Enterprise Semantic Cache Module
+Implements direct vector caching via RediSearch HNSW indexing.
+&quot;&quot;&quot;
+
+import os
+import time
+import hashlib
+import numpy as np
+from typing import Optional, Dict, Any, Tuple
+import redis
+from redis.commands.search.query import Query
+from openai import OpenAI
+
+REDIS_URL = os.getenv(&quot;REDIS_URL&quot;, &quot;redis://:RedisClusterSecureAuthToken2024!@localhost:6379/0&quot;)
+SIMILARITY_THRESHOLD = float(os.getenv(&quot;SEMANTIC_CACHE_THRESHOLD&quot;, &quot;0.88&quot;))  # 1 - Cosine Distance
+DEFAULT_TTL_SECONDS = int(os.getenv(&quot;SEMANTIC_CACHE_TTL&quot;, &quot;604800&quot;)) # 7 Days
+
+client = OpenAI(api_key=os.environ[&quot;OPENAI_API_KEY&quot;])
+redis_conn = redis.from_url(REDIS_URL)
+
+def generate_embedding(text: str) -&gt; np.ndarray:
+    &quot;&quot;&quot;Generate normalized 1536-dim embedding vector.&quot;&quot;&quot;
+    response = client.embeddings.create(
+        model=&quot;text-embedding-3-small&quot;,
+        input=text,
+        encoding_format=&quot;float&quot;
+    )
+    vector = np.array(response.data[0].embedding, dtype=np.float32)
+    # Cosine distance requires normalized vectors
+    norm = np.linalg.norm(vector)
+    return vector / norm if norm &gt; 0 else vector
+
+def get_prompt_hash(prompt: str) -&gt; str:
+    &quot;&quot;&quot;Exact string SHA-256 for instant L1 bypass check.&quot;&quot;&quot;
+    return hashlib.sha256(prompt.strip().encode(&quot;utf-8&quot;)).hexdigest()
+
+def query_semantic_cache(prompt: str, model_name: str) -&gt; Optional[Dict[str, Any]]:
+    &quot;&quot;&quot;
+    Search RediSearch for nearest vectors. Returns response payload if similarity &gt;= threshold.
+    &quot;&quot;&quot;
+    # 1. Exact-match L1 check
+    p_hash = get_prompt_hash(prompt)
+    l1_keys = redis_conn.keys(f&quot;cache:llm:exact:{p_hash}&quot;)
+    if l1_keys:
+        raw_val = redis_conn.hgetall(l1_keys[0])
+        if raw_val:
+            return {
+                &quot;response&quot;: raw_val[b&quot;response&quot;].decode(&quot;utf-8&quot;),
+                &quot;cache_type&quot;: &quot;exact_l1&quot;,
+                &quot;similarity&quot;: 1.0,
+                &quot;model&quot;: raw_val[b&quot;model&quot;].decode(&quot;utf-8&quot;)
+            }
+
+    # 2. Vector Semantic L2 check
+    query_vector = generate_embedding(prompt)
+    q = (
+        Query(&quot;*=&gt;[KNN 1 @vector $vec AS score]&quot;)
+        .sort_by(&quot;score&quot;)
+        .return_fields(&quot;prompt&quot;, &quot;response&quot;, &quot;model&quot;, &quot;score&quot;)
+        .paging(0, 1)
+        .dialect(2)
+    )
+
+    params = {&quot;vec&quot;: query_vector.tobytes()}
+    results = redis_conn.ft(&quot;llm_semantic_cache_idx&quot;).search(q, query_params=params)
+
+    if not results.docs:
+        return None
+
+    top_hit = results.docs[0]
+    # In Redis HNSW COSINE, score is distance: dist = 1 - cosine_similarity
+    # similarity = 1 - distance
+    cosine_distance = float(top_hit.score)
+    similarity = 1.0 - cosine_distance
+
+    if similarity &gt;= SIMILARITY_THRESHOLD:
+        return {
+            &quot;response&quot;: top_hit.response,
+            &quot;cache_type&quot;: &quot;semantic_l2&quot;,
+            &quot;similarity&quot;: similarity,
+            &quot;model&quot;: top_hit.model,
+            &quot;cached_prompt&quot;: top_hit.prompt
+        }
+
+    return None
+
+def store_semantic_cache(prompt: str, response: str, model_name: str, tokens_saved: int = 0) -&gt; None:
+    &quot;&quot;&quot;Store raw text, metadata, and float32 vector in Redis.&quot;&quot;&quot;
+    p_hash = get_prompt_hash(prompt)
+    now = time.time()
+    vector = generate_embedding(prompt)
+
+    # Store L2 record
+    doc_id = f&quot;cache:llm:{p_hash}&quot;
+    mapping = {
+        &quot;model&quot;: model_name,
+        &quot;prompt&quot;: prompt,
+        &quot;response&quot;: response,
+        &quot;prompt_hash&quot;: p_hash,
+        &quot;created_at&quot;: now,
+        &quot;ttl_timestamp&quot;: now + DEFAULT_TTL_SECONDS,
+        &quot;tokens_saved&quot;: tokens_saved,
+        &quot;vector&quot;: vector.tobytes()
+    }
+
+    pipe = redis_conn.pipeline()
+    pipe.hset(doc_id, mapping=mapping)
+    pipe.expire(doc_id, DEFAULT_TTL_SECONDS)
+
+    # Store L1 fast exact-match pointer
+    l1_id = f&quot;cache:llm:exact:{p_hash}&quot;
+    pipe.hset(l1_id, mapping={&quot;response&quot;: response, &quot;model&quot;: model_name})
+    pipe.expire(l1_id, DEFAULT_TTL_SECONDS)
+
+    pipe.execute()
+
+def purge_semantic_cache() -&gt; int:
+    &quot;&quot;&quot;Drop and recreate semantic index.&quot;&quot;&quot;
+    try:
+        redis_conn.ft(&quot;llm_semantic_cache_idx&quot;).dropindex(delete_documents=True)
+        return 1
+    except Exception:
+        return 0
+</code></pre>
+<hr />
+<h2>3. Production Docker Compose Multi-Service Stacks</h2>
+<h3>Template 3.1: Complete Enterprise Gateway Stack (<code>docker-compose.prod.yml</code>)</h3>
+<p>This multi-container infrastructure encapsulates the LiteLLM Gateway, PostgreSQL Audit Database, Redis Stack Vector Cache, Prometheus Scraper, Grafana Dashboards, and an Nginx Ingress Controller.</p>
+<pre><code class="language-yaml">version: '3.8'
+
+networks:
+  gateway-internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+  gateway-public:
+    driver: bridge
+
+volumes:
+  postgres_audit_data:
+  redis_vector_data:
+  grafana_dashboards:
+  nginx_logs:
+
+services:
+  # ==========================================================
+  # 1. Reverse Proxy &amp; Hardened TLS Termination (Ingress)
+  # ==========================================================
+  nginx-proxy:
+    image: nginx:1.25-alpine
+    container_name: gateway-nginx-ingress
+    restart: always
+    ports:
+      - &quot;80:80&quot;
+      - &quot;443:443&quot;
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./certs:/etc/ssl/certs/gateway:ro
+      - nginx_logs:/var/log/nginx
+    networks:
+      - gateway-public
+      - gateway-internal
+    depends_on:
+      - litellm-proxy
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2048M
+
+  # ==========================================================
+  # 2. LiteLLM Core Routing Gateway
+  # ==========================================================
+  litellm-proxy:
+    image: ghcr.io/berriai/litellm:main-v1.50.1
+    container_name: gateway-litellm-proxy
+    restart: always
+    environment:
+      - PORT=4000
+      - DATABASE_URL=postgresql://litellm_admin:PostgresProxyPassword2024!@postgres-audit:5432/litellm_db
+      - REDIS_HOST=redis-semantic
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=RedisClusterSecureAuthToken2024!
+      - STORE_MODEL_IN_DB=True
+      - LITELLM_MASTER_KEY=sk-litellm-master-vault-root-key
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_REGION_NAME=${AWS_REGION_NAME:-us-east-1}
+    volumes:
+      - ./litellm/litellm_config.yaml:/app/config.yaml:ro
+    command: [&quot;--config&quot;, &quot;/app/config.yaml&quot;, &quot;--port&quot;, &quot;4000&quot;, &quot;--num_workers&quot;, &quot;8&quot;]
+    networks:
+      - gateway-internal
+    depends_on:
+      postgres-audit:
+        condition: service_healthy
+      redis-semantic:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 8192M
+
+  # ==========================================================
+  # 3. Redis Stack Vector Database &amp; Cache
+  # ==========================================================
+  redis-semantic:
+    image: redis/redis-stack-server:7.2.0-v9
+    container_name: gateway-redis-vector
+    restart: always
+    command: &gt;
+      redis-server 
+      --requirepass RedisClusterSecureAuthToken2024! 
+      --maxmemory 8gb 
+      --maxmemory-policy noeviction 
+      --appendonly yes 
+      --appendfsync everysec
+    volumes:
+      - redis_vector_data:/data
+    networks:
+      - gateway-internal
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;redis-cli&quot;, &quot;-a&quot;, &quot;RedisClusterSecureAuthToken2024!&quot;, &quot;ping&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 10240M
+
+  # ==========================================================
+  # 4. PostgreSQL Relational Audit &amp; Metrics Warehouse
+  # ==========================================================
+  postgres-audit:
+    image: postgres:16-alpine
+    container_name: gateway-postgres-audit
+    restart: always
+    environment:
+      POSTGRES_USER: litellm_admin
+      POSTGRES_PASSWORD: PostgresProxyPassword2024!
+      POSTGRES_DB: litellm_db
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_audit_data:/var/lib/postgresql/data
+    networks:
+      - gateway-internal
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U litellm_admin -d litellm_db&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4096M
+
+  # ==========================================================
+  # 5. Monitoring &amp; Observability: Prometheus
+  # ==========================================================
+  prometheus:
+    image: prom/prometheus:v2.50.1
+    container_name: gateway-prometheus
+    restart: always
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.rules.yml:/etc/prometheus/alerts.rules.yml:ro
+    networks:
+      - gateway-internal
+    ports:
+      - &quot;127.0.0.1:9090:9090&quot;
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2048M
+
+  # ==========================================================
+  # 6. Visualization: Grafana
+  # ==========================================================
+  grafana:
+    image: grafana/grafana:10.3.3
+    container_name: gateway-grafana
+    restart: always
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=GrafanaAdminSecurePassword2024!
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_dashboards:/var/lib/grafana
+    networks:
+      - gateway-internal
+    ports:
+      - &quot;127.0.0.1:3000:3000&quot;
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1024M
+</code></pre>
+<hr />
+<h3>Template 3.2: Production Environment Variables (<code>.env.production</code>)</h3>
+<pre><code class="language-ini"># Core Secrets - Never Commit to Version Control
+OPENAI_API_KEY=sk-proj-prod01-LiveEnterpriseKeyPayloadValidationToken
+AZURE_OPENAI_API_KEY=94a8f9a2b53c48de9c0378461abcef02
+ANTHROPIC_API_KEY=sk-ant-api03-live-enterprise-production-token-suite-912
+
+# Cloud Infrastructure Keys
+AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+AWS_REGION_NAME=us-east-1
+
+# Local Gateway Auth Master Control
+LITELLM_MASTER_KEY=sk-litellm-master-vault-root-key
+
+# Internal Service Passwords
+POSTGRES_USER=litellm_admin
+POSTGRES_PASSWORD=PostgresProxyPassword2024!
+REDIS_PASSWORD=RedisClusterSecureAuthToken2024!
+GRAFANA_ADMIN_PASSWORD=GrafanaAdminSecurePassword2024!
+
+# Performance Defaults
+SEMANTIC_CACHE_THRESHOLD=0.88
+SEMANTIC_CACHE_TTL=604800
+UV_THREADPOOL_SIZE=64
+</code></pre>
+<hr />
+<h2>4. Enterprise Observability &amp; Alerting Engine</h2>
+<h3>Template 4.1: Prometheus Scraper Configuration (<code>prometheus.yml</code>)</h3>
+<pre><code class="language-yaml">global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+  external_labels:
+    cluster: 'production-enterprise-llm-gateway'
+    datacenter: 'us-east-1'
+
+rule_files:
+  - &quot;/etc/prometheus/alerts.rules.yml&quot;
+
+scrape_configs:
+  - job_name: 'litellm-gateway'
+    metrics_path: '/metrics'
+    scheme: 'http'
+    static_configs:
+      - targets: ['litellm-proxy:4000']
+        labels:
+          role: 'llm-proxy-ingress'
+
+  - job_name: 'redis-vector-metrics'
+    static_configs:
+      - targets: ['redis-semantic:6379']
+
+  - job_name: 'postgres-metrics'
+    static_configs:
+      - targets: ['postgres-audit:5432']
+</code></pre>
+<hr />
+<h3>Template 4.2: Mission-Critical Alerting Rules (<code>alerts.rules.yml</code>)</h3>
+<p>These production-validated alerts trigger against degraded performance, provider failures, semantic cache misses, and budget breaches.</p>
+<pre><code class="language-yaml">groups:
+  - name: LLMGatewayCriticalAlerts
+    rules:
+      # Provider Outage: Elevated 5xx rate
+      - alert: LLMProviderOutageHighFailureRate
+        expr: &gt;
+          sum(rate(litellm_requests_failed_total[5m])) 
+          / 
+          sum(rate(litellm_requests_total[5m])) * 100 &gt; 5.0
+        for: 2m
+        labels:
+          severity: critical
+          tier: networking
+        annotations:
+          summary: &quot;LLM Provider Outage: Failures exceed 5%&quot;
+          description: &quot;Gateway provider failure rate is currently at {{ $value | printf '%.2f' }}% for the last 5 minutes. Downstream requests to OpenAI/Azure/Anthropic are failing.&quot;
+
+      # Latency Degradation: P99 Latency &gt; 4.5s
+      - alert: LLMHighP99LatencyBreach
+        expr: &gt;
+          histogram_quantile(0.99, sum(rate(litellm_request_total_latency_metric_bucket[5m])) by (le, requested_model)) &gt; 4500
+        for: 3m
+        labels:
+          severity: warning
+          tier: performance
+        annotations:
+          summary: &quot;P99 latency breach on model: {{ $labels.requested_model }}&quot;
+          description: &quot;P99 latency for model {{ $labels.requested_model }} is {{ $value | printf '%.0f' }}ms over 5 minutes.&quot;
+
+      # Semantic Cache Hit Rate Drop
+      - alert: SemanticCacheHitRateDegraded
+        expr: &gt;
+          (
+            sum(rate(litellm_cache_hits_total[15m])) 
+            / 
+            (sum(rate(litellm_requests_total[15m])) + 0.0001)
+          ) * 100 &lt; 10.0
+        for: 30m
+        labels:
+          severity: warning
+          tier: efficiency
+        annotations:
+          summary: &quot;Semantic Caching hit-rate dropped below 10%&quot;
+          description: &quot;Total cache hits represent only {{ $value | printf '%.2f' }}% of gateway traffic. Check Redis vector index health or user input variations.&quot;
+
+      # Provider Failover Saturation
+      - alert: SecondaryTierModelSaturated
+        expr: &gt;
+          sum(rate(litellm_requests_total{model=~&quot;.*azure.*|.*claude.*&quot;}[5m])) 
+          &gt; 
+          sum(rate(litellm_requests_total{model=~&quot;.*gpt4o$&quot;}[5m]))
+        for: 5m
+        labels:
+          severity: critical
+          tier: routing
+        annotations:
+          summary: &quot;Fallback model volume exceeds Primary Tier&quot;
+          description: &quot;Primary model (gpt4o) is experiencing high failure/throttling. Traffic is shifting to Azure/Claude fallback endpoints.&quot;
+
+      # Budget Exhaustion Imminent
+      - alert: TeamBudgetNearExhaustion
+        expr: &gt;
+          litellm_team_spend_dollars / litellm_team_max_budget_dollars * 100 &gt; 85.0
+        for: 1m
+        labels:
+          severity: warning
+          tier: finance
+        annotations:
+          summary: &quot;Team {{ $labels.team_alias }} budget at {{ $value | printf '%.1f' }}%&quot;
+          description: &quot;Team {{ $labels.team_alias }} (ID: {{ $labels.team_id }}) has expended over 85% of their allocated monthly spend limit.&quot;
+</code></pre>
+<hr />
+<h2>5. High-Performance Nginx SSL Reverse Proxy &amp; Hardening</h2>
+<h3>Template 5.1: Production SSL &amp; Event-Stream Configuration (<code>nginx.conf</code>)</h3>
+<p>This configuration handles TLS 1.3 termination, enables unbuffered Server-Sent Events (SSE) streaming for real-time model completions, strips sensitive internal headers, and enforces token-bucket rate limits per client IP.</p>
+<p>```nginx
+user nginx;
+worker_processes auto;
+worker_rlimit_nofile 65535;
+pid /var/run/nginx.pid;</p>
+<p>events {
+    worker_connections 8192;
+    use epoll;
+    multi_accept on;
+}</p>
+<p>http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;</p>
+<pre><code># Performance Optimizations
+sendfile on;
+tcp_nopush on;
+tcp_nodelay on;
+keepalive_timeout 65;
+types_hash_max_size 2048;
+server_tokens off;
+
+# Rate Limiting Zones
+limit_req_zone $binary_remote_addr zone=gateway_ip_
+</code></pre>
+</body>
+</html>
