@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Polaris & Iceberg Catalog Implementation Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Multi-Engine Connection Templates &amp; Terraform Configs</h1>
+<p>Deploying Apache Polaris (Incubating) as a unified catalog across disparate query engines requires rock-solid infrastructure orchestration, credential vending architecture, and standardized engine client configurations. This module delivers production-ready templates for local development, enterprise AWS deployments via Terraform, Kubernetes Helm charts, and exact connection configurations for Trino, PySpark, DuckDB, and Snowflake.</p>
+<hr />
+<h2>1. Local Multi-Service Development Stack (Docker Compose)</h2>
+<p>The following <code>docker-compose.yml</code> provisions a self-contained lakehouse environment:
+- <strong>Polaris Catalog</strong>: Quarkus-based Apache Polaris REST catalog running on port <code>8181</code>.
+- <strong>MinIO</strong>: S3-compatible object storage on port <code>9000</code> (API) and <code>9001</code> (Console).
+- <strong>PostgreSQL</strong>: Production-grade relational backing store for Polaris persistence on port <code>5432</code>.
+- <strong>Trino</strong>: Distributed SQL query engine on port <code>8080</code> pre-configured to query Polaris.
+- <strong>MinIO Provisioner</strong>: Automatically provisions buckets and access policies on startup.</p>
+<h3><code>docker-compose.yml</code></h3>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: polaris-postgres
+    environment:
+      POSTGRES_USER: polaris_admin
+      POSTGRES_PASSWORD: polaris_secure_password_2025
+      POSTGRES_DB: polaris_metadata
+    ports:
+      - &quot;5432:5432&quot;
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U polaris_admin -d polaris_metadata&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2024-05-10T01-41-38Z
+    container_name: polaris-minio
+    command: server /data --console-address &quot;:9001&quot;
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password12345
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;mc&quot;, &quot;ready&quot;, &quot;local&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-05-09T17-04-24Z
+    container_name: polaris-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      /usr/bin/mc alias set local http://minio:9000 admin password12345;
+      /usr/bin/mc mb --ignore-existing local/lakehouse;
+      /usr/bin/mc anonymous set public local/lakehouse;
+      exit 0;
+      &quot;
+
+  polaris:
+    image: apache/polaris:latest
+    container_name: polaris-catalog
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - &quot;8181:8181&quot;
+    environment:
+      quarkus.datasource.db-kind: postgresql
+      quarkus.datasource.jdbc.url: jdbc:postgresql://postgres:5432/polaris_metadata
+      quarkus.datasource.username: polaris_admin
+      quarkus.datasource.password: polaris_secure_password_2025
+      polaris.features.defaults.&quot;org.apache.polaris.features.OFFLINE_TOKEN_SERVICE&quot;: &quot;true&quot;
+      polaris.features.defaults.&quot;org.apache.polaris.features.AUTHENTICATOR&quot;: &quot;org.apache.polaris.service.auth.OAuthTokenManager&quot;
+      polaris.storage.s3.endpoint: http://minio:9000
+      polaris.storage.s3.region: us-east-1
+      polaris.storage.s3.path-style-access: &quot;true&quot;
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password12345
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;curl -f http://localhost:8181/health/ready || exit 1&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  trino:
+    image: trinodb/trino:445
+    container_name: polaris-trino
+    depends_on:
+      polaris:
+        condition: service_healthy
+    ports:
+      - &quot;8080:8080&quot;
+    volumes:
+      - ./trino-etc/catalog:/etc/trino/catalog
+      - ./trino-etc/config.properties:/etc/trino/config.properties
+      - ./trino-etc/jvm.config:/etc/trino/jvm.config
+
+volumes:
+  postgres_data:
+  minio_data:
+</code></pre>
+<h3>Supporting Trino Files for Local Stack</h3>
+<p>Create a local directory structure:</p>
+<pre><code class="language-text">├── docker-compose.yml
+└── trino-etc/
+    ├── config.properties
+    ├── jvm.config
+    └── catalog/
+        └── lakehouse.properties
+</code></pre>
+<h4><code>trino-etc/config.properties</code></h4>
+<pre><code class="language-properties">coordinator=true
+node-scheduler.include-coordinator=true
+http-server.http.port=8080
+query.max-memory=4GB
+query.max-memory-per-node=1GB
+query.max-total-memory-per-node=2GB
+discovery.uri=http://localhost:8080
+</code></pre>
+<h4><code>trino-etc/jvm.config</code></h4>
+<pre><code class="language-text">-server
+-Xmx2G
+-XX:+UseG1GC
+-XX:G1HeapRegionSize=32M
+-XX:+ExplicitGCInvokesConcurrent
+-XX:+ExitOnOutOfMemoryError
+-Djdk.attach.allowAttachSelf=true
+</code></pre>
+<h4><code>trino-etc/catalog/lakehouse.properties</code></h4>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=http://polaris:8181/api/catalog
+iceberg.rest-catalog.warehouse=lakehouse_prod
+iceberg.rest-catalog.oauth2.credential=root:secret
+iceberg.rest-catalog.oauth2.scope=PRINCIPAL_ROLE:ALL
+fs.native-s3.enabled=true
+s3.endpoint=http://minio:9000
+s3.region=us-east-1
+s3.path-style-access=true
+s3.aws-access-key=admin
+s3.aws-secret-key=password12345
+</code></pre>
+<hr />
+<h2>2. Terraform AWS Production Infrastructure &amp; IAM Role Chaining</h2>
+<p>In production, Polaris serves as a control plane issuing short-lived, down-scoped AWS STS tokens using AWS IAM Role Chaining. Polaris assumes a base storage integration role and generates session credentials specifically bounded to table-level sub-paths.</p>
+<pre><code>+------------------------------------+
+|  Query Engine (Trino, Spark, etc)  |
++-----------------+------------------+
+                  | 1. Request Table Metadata &amp; Creds
+                  v
++-----------------+------------------+
+|      Polaris REST Catalog          | (Runs on EKS w/ polaris-catalog-sa IRSA)
++-----------------+------------------+
+                  | 2. AssumeRole w/ Scoped Down Policy
+                  v
++-----------------+------------------+
+|           AWS STS                  |
++-----------------+------------------+
+                  | 3. Returns Session Credentials
+                  v
++-----------------+------------------+
+|    Direct S3 Object Storage        | (Read/Write iceberg-data-production-bucket)
++------------------------------------+
+</code></pre>
+<h3><code>main.tf</code></h3>
+<pre><code class="language-hcl">terraform {
+  required_version = &quot;&gt;= 1.5.0&quot;
+  required_providers {
+    aws = {
+      source  = &quot;hashicorp/aws&quot;
+      version = &quot;~&gt; 5.50.0&quot;
+    }
+  }
+}
+
+variable &quot;environment&quot; {
+  type    = string
+  default = &quot;production&quot;
+}
+
+variable &quot;aws_region&quot; {
+  type    = string
+  default = &quot;us-east-1&quot;
+}
+
+variable &quot;eks_oidc_provider_arn&quot; {
+  type        = string
+  description = &quot;The ARN of the EKS Cluster OIDC Provider for IRSA&quot;
+  default     = &quot;arn:aws:iam::123456789012:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/EXAMPLEEKSCLUSTER12345&quot;
+}
+
+variable &quot;eks_service_account_namespace&quot; {
+  type    = string
+  default = &quot;polaris-system&quot;
+}
+
+variable &quot;eks_service_account_name&quot; {
+  type    = string
+  default = &quot;polaris-catalog-sa&quot;
+}
+
+# KMS Key for S3 Server-Side Encryption
+resource &quot;aws_kms_key&quot; &quot;lakehouse_kms_key&quot; {
+  description             = &quot;Polaris Iceberg Data Lakehouse Encryption Key&quot;
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+
+  tags = {
+    Environment = var.environment
+    ManagedBy   = &quot;Terraform&quot;
+  }
+}
+
+# S3 Bucket for Iceberg Tables
+resource &quot;aws_s3_bucket&quot; &quot;lakehouse_bucket&quot; {
+  bucket        = &quot;iceberg-lakehouse-data-${var.aws_region}-${var.environment}&quot;
+  force_destroy = false
+
+  tags = {
+    Environment = var.environment
+    ManagedBy   = &quot;Terraform&quot;
+  }
+}
+
+resource &quot;aws_s3_bucket_server_side_encryption_configuration&quot; &quot;lakehouse_encryption&quot; {
+  bucket = aws_s3_bucket.lakehouse_bucket.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      kms_master_key_id = aws_kms_key.lakehouse_kms_key.arn
+      sse_algorithm     = &quot;aws:kms&quot;
+    }
+  }
+}
+
+resource &quot;aws_s3_bucket_public_access_block&quot; &quot;lakehouse_block_public&quot; {
+  bucket = aws_s3_bucket.lakehouse_bucket.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# IAM Role assumed by the EKS Pod via IRSA
+resource &quot;aws_iam_role&quot; &quot;polaris_pod_role&quot; {
+  name = &quot;polaris-catalog-pod-role-${var.environment}&quot;
+
+  assume_role_policy = jsonencode({
+    Version = &quot;2012-10-17&quot;
+    Statement = [
+      {
+        Effect = &quot;Allow&quot;
+        Principal = {
+          Federated = var.eks_oidc_provider_arn
+        }
+        Action = &quot;sts:AssumeRoleWithWebIdentity&quot;
+        Condition = {
+          StringEquals = {
+            &quot;${replace(var.eks_oidc_provider_arn, &quot;/^(.*provider/)/&quot;, &quot;&quot;)}:sub&quot; = &quot;system:serviceaccount:${var.eks_service_account_namespace}:${var.eks_service_account_name}&quot;
+            &quot;${replace(var.eks_oidc_provider_arn, &quot;/^(.*provider/)/&quot;, &quot;&quot;)}:aud&quot; = &quot;sts.amazonaws.com&quot;
+          }
+        }
+      }
+    ]
+  })
+}
+
+# Base IAM Storage Integration Role (Polaris Pod assumes this to vend credentials)
+resource &quot;aws_iam_role&quot; &quot;polaris_storage_broker_role&quot; {
+  name = &quot;polaris-storage-broker-role-${var.environment}&quot;
+
+  assume_role_policy = jsonencode({
+    Version = &quot;2012-10-17&quot;
+    Statement = [
+      {
+        Effect = &quot;Allow&quot;
+        Principal = {
+          AWS = aws_iam_role.polaris_pod_role.arn
+        }
+        Action = &quot;sts:AssumeRole&quot;
+      }
+    ]
+  })
+}
+
+# Data lake S3 access policy attached to Storage Broker Role
+resource &quot;aws_iam_policy&quot; &quot;polaris_storage_access_policy&quot; {
+  name        = &quot;polaris-storage-access-policy-${var.environment}&quot;
+  description = &quot;Allows storage broker to manage paths on lakehouse S3 bucket&quot;
+
+  policy = jsonencode({
+    Version = &quot;2012-10-17&quot;
+    Statement = [
+      {
+        Effect = &quot;Allow&quot;
+        Action = [
+          &quot;s3:ListBucket&quot;
+        ]
+        Resource = [
+          aws_s3_bucket.lakehouse_bucket.arn
+        ]
+      },
+      {
+        Effect = &quot;Allow&quot;
+        Action = [
+          &quot;s3:GetObject&quot;,
+          &quot;s3:PutObject&quot;,
+          &quot;s3:DeleteObject&quot;
+        ]
+        Resource = [
+          &quot;${aws_s3_bucket.lakehouse_bucket.arn}/*&quot;
+        ]
+      },
+      {
+        Effect = &quot;Allow&quot;
+        Action = [
+          &quot;kms:Decrypt&quot;,
+          &quot;kms:GenerateDataKey&quot;
+        ]
+        Resource = [
+          aws_kms_key.lakehouse_kms_key.arn
+        ]
+      }
+    ]
+  })
+}
+
+resource &quot;aws_iam_role_policy_attachment&quot; &quot;broker_attach_storage&quot; {
+  role       = aws_iam_role.polaris_storage_broker_role.name
+  policy_arn = aws_iam_policy.polaris_storage_access_policy.arn
+}
+
+# Pod policy allowing it to assume the Broker Role
+resource &quot;aws_iam_policy&quot; &quot;polaris_pod_assume_policy&quot; {
+  name        = &quot;polaris-pod-assume-policy-${var.environment}&quot;
+  description = &quot;Enables Polaris EKS pod to assume broker role for credential vending&quot;
+
+  policy = jsonencode({
+    Version = &quot;2012-10-17&quot;
+    Statement = [
+      {
+        Effect = &quot;Allow&quot;
+        Action = &quot;sts:AssumeRole&quot;
+        Resource = aws_iam_role.polaris_storage_broker_role.arn
+      }
+    ]
+  })
+}
+
+resource &quot;aws_iam_role_policy_attachment&quot; &quot;pod_attach_assume&quot; {
+  role       = aws_iam_role.polaris_pod_role.name
+  policy_arn = aws_iam_policy.polaris_pod_assume_policy.arn
+}
+
+output &quot;polaris_pod_role_arn&quot; {
+  value = aws_iam_role.polaris_pod_role.arn
+}
+
+output &quot;polaris_storage_broker_role_arn&quot; {
+  value = aws_iam_role.polaris_storage_broker_role.arn
+}
+
+output &quot;s3_bucket_name&quot; {
+  value = aws_s3_bucket.lakehouse_bucket.id
+}
+</code></pre>
+<hr />
+<h2>3. Production Kubernetes Helm Custom Values (<code>values.yaml</code>)</h2>
+<p>Use these production overrides with the official Polaris Helm chart on EKS or GKE. This configuration hooks Polaris directly into AWS RDS PostgreSQL, binds Kubernetes Service Accounts to AWS IRSA, and configures secure OAuth token issuance.</p>
+<pre><code class="language-yaml">replicaCount: 3
+
+image:
+  repository: apache/polaris
+  pullPolicy: IfNotPresent
+  tag: &quot;0.1.0&quot;
+
+serviceAccount:
+  create: true
+  name: &quot;polaris-catalog-sa&quot;
+  annotations:
+    eks.amazonaws.com/role-arn: &quot;arn:aws:iam::123456789012:role/polaris-catalog-pod-role-production&quot;
+
+podAnnotations:
+  prometheus.io/scrape: &quot;true&quot;
+  prometheus.io/path: &quot;/q/metrics&quot;
+  prometheus.io/port: &quot;8181&quot;
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  limits:
+    cpu: &quot;4&quot;
+    memory: 8Gi
+  requests:
+    cpu: &quot;2&quot;
+    memory: 4Gi
+
+env:
+  - name: QUARKUS_DATASOURCE_DB_KIND
+    value: &quot;postgresql&quot;
+  - name: QUARKUS_DATASOURCE_JDBC_URL
+    value: &quot;jdbc:postgresql://polaris-rds-prod.internal.domain:5432/polaris_catalog&quot;
+  - name: QUARKUS_DATASOURCE_USERNAME
+    valueFrom:
+      secretKeyRef:
+        name: polaris-db-credentials
+        key: username
+  - name: QUARKUS_DATASOURCE_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: polaris-db-credentials
+        key: password
+  - name: POLARIS_FEATURES_DEFAULTS_ORG_APACHE_POLARIS_FEATURES_OFFLINE_TOKEN_SERVICE
+    value: &quot;true&quot;
+  - name: POLARIS_FEATURES_DEFAULTS_ORG_APACHE_POLARIS_FEATURES_AUTHENTICATOR
+    value: &quot;org.apache.polaris.service.auth.OAuthTokenManager&quot;
+  - name: AWS_REGION
+    value: &quot;us-east-1&quot;
+  - name: AWS_STS_REGIONAL_ENDPOINTS
+    value: &quot;regional&quot;
+
+service:
+  type: ClusterIP
+  port: 8181
+  targetPort: 8181
+
+ingress:
+  enabled: true
+  className: &quot;alb&quot;
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{&quot;HTTPS&quot;:443}]'
+    alb.ingress.kubernetes.io/certificate-arn: &quot;arn:aws:acm:us-east-1:123456789012:certificate/abc-123&quot;
+  hosts:
+    - host: polaris.internal.domain
+      paths:
+        - path: /
+          pathType: Prefix
+
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: 8181
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: 8181
+  initialDelaySeconds: 20
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - polaris
+          topologyKey: &quot;topology.kubernetes.io/zone&quot;
+</code></pre>
+<hr />
+<h2>4. Bootstrapping Polaris Catalog &amp; RBAC via REST API</h2>
+<p>Execute this administrative bash bootstrap script to initialize the Polaris catalog, register the storage credential role mapping, create a namespace, and generate an OAuth2 client credential pair for downstream query engines.</p>
+<h3><code>bootstrap-polaris.sh</code></h3>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+POLARIS_HOST=&quot;http://localhost:8181&quot;
+ADMIN_CLIENT_ID=&quot;root&quot;
+ADMIN_CLIENT_SECRET=&quot;secret&quot;
+STORAGE_ROLE_ARN=&quot;arn:aws:iam::123456789012:role/polaris-storage-broker-role-production&quot;
+S3_BUCKET=&quot;iceberg-lakehouse-data-us-east-1-production&quot;
+
+echo &quot;==&gt; 1. Fetching Admin Bearer Token...&quot;
+TOKEN_RESPONSE=$(curl -s -X POST &quot;${POLARIS_HOST}/api/catalog/v1/oauth/tokens&quot; \
+  -H &quot;Content-Type: application/x-www-form-urlencoded&quot; \
+  -d &quot;grant_type=client_credentials&amp;client_id=${ADMIN_CLIENT_ID}&amp;client_secret=${ADMIN_CLIENT_SECRET}&amp;scope=PRINCIPAL_ROLE:ALL&quot;)
+
+ACCESS_TOKEN=$(echo &quot;${TOKEN_RESPONSE}&quot; | grep -o '&quot;access_token&quot;:&quot;[^&quot;]*' | cut -d'&quot;' -f4)
+
+if [ -z &quot;${ACCESS_TOKEN}&quot; ]; then
+  echo &quot;ERROR: Failed to authenticate to Polaris.&quot;
+  exit 1
+fi
+echo &quot;SUCCESS: Admin Token generated.&quot;
+
+echo &quot;==&gt; 2. Creating Catalog: lakehouse_prod...&quot;
+curl -s -X POST &quot;${POLARIS_HOST}/api/management/v1/catalogs&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalog&quot;: {
+      &quot;name&quot;: &quot;lakehouse_prod&quot;,
+      &quot;type&quot;: &quot;INTERNAL&quot;,
+      &quot;readOnly&quot;: false,
+      &quot;properties&quot;: {
+        &quot;default-base-location&quot;: &quot;s3://'&quot;${S3_BUCKET}&quot;'/lakehouse_prod/&quot;
+      },
+      &quot;storageConfigInfo&quot;: {
+        &quot;storageType&quot;: &quot;S3&quot;,
+        &quot;roleArn&quot;: &quot;'&quot;${STORAGE_ROLE_ARN}&quot;'&quot;,
+        &quot;allowedLocations&quot;: [
+          &quot;s3://'&quot;${S3_BUCKET}&quot;'/lakehouse_prod/&quot;
+        ]
+      }
+    }
+  }' | tr -d '\n'
+echo &quot;&quot;
+
+echo &quot;==&gt; 3. Creating Namespace: analytics...&quot;
+curl -s -X POST &quot;${POLARIS_HOST}/api/catalog/v1/lakehouse_prod/namespaces&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;namespace&quot;: [&quot;analytics&quot;],
+    &quot;properties&quot;: {
+      &quot;owner&quot;: &quot;analytics_data_engineering&quot;
+    }
+  }' | tr -d '\n'
+echo &quot;&quot;
+
+echo &quot;==&gt; 4. Creating Dedicated Engine Principal (trino_spark_client)...&quot;
+PRINCIPAL_RESP=$(curl -s -X POST &quot;${POLARIS_HOST}/api/management/v1/principals&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;principal&quot;: {
+      &quot;name&quot;: &quot;trino_spark_client&quot;
+    }
+  }')
+echo &quot;${PRINCIPAL_RESP}&quot;
+
+CLIENT_ID=$(echo &quot;${PRINCIPAL_RESP}&quot; | grep -o '&quot;clientId&quot;:&quot;[^&quot;]*' | cut -d'&quot;' -f4)
+CLIENT_SECRET=$(echo &quot;${PRINCIPAL_RESP}&quot; | grep -o '&quot;clientSecret&quot;:&quot;[^&quot;]*' | cut -d'&quot;' -f4)
+
+echo &quot;==&gt; 5. Creating Principal Role &amp; Assigning Privileges...&quot;
+curl -s -X POST &quot;${POLARIS_HOST}/api/management/v1/principal-roles&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;principalRole&quot;: {
+      &quot;name&quot;: &quot;data_engineer_role&quot;
+    }
+  }'
+
+curl -s -X PUT &quot;${POLARIS_HOST}/api/management/v1/principals/trino_spark_client/principal-roles&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;principalRole&quot;: {
+      &quot;name&quot;: &quot;data_engineer_role&quot;
+    }
+  }'
+
+# Assign CATALOG_MANAGE_CONTENT to the role on lakehouse_prod
+curl -s -X PUT &quot;${POLARIS_HOST}/api/management/v1/catalogs/lakehouse_prod/catalog-roles/catalog_admin/grants&quot; \
+  -H &quot;Authorization: Bearer ${ACCESS_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;type&quot;: &quot;principalRole&quot;,
+    &quot;name&quot;: &quot;data_engineer_role&quot;
+  }'
+
+echo &quot;==========================================================================&quot;
+echo &quot;POLARIS BOOTSTRAP COMPLETE&quot;
+echo &quot;Client ID:     ${CLIENT_ID}&quot;
+echo &quot;Client Secret: ${CLIENT_SECRET}&quot;
+echo &quot;Catalog Name:  lakehouse_prod&quot;
+echo &quot;Base Location: s3://${S3_BUCKET}/lakehouse_prod/&quot;
+echo &quot;==========================================================================&quot;
+</code></pre>
+<hr />
+<h2>5. Multi-Engine Connection Blueprints</h2>
+<p>The following templates allow various engines to connect to Polaris with OAuth2 credentials and credential vending enabled. Polaris automatically handles table metadata access control and dispenses temporal S3 tokens, eliminating the need for hardcoded AWS keys on individual engines.</p>
+<pre><code>+---------------------------------------------------------------------------------------+
+|                                    Apache Polaris                                     |
++---------------------------------------------------------------------------------------+
+          ^                                 ^                         ^               ^
+          | OAuth2                          | OAuth2                  | OAuth2        | OAuth2
+          v                                 v                         v               v
++------------------+             +--------------------+            +-------+    +-----------+
+|      Trino       |             |   PySpark / EMR    |            |DuckDB |    | Snowflake |
+| lakehouse.prop   |             | spark-defaults.conf|            | Python|    | Ext Vol   |
++------------------+             +--------------------+            +-------+    +-----------+
+</code></pre>
+<h3>Engine 1: Trino Connection Blueprint</h3>
+<p>File location: <code>/etc/trino/catalog/lakehouse.properties</code></p>
+<pre><code class="language-properties"># Connector Identification
+connector.name=iceberg
+iceberg.catalog.type=rest
+
+# Polaris REST Endpoint and Catalog Targeting
+iceberg.rest-catalog.uri=https://polaris.internal.domain/api/catalog
+iceberg.rest-catalog.warehouse=lakehouse_prod
+
+# OAuth2 Authentication Flow
+iceberg.rest-catalog.security=OAUTH2
+iceberg.rest-catalog.oauth2.credential=client-id-here:client-secret-here
+iceberg.rest-catalog.oauth2.scope=PRINCIPAL_ROLE:data_engineer_role
+
+# Polaris Credential Vending Configuration
+# Enables Trino to use temporary AWS credentials provided by Polaris per REST payload
+iceberg.rest-catalog.vended-credentials-enabled=true
+
+# Optimization Policies for Production
+iceberg.max-partitions-per-writer=100
+iceberg.target-max-file-size=512MB
+iceberg.writer-sort-buffer-size=64MB
+hive.metastore.authentication.type=NONE
+</code></pre>
+<hr />
+<h3>Engine 2: PySpark &amp; Spark SQL Blueprint</h3>
+<h4><code>spark-defaults.conf</code></h4>
+<pre><code class="language-properties"># Packaging and Extensions
+spark.jars.packages                                  org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.2,software.amazon.awssdk:bundle:2.25.31,software.amazon.awssdk:url-connection-client:2.25.31
+spark.sql.extensions                                 org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+
+# Catalog Definitions
+spark.sql.defaultCatalog                             lakehouse_prod
+spark.sql.catalog.lakehouse_prod                     org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.lakehouse_prod.type                rest
+spark.sql.catalog.lakehouse_prod.uri                 https://polaris.internal.domain/api/catalog
+spark.sql.catalog.lakehouse_prod.warehouse           lakehouse_prod
+
+# Authentication (OAuth2)
+spark.sql.catalog.lakehouse_prod.credential          client-id-here:client-secret-here
+spark.sql.catalog.lakehouse_prod.scope               PRINCIPAL_ROLE:data_engineer_role
+spark.sql.catalog.lakehouse_prod.oauth2-server-uri   https://polaris.internal.domain/api/catalog/v1/oauth/tokens
+
+# IO and Storage Configuration (Using Polaris Vended Tokens)
+spark.sql.catalog.lakehouse_prod.header.X-Iceberg-Access-Delegation  vended-credentials
+spark.sql.catalog.lakehouse_prod.io-impl                             org.apache.iceberg.aws.s3.S3FileIO
+</code></pre>
+<h4>Executable PySpark Script: <code>pyspark_polaris_pipeline.py</code></h4>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>import sys
+from pyspark.sql import SparkSession</p>
+<p>def build_polaris_spark_session(client_id: str, client_secret: str, polaris_url: str) -&gt; SparkSession:
+    return (
+        SparkSession.builder
+        .appName("Polaris-Iceberg-ETL-Pipeline")
+        .config("spark.jars.packages", "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.2,software.amazon.awssdk:bundle:2.25.31,software.amazon.awssdk:url-connection-client:2.25.31")
+        .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+        .config("spark.sql.catalog.lakehouse_prod", "org.apache.iceberg.spark.SparkCatalog")
+        .config("spark.sql.catalog.lakehouse_prod.type", "rest")
+        .config("spark.sql.catalog.lakehouse_prod.uri", f"{polaris_url}/api/catalog")
+        .config("spark.sql.catalog.lakehouse_prod.warehouse", "lakehouse_prod")
+        .config("spark.sql.catalog.lakehouse_prod.credential", f"{client_id}:{client_secret}")
+        .config("spark.sql.catalog.lakehouse_prod.scope", "PRINCIPAL_ROLE:data_engineer_role")
+        .config("spark.sql.catalog.lakehouse_prod.oauth2-server-uri", f"{polaris_url}/api/catalog/v1/oauth/tokens")
+        .config("spark.sql.catalog.lakehouse_prod.header.X-Iceberg-Access-Delegation", "vended-credentials")
+        .config("spark.sql.catalog.lakehouse_prod.io-impl", "org.apache.iceberg.aws.s3.S3FileIO")
+        .getOrCreate()
+    )</p>
+<p>def main():
+    CLIENT_ID = "client-id-here</p>
+</body>
+</html>

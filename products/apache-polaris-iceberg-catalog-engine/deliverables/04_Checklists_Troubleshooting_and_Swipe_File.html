@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Polaris & Iceberg Catalog Implementation Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Enterprise Audit Checklists, Benchmarks &amp; Swipe File</h1>
+<p>This module is the operational anchor of the <strong>Production Apache Polaris &amp; Iceberg Catalog Implementation Engine</strong>. It provides production-validated checklists, error handling matrices, compaction automation scripts, and deployment templates. Every asset in this file is designed for immediate execution in production environments spanning Trino, Apache Spark, DuckDB, and Snowflake.</p>
+<hr />
+<h2>1. Production Readiness Audit Rubric (Go/No-Go Gate)</h2>
+<p>Use this rubric before promoting any Apache Polaris catalog instance and attached storage layer to production. Each check requires an explicit verification command and an auditable exit criteria.</p>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Domain</th>
+<th>Production Checkpoint</th>
+<th>Pass Criteria</th>
+<th>Hard Fail Conditions</th>
+<th>Verification Command</th>
+<th>Remediation Step if Failed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>SEC-01</strong></td>
+<td>Security / Auth</td>
+<td>OAuth2 Token Exchange &amp; Expiry</td>
+<td>Access tokens expire within $\le 3600$s; refresh tokens restricted; mTLS active on edge.</td>
+<td>Tokens valid $&gt; 86400$s; plain HTTP enabled; client secrets in plaintext in logs.</td>
+<td><code>curl -s -i -X POST https://polaris.lakehouse.internal/api/catalog/v1/oauth/tokens -d "grant_type=client_credentials&amp;client_id=$ID&amp;client_secret=$SECRET" \| grep -i "expires_in"</code></td>
+<td>Rotate secret immediately; update Polaris deployment configuration <code>polaris.authentication.token-timeout=3600</code>.</td>
+</tr>
+<tr>
+<td><strong>SEC-02</strong></td>
+<td>Security / IAM</td>
+<td>Storage Subsystem Principal Delegation</td>
+<td>Polaris issues scoped, down-scoped Vended Credentials (AWS STS AssumeRole, GCP Impersonation, Azure SAS) per catalog/table session.</td>
+<td>Direct S3 access keys or static IAM user credentials configured in compute engines.</td>
+<td><code>curl -s -X POST https://polaris.lakehouse.internal/api/catalog/v1/polaris_prod/namespaces/finance/tables/transactions/access-delegation</code></td>
+<td>Enable storage delegation in Polaris config: <code>polaris.features.storage-credential-vending=true</code>. Revoke direct cloud IAM privileges from compute nodes.</td>
+</tr>
+<tr>
+<td><strong>STO-01</strong></td>
+<td>Storage</td>
+<td>Iceberg Storage Location Hardening</td>
+<td>Storage locations strictly rooted under dedicated bucket prefixes with Object Lock or lifecycle guardrails; public access fully blocked.</td>
+<td>Wildcard <code>s3:*</code> permissions; buckets without <code>ignore-public-acls</code> or without SSE-KMS.</td>
+<td><code>aws s3api get-public-access-block --bucket polaris-prod-lakehouse-data</code></td>
+<td>Apply AWS Public Access Block, enforce SSE-KMS via S3 Bucket Policy, and constrain Polaris catalog <code>default-base-location</code> to <code>s3://polaris-prod-lakehouse-data/warehouse/</code>.</td>
+</tr>
+<tr>
+<td><strong>CAT-01</strong></td>
+<td>Catalog DB</td>
+<td>Metadata Persistence &amp; Replication</td>
+<td>Catalog relational backend (PostgreSQL / CockroachDB) runs multi-AZ with automated point-in-time recovery (PITR) and read replicas.</td>
+<td>Single-node PostgreSQL without automated backups or run on ephemeral container storage.</td>
+<td><code>aws rds describe-db-instances --db-instance-identifier polaris-pg-prod --query "DBInstances[0].[MultiAZ,BackupRetentionPeriod]"</code></td>
+<td>Migrate Polaris persistence to Amazon RDS Multi-AZ or Aurora PostgreSQL with PITR retention $\ge 30$ days.</td>
+</tr>
+<tr>
+<td><strong>CAT-02</strong></td>
+<td>Catalog OCC</td>
+<td>Optimistic Concurrency Control (OCC)</td>
+<td>Commit retry loops handle concurrent writer collisions gracefully using randomized exponential backoff.</td>
+<td>Writers abort instantly without retries on commit conflict ($HTTP\ 409$).</td>
+<td>Run concurrent writes test: <code>20</code> parallel Spark micro-batches writing to a single table simultaneously.</td>
+<td>Configure compute engine retry bounds: Trino <code>iceberg.commit-retry-backoff-max-time=60s</code> and Spark <code>spark.sql.iceberg.commit.retry.num-retries=10</code>.</td>
+</tr>
+<tr>
+<td><strong>OBS-01</strong></td>
+<td>Observability</td>
+<td>Prometheus Metric Scrapes &amp; Alerting</td>
+<td>Micrometer metrics scraped every 15s; alert rules configured for commit latency ($p99 &gt; 2.5s$) and HTTP 5xx rates ($&gt; 0.1\%$).</td>
+<td>Missing catalog metrics; unmonitored HTTP connection pool exhaustion.</td>
+<td><code>curl -s https://polaris.lakehouse.internal/metrics \| grep -E "(polaris_commits_total\|polaris_commit_latency)"</code></td>
+<td>Attach Prometheus scrape annotations to Polaris pods; deploy alerting rules matching Grafana dashboard ID 1860.</td>
+</tr>
+<tr>
+<td><strong>ENG-01</strong></td>
+<td>Interoperability</td>
+<td>Multi-Engine Cross-Write Parity</td>
+<td>Spark, Trino, and DuckDB can read/write the same Iceberg table without schema corruption or lock deadlocks.</td>
+<td>Engine A writes table metadata format v2 that Engine B rejects due to unsupported PUSH_METRICS or missing types.</td>
+<td>Run automated interop pipeline: Spark CTAS -&gt; Trino INSERT -&gt; DuckDB SELECT -&gt; Snowflake ALTER.</td>
+<td>Standardize all tables on Iceberg Format Version 2 (<code>format-version=2</code>); set write distribution mode to <code>hash</code> or <code>none</code> depending on table sort orders.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. High-Throughput Concurrency &amp; Commit Conflict Mitigation SOP</h2>
+<p>High-throughput lakehouses experience commit collisions when multiple distributed engines (e.g., streaming Flink pipelines, batch Spark jobs, and Trino interactive writes) modify table metadata simultaneously. Apache Polaris enforces optimistic concurrency control (OCC) by validating that the base snapshot ID of an incoming commit matches the current table snapshot ID.</p>
+<pre><code>Compute Writer 1                     Polaris Catalog                     Compute Writer 2
+       │                                    │                                   │
+       ├──── Read Snapshot ID: 100 ────────&gt;│                                   │
+       │                                    │&lt;──── Read Snapshot ID: 100 ───────┤
+       │                                    │                                   │
+[Executes Write]                     [Validates Base]                    [Executes Write]
+       │                                    │                                   │
+       ├──── Commit Request (Base 100) ────&gt;│                                   │
+       │     (Metadata Swap Succeeded)      │                                   │
+       │&lt;─── 200 OK (New Snapshot: 101) ───┤                                   │
+       │                                    │                                   │
+       │                                    │&lt;──── Commit Request (Base 100) ───┤
+       │                                    │     [Conflict: Current is 101]   │
+       │                                    ├─── 409 Conflict ─────────────────&gt;│
+       │                                    │                                   │
+       │                                    │                             [Backoff Retry]
+       │                                    │                             Read Snapshot 101
+       │                                    │                             Re-evaluate conflict
+       │                                    │&lt;──── Commit Request (Base 101) ───┤
+       │                                    │     (Metadata Swap Succeeded)     │
+       │                                    ├─── 200 OK (New Snapshot: 102) ───&gt;│
+</code></pre>
+<h3>Standard Operating Procedure: Concurrency Conflict Resolution</h3>
+<h4>Step 1: Detect Commit Contention Rates</h4>
+<p>Continuously track the ratio of successful commits to rejected commits via Prometheus:</p>
+<pre><code class="language-promql">sum(rate(polaris_commits_failed_total{reason=&quot;CommitFailedException&quot;}[5m]))
+/
+sum(rate(polaris_commits_total[5m])) * 100
+</code></pre>
+<ul>
+<li><strong>Normal Operating Range:</strong> $&lt; 2\%$</li>
+<li><strong>Elevated Contention (Warning):</strong> $2\% - 8\%$</li>
+<li><strong>Critical Contention (Intervention Required):</strong> $&gt; 8\%$</li>
+</ul>
+<h4>Step 2: Configure Client-Side Exponential Backoff &amp; Jitter</h4>
+<p>To prevent thundering-herd retry storms against the Polaris REST API, inject randomized exponential backoff parameters into the compute engines.</p>
+<h5>Spark Session Configuration</h5>
+<pre><code class="language-properties"># Maximum number of commit retries before terminal failure
+spark.sql.iceberg.commit.retry.num-retries=15
+
+# Initial wait time before the first retry (milliseconds)
+spark.sql.iceberg.commit.retry.min-wait-ms=200
+
+# Maximum upper bound for exponential backoff (milliseconds)
+spark.sql.iceberg.commit.retry.max-wait-ms=30000
+
+# Factor by which wait duration multiplies per iteration
+spark.sql.iceberg.commit.retry.total-timeout-ms=300000
+</code></pre>
+<h5>Trino Session Configuration (Catalog Properties)</h5>
+<pre><code class="language-properties">iceberg.commit-retry-backoff-max-time=60s
+iceberg.commit-retry-backoff-min-time=500ms
+iceberg.commit-retry-backoff-scale-factor=2.0
+iceberg.commit-retry-max-attempts=12
+</code></pre>
+<h4>Step 3: Implement Partition-Level Conflict Avoidance</h4>
+<p>If separate jobs write to the same table but touch different partitions, configure Iceberg to allow concurrent commits without failing on non-overlapping file modifications.</p>
+<p>Execute on the target Iceberg table:</p>
+<pre><code class="language-sql">ALTER TABLE polaris_prod.finance.ledger SET TBLPROPERTIES (
+    'commit.retry.num-retries' = '20',
+    'write.object-storage.enabled' = 'true',
+    'history.expire.max-snapshot-age-ms' = '86400000',
+    'write.spark.fanout.enabled' = 'true'
+);
+</code></pre>
+<p>For streaming jobs appending to distinct partitions, isolate ingestion targets using micro-batched write queues or stream-merge buffers to enforce a single-writer pattern per table partition.</p>
+<hr />
+<h2>3. Metadata Compaction &amp; Maintenance Runbooks</h2>
+<p>Unmaintained Iceberg tables accumulate millions of small data files, dead snapshots, and unreferenced manifest files, which degrade catalog commit performance and inflate read planning times.</p>
+<h3>Table Maintenance Schedule</h3>
+<ul>
+<li><strong>Snapshot Expiry:</strong> Execute daily. Retain 7 days of historical versions.</li>
+<li><strong>Orphan File Removal:</strong> Execute weekly. Delete untracked physical files older than 5 days.</li>
+<li><strong>Manifest Compaction:</strong> Execute every 48 hours or after large append bursts.</li>
+<li><strong>Data File Compaction:</strong> Execute dynamically based on average file size ($\text{File Count} &gt; 1,000$ and $\text{Avg Size} &lt; 64\text{MB}$).</li>
+</ul>
+<h3>Production Compaction &amp; Cleanup Script (<code>iceberg_maintenance.py</code>)</h3>
+<p>Save and submit this job via <code>spark-submit</code> on a scheduled orchestration tool (e.g., Apache Airflow, Prefect, or Temporal).</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production Iceberg Table Maintenance Automation.
+Performs: Data File Rewriting, Manifest Compaction, Snapshot Expiry, and Orphan Cleanup.
+Compatible with Apache Polaris (REST Catalog).
+&quot;&quot;&quot;
+
+import sys
+import argparse
+import logging
+from datetime import datetime, timezone, timedelta
+from pyspark.sql import SparkSession
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s - %(message)s&quot;
+)
+logger = logging.getLogger(&quot;PolarisTableMaintenance&quot;)
+
+def build_spark_session(polaris_uri: str, catalog_name: str, client_id: str, client_secret: str, warehouse: str) -&gt; SparkSession:
+    return (
+        SparkSession.builder
+        .appName(f&quot;Iceberg-Maintenance-{catalog_name}&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;)
+        .config(f&quot;spark.sql.catalog.{catalog_name}&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.type&quot;, &quot;rest&quot;)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.uri&quot;, polaris_uri)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.warehouse&quot;, warehouse)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.credential&quot;, f&quot;{client_id}:{client_secret}&quot;)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.scope&quot;, &quot;PRINCIPAL_ROLE:ALL&quot;)
+        .config(f&quot;spark.sql.catalog.{catalog_name}.header.X-Iceberg-Access-Delegation&quot;, &quot;vended-credentials&quot;)
+        .config(&quot;spark.sql.defaultCatalog&quot;, catalog_name)
+        .getOrCreate()
+    )
+
+def run_maintenance(spark: SparkSession, catalog_name: str, namespace: str, table_name: str, target_file_size_mb: int = 512):
+    full_table_ident = f&quot;{catalog_name}.{namespace}.{table_name}&quot;
+    target_file_size_bytes = target_file_size_mb * 1024 * 1024
+
+    logger.info(&quot;Starting maintenance on table: %s&quot;, full_table_ident)
+
+    # 1. Rewrite Data Files (Compaction)
+    logger.info(&quot;Phase 1: Compacting data files to target size %d MB...&quot;, target_file_size_mb)
+    compaction_res = spark.sql(f&quot;&quot;&quot;
+        CALL {catalog_name}.system.rewrite_data_files(
+            table =&gt; '{full_table_ident}',
+            strategy =&gt; 'binpack',
+            options =&gt; map(
+                'target-file-size-bytes', '{target_file_size_bytes}',
+                'min-file-size-bytes', '{int(target_file_size_bytes * 0.75)}',
+                'max-file-size-bytes', '{int(target_file_size_bytes * 1.80)}',
+                'min-input-files', '5'
+            )
+        )
+    &quot;&quot;&quot;).collect()
+    logger.info(&quot;Compaction results for %s: %s&quot;, full_table_ident, str(compaction_res))
+
+    # 2. Rewrite Manifests (Manifest Optimization)
+    logger.info(&quot;Phase 2: Compacting metadata manifests...&quot;)
+    manifest_res = spark.sql(f&quot;&quot;&quot;
+        CALL {catalog_name}.system.rewrite_manifests(
+            table =&gt; '{full_table_ident}',
+            use_caching =&gt; true
+        )
+    &quot;&quot;&quot;).collect()
+    logger.info(&quot;Manifest optimization results: %s&quot;, str(manifest_res))
+
+    # 3. Expire Snapshots (Older than 7 days)
+    older_than_ts = int((datetime.now(timezone.utc) - timedelta(days=7)).timestamp() * 1000)
+    logger.info(&quot;Phase 3: Expiring snapshots older than timestamp %d...&quot;, older_than_ts)
+    expire_res = spark.sql(f&quot;&quot;&quot;
+        CALL {catalog_name}.system.expire_snapshots(
+            table =&gt; '{full_table_ident}',
+            older_than =&gt; TIMESTAMP '{datetime.fromtimestamp(older_than_ts / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}',
+            retain_last =&gt; 5
+        )
+    &quot;&quot;&quot;).collect()
+    logger.info(&quot;Snapshot expiration results: %s&quot;, str(expire_res))
+
+    # 4. Remove Orphan Files (Older than 5 days)
+    orphan_cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=5)).strftime('%Y-%m-%d %H:%M:%S')
+    logger.info(&quot;Phase 4: Purging unreferenced orphan files older than %s...&quot;, orphan_cutoff_ts)
+    orphan_res = spark.sql(f&quot;&quot;&quot;
+        CALL {catalog_name}.system.remove_orphan_files(
+            table =&gt; '{full_table_ident}',
+            older_than =&gt; TIMESTAMP '{orphan_cutoff_ts}'
+        )
+    &quot;&quot;&quot;).collect()
+    logger.info(&quot;Orphan file removal results: %s&quot;, str(orphan_res))
+
+    logger.info(&quot;Maintenance successfully completed for %s&quot;, full_table_ident)
+
+if __name__ == &quot;__main__&quot;:
+    parser = argparse.ArgumentParser(description=&quot;Apache Polaris Iceberg Maintenance Pipeline&quot;)
+    parser.add_argument(&quot;--polaris-uri&quot;, required=True, help=&quot;Polaris REST catalog URL&quot;)
+    parser.add_argument(&quot;--catalog-name&quot;, default=&quot;polaris_prod&quot;, help=&quot;Catalog identifier&quot;)
+    parser.add_argument(&quot;--client-id&quot;, required=True, help=&quot;OAuth Client ID&quot;)
+    parser.add_argument(&quot;--client-secret&quot;, required=True, help=&quot;OAuth Client Secret&quot;)
+    parser.add_argument(&quot;--warehouse&quot;, required=True, help=&quot;Warehouse base directory/name&quot;)
+    parser.add_argument(&quot;--namespace&quot;, required=True, help=&quot;Namespace / Database&quot;)
+    parser.add_argument(&quot;--table&quot;, required=True, help=&quot;Target table name&quot;)
+    parser.add_argument(&quot;--target-size-mb&quot;, type=int, default=512, help=&quot;Compacted file size target in MB&quot;)
+
+    args = parser.parse_args()
+
+    spark_session = build_spark_session(
+        polaris_uri=args.polaris_uri,
+        catalog_name=args.catalog_name,
+        client_id=args.client_id,
+        client_secret=args.client_secret,
+        warehouse=args.warehouse
+    )
+
+    try:
+        run_maintenance(
+            spark=spark_session,
+            catalog_name=args.catalog_name,
+            namespace=args.namespace,
+            table=args.table,
+            target_file_size_mb=args.target_size_mb
+        )
+    except Exception as exc:
+        logger.error(&quot;Maintenance failed on table %s.%s: %s&quot;, args.namespace, args.table, str(exc), exc_info=True)
+        sys.exit(1)
+    finally:
+        spark_session.stop()
+</code></pre>
+<hr />
+<h2>4. Enterprise Error Code Troubleshooting Matrix</h2>
+<p>This matrix covers runtime errors encountered across Polaris catalog operations, HTTP protocol layers, and downstream query engines.</p>
+<table>
+<thead>
+<tr>
+<th>HTTP Status</th>
+<th>Polaris Internal Code / Exception</th>
+<th>Root Cause Breakdown</th>
+<th>Engine Failure Manifestation</th>
+<th>Immediate Remediation / Fix Protocol</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>401 Unauthorized</strong></td>
+<td><code>OAuthTokenExpiredException</code></td>
+<td>Access token lifetime elapsed during a long-running plan/write cycle.</td>
+<td><code>Trino: Access Denied: Invalid credentials</code> or Spark <code>RESTException: 401 Unauthorized</code>.</td>
+<td>Re-authenticate client; configure compute engines with client-id/secret directly so the SDK handles transparent automatic token refreshes instead of passing static, short-lived bearer tokens.</td>
+</tr>
+<tr>
+<td><strong>403 Forbidden</strong></td>
+<td><code>ForbiddenException</code> / <code>AccessDeniedException</code></td>
+<td>The calling Principal Role lacks the required catalog privilege (e.g., <code>TABLE_WRITE_DATA</code>, <code>NAMESPACE_CREATE</code>) on the target resource.</td>
+<td><code>Polaris: Principal lacks privilege 'TABLE_WRITE_DATA' on resource 'polaris_prod.finance.ledger'</code>.</td>
+<td>Grant privileges via Polaris CLI: <code>polaris privileges grant --catalog polaris_prod --role data_engineer --namespace finance --table ledger --privilege TABLE_WRITE_DATA</code>.</td>
+</tr>
+<tr>
+<td><strong>403 Forbidden</strong></td>
+<td><code>StorageCredentialVendingException</code></td>
+<td>Polaris failed to generate STS tokens via AWS STS / GCP IAM / Azure because the Polaris Server IAM role lacks <code>sts:AssumeRole</code> on the target storage ARN.</td>
+<td><code>RESTException: Direct access denied. Failed to generate storage credentials for s3://bucket/path</code>.</td>
+<td>Audit Polaris AWS IAM Role trust policy. Verify <code>sts:AssumeRole</code> is granted on <code>arn:aws:iam::&lt;account&gt;:role/polaris-storage-access-role</code> and that the bucket policy permits this role.</td>
+</tr>
+<tr>
+<td><strong>404 Not Found</strong></td>
+<td><code>NoSuchNamespaceException</code></td>
+<td>The target database/namespace does not exist or the engine's query path omitted a multi-level namespace layer.</td>
+<td>Trino: <code>Schema 'finance' does not exist</code> or Spark: <code>Namespace 'finance' not found</code>.</td>
+<td>Verify casing (Polaris namespaces are case-sensitive by default). Confirm namespace creation: <code>CREATE NAMESPACE IF NOT EXISTS polaris_prod.finance;</code>.</td>
+</tr>
+<tr>
+<td><strong>404 Not Found</strong></td>
+<td><code>NoSuchTableException</code></td>
+<td>Table metadata points to an invalid metadata JSON file path or the table was dropped concurrently.</td>
+<td><code>NoSuchTableException: Table polaris_prod.finance.orders does not exist in catalog</code>.</td>
+<td>Query Polaris database/catalog API directly: <code>GET /api/catalog/v1/{catalog}/namespaces/{ns}/tables/{tbl}</code>. Verify whether metadata pointer in catalog relational persistence matches existing physical storage.</td>
+</tr>
+<tr>
+<td><strong>409 Conflict</strong></td>
+<td><code>CommitFailedException</code></td>
+<td>OCC conflict: The base snapshot ID has progressed since this writer constructed its commit.</td>
+<td>Spark: <code>CommitFailedException: Requirement failed: table has been updated since read: base snapshot 50 != current snapshot 52</code>.</td>
+<td>Increase retry boundaries in compute clients (<code>spark.sql.iceberg.commit.retry.num-retries=20</code>). Consolidate concurrent small appends into batch merges. Check for out-of-sync multi-engine updates.</td>
+</tr>
+<tr>
+<td><strong>412 Precondition Failed</strong></td>
+<td><code>PreconditionFailedException</code></td>
+<td>Table requirements failed during an atomic metadata commit (e.g., branch or tag validation failed, or schema assert validation mismatched).</td>
+<td>Spark: <code>CommitStateUnknownException: Validation failure on target branch 'main'</code>.</td>
+<td>Ensure the client engine is not caching stale table metadata across query sessions. Force metadata reload: <code>REFRESH TABLE polaris_prod.finance.ledger</code> (Spark/Trino).</td>
+</tr>
+<tr>
+<td><strong>500 Internal Error</strong></td>
+<td><code>PersistenceFailureException</code></td>
+<td>Polaris cannot read/write from/to its backing relational database (PostgreSQL / CockroachDB / DynamoDB).</td>
+<td>Compute engines throw <code>RESTException: 500 Internal Server Error: Storage engine connection timed out</code>.</td>
+<td>Verify Polaris pods' connectivity to backing database. Audit relational database connection pool utilization (<code>max_connections</code> on RDS). Inspect DB CPU/IOPS metrics.</td>
+</tr>
+<tr>
+<td><strong>503 Service Unavailable</strong></td>
+<td><code>ConnectionPoolExhaustedException</code></td>
+<td>Polaris server has saturated all available worker threads or relational connection pools.</td>
+<td>Clients encounter <code>HTTP 503 Service Unavailable</code> or TCP connection timeouts.</td>
+<td>Scale Polaris horizontal pod autoscaler (HPA) replicas. In <code>polaris-server.yml</code>, adjust: <code>server.maxThreads: 2048</code> and DB pool: <code>database.connectionPool.maxSize: 100</code>.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. Catalog Swipe File: Ready-to-Use Artifacts</h2>
+<h3>Artifact 1: Production Polaris Helm <code>values.yaml</code> Overrides</h3>
+<p>Deploying Polaris to enterprise Kubernetes requires pinning memory limits, setting up connection pooling, enabling Prometheus metrics, and configuring storage credential vending.</p>
+<pre><code class="language-yaml"># polaris-values-production.yaml
+replicaCount: 3
+
+image:
+  repository: apache/polaris
+  tag: &quot;1.0.0&quot;
+  pullPolicy: IfNotPresent
+
+resources:
+  requests:
+    cpu: &quot;2000m&quot;
+    memory: &quot;4Gi&quot;
+  limits:
+    cpu: &quot;4000m&quot;
+    memory: &quot;8Gi&quot;
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+env:
+  - name: POLARIS_ENV
+    value: &quot;production&quot;
+  - name: JAVA_OPTS
+    value: &quot;-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=45 -XX:G1ReservePercent=15 -XX:MaxGCPauseMillis=20 -Xms4g -Xmx4g&quot;
+
+config:
+  server:
+    type: simple
+    applicationContextPath: /api/catalog
+    adminContextPath: /admin
+    connector:
+      type: http
+      port: 8181
+      acceptQueueSize: 1024
+      maxThreads: 2048
+      minThreads: 128
+      idleTimeout: 30s
+
+  persistence:
+    type: postgresql
+    host: &quot;polaris-pg-prod.prod-internal.net&quot;
+    port: 5432
+    database: &quot;polaris_metadata&quot;
+    user: &quot;polaris_app&quot;
+    passwordSecretRef:
+      name: &quot;polaris-db-credentials&quot;
+      key: &quot;password&quot;
+    connectionPool:
+      minSize: 32
+      maxSize: 128
+      connectionTimeout: 5000ms
+      idleTimeout: 300000ms
+
+  features:
+    storage-credential-vending: true
+    cross-origin-filter: true
+    rate-limiting: true
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+    path: /admin/metrics
+    port: 8182
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - polaris
+          topologyKey: &quot;topology.kubernetes.io/zone&quot;
+</code></pre>
+<hr />
+<h3>Artifact 2: Enterprise RBAC Provisioning Script (<code>bootstrap_polaris_rbac.sh</code>)</h3>
+<p>This bash script bootstraps a production-ready organizational structure: Catalog, Principal Roles, Catalog Roles, and assigned RBAC privileges using the Polaris REST API.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ==============================================================================
+# Production Polaris Catalog RBAC Bootstrapper
+# ==============================================================================
+set -euo pipefail
+
+POLARIS_ENDPOINT=&quot;https://polaris.lakehouse.internal&quot;
+BOOTSTRAP_CLIENT_ID=&quot;${POLARIS_ROOT_CLIENT_ID}&quot;
+BOOTSTRAP_CLIENT_SECRET=&quot;${POLARIS_ROOT_CLIENT_SECRET}&quot;
+
+CATALOG_NAME=&quot;polaris_prod&quot;
+WAREHOUSE_LOCATION=&quot;s3://polaris-prod-lakehouse-data/warehouse/&quot;
+STORAGE_ROLE_ARN=&quot;arn:aws:iam::123456789012:role/polaris-s3-access-role&quot;
+
+echo &quot;=== 1. Acquiring Root OAuth Token ===&quot;
+TOKEN_RESPONSE=$(curl -s -f -X POST &quot;${POLARIS_ENDPOINT}/api/catalog/v1/oauth/tokens&quot; \
+  -H &quot;Content-Type: application/x-www-form-urlencoded&quot; \
+  -d &quot;grant_type=client_credentials&amp;client_id=${BOOTSTRAP_CLIENT_ID}&amp;client_secret=${BOOTSTRAP_CLIENT_SECRET}&quot;)
+
+ACCESS_TOKEN=$(echo &quot;${TOKEN_RESPONSE}&quot; | jq -r '.access_token')
+
+if [ -z &quot;${ACCESS_TOKEN}&quot; ] || [ &quot;${ACCESS_TOKEN}&quot; == &quot;null&quot; ]; then
+    echo &quot;ERROR: Failed to retrieve OAuth token from Polaris.&quot;
+    exit 1
+fi
+echo &quot;Successfully authenticated.&quot;
+
+AUTH_HEADER=&quot;Authorization: Bearer ${ACCESS_TOKEN}&quot;
+
+echo &quot;=== 2. Creating Production Catalog: ${CATALOG_NAME} ===&quot;
+curl -s -f -X POST &quot;${POLARIS_ENDPOINT}/api/management/v1/catalogs&quot; \
+  -H &quot;${AUTH_HEADER}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalog&quot;: {
+      &quot;name&quot;: &quot;'&quot;${CATALOG_NAME}&quot;'&quot;,
+      &quot;type&quot;: &quot;INTERNAL&quot;,
+      &quot;properties&quot;: {
+        &quot;default-base-location&quot;: &quot;'&quot;${WAREHOUSE_LOCATION}&quot;'&quot;
+      },
+      &quot;storageConfigInfo&quot;: {
+        &quot;storageType&quot;: &quot;S3&quot;,
+        &quot;allowedLocations&quot;: [&quot;'&quot;${WAREHOUSE_LOCATION}&quot;'&quot;],
+        &quot;roleArn&quot;: &quot;'&quot;${STORAGE_ROLE_ARN}&quot;'&quot;
+      }
+    }
+  }' || echo &quot;Catalog already exists or creation acknowledged.&quot;
+
+echo &quot;=== 3. Creating Catalog Roles ===&quot;
+for ROLE in &quot;data_engineer&quot; &quot;data_analyst&quot; &quot;data_scientist&quot;; do
+  echo &quot;Creating Catalog Role: ${ROLE}&quot;
+  curl -s -f -X POST &quot;${POLARIS_ENDPOINT}/api/management/v1/catalogs/${CATALOG_NAME}/catalog-roles&quot; \
+    -H &quot;${AUTH_HEADER}&quot; \
+    -H &quot;Content-Type: application/json&quot; \
+    -d '{
+      &quot;catalogRole&quot;: {
+        &quot;name&quot;: &quot;'&quot;${ROLE}&quot;'&quot;
+      }
+    }' || echo &quot;Role ${ROLE} exists.&quot;
+done
+
+echo &quot;=== 4. Creating Principal Roles (Identity Mappings) ===&quot;
+for PRINCIPAL_ROLE in &quot;finance_engineers&quot; &quot;bi_analysts&quot;; do
+  echo &quot;Creating Principal Role: ${PRINCIPAL_ROLE}&quot;
+  curl -s -f -X POST &quot;${POLARIS_ENDPOINT}/api/management/v1/principal-roles&quot; \
+    -H &quot;${AUTH_HEADER}&quot; \
+    -H &quot;Content-Type: application/json&quot; \
+    -d '{
+      &quot;principalRole&quot;: {
+        &quot;name&quot;: &quot;'&quot;${PRINCIPAL_ROLE}&quot;'&quot;
+      }
+    }' || echo &quot;Principal Role ${PRINCIPAL_ROLE} exists.&quot;
+done
+
+echo &quot;=== 5. Binding Catalog Roles to Principal Roles ===&quot;
+curl -s -f -X PUT &quot;${POLARIS_ENDPOINT}/api/management/v1/principal-roles/finance_engineers/catalog-roles/${CATALOG_NAME}&quot; \
+  -H &quot;${AUTH_HEADER}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalogRole&quot;: {
+      &quot;name&quot;: &quot;data_engineer&quot;
+    }
+  }'
+
+curl -s -f -X PUT &quot;${POLARIS_ENDPOINT}/api/management/v1/principal-roles/bi_analysts/catalog-roles/${CATALOG_NAME}&quot; \
+  -H &quot;${AUTH_HEADER}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalogRole&quot;: {
+      &quot;name&quot;: &quot;data_analyst&quot;
+    }
+  }'
+
+echo &quot;=== 6. Granting Concrete Privileges to Catalog Roles ===&quot;
+# Data Engineers get Full Catalog Admin on polaris_prod
+curl -s -f -X PUT &quot;${POLARIS_ENDPOINT}/api/management/v1/catalogs/${CATALOG_NAME}/catalog-roles/data_engineer/grants&quot; \
+  -H &quot;${AUTH_HEADER}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;grant&quot;: {
+      &quot;type&quot;: &quot;catalog&quot;,
+      &quot;privilege&quot;: &quot;CATALOG_MANAGE_CONTENT&quot;
+    }
+  }'
+
+# Analysts get Read privileges (TABLE_READ_DATA, NAMESPACE_READ_PROPERTIES)
+curl -s -f -X PUT &quot;${POLARIS_ENDPOINT}/api/management/v1/catalogs/${CATALOG_NAME}/catalog-roles/data_analyst/grants&quot; \
+  -H &quot;${AUTH_HEADER}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;grant&quot;: {
+      &quot;type&quot;: &quot;catalog&quot;,
+      &quot;privilege&quot;: &quot;CATALOG_READ_PROPERTIES&quot;
+    }
+  }'
+
+echo &quot;=== Polaris RBAC Successfully Bootstrapped ===&quot;
+</code></pre>
+<hr />
+<h3>Artifact 3: Multi-Engine Connection Configuration Snippets</h3>
+<h4></h4>
+</body>
+</html>

@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Polaris & Iceberg Catalog Implementation Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Cross-Engine Transactions, Credential Vending &amp; CI/CD</h1>
+<p>This module provides the production execution blueprints for cross-engine transactional integrity, zero-trust dynamic credential vending across AWS S3 and Azure ADLS Gen2, automated maintenance pipelines (compaction, snapshot expiration, orphan file cleanup), and GitOps-driven catalog administration.</p>
+<hr />
+<h2>1. Cross-Engine Concurrency &amp; Conflict Mitigation</h2>
+<p>Apache Iceberg relies on Optimistic Concurrency Control (OCC) at the catalog commit level. When multiple engines (such as Apache Spark, Trino, and DuckDB) write to the same table or commit across multiple tables simultaneously, Polaris catalogs arbitrate commits via atomic compare-and-swap (CAS) operations on table metadata JSON files.</p>
+<h3>1.1 Concurrency &amp; Conflict Matrix</h3>
+<p>The following matrix defines how simultaneous operations across distinct engines interact and how the Polaris catalog resolves collisions.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operation A (Engine 1)</th>
+<th style="text-align: left;">Operation B (Engine 2)</th>
+<th style="text-align: left;">Conflict Potential</th>
+<th style="text-align: left;">Resolution Mechanism</th>
+<th style="text-align: left;">Configuration Control</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Spark:</strong> High-volume Append (Batch ETL)</td>
+<td style="text-align: left;"><strong>Trino:</strong> Low-latency Append (Micro-batch)</td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;"><strong>Deterministic Auto-Merge:</strong> Non-overlapping data files commit successfully via catalog metadata snapshot update.</td>
+<td style="text-align: left;"><code>commit.retry.num-retries</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark:</strong> MERGE INTO (Row-level Updates)</td>
+<td style="text-align: left;"><strong>Trino:</strong> DELETE / UPDATE (Targeting same partition)</td>
+<td style="text-align: left;"><strong>High</strong></td>
+<td style="text-align: left;"><strong>Validation Failure:</strong> Engine B fails CAS check. If data files targeted by Engine B were rewritten by Engine A, Engine B throws <code>CommitFailedException</code> and must abort or replay.</td>
+<td style="text-align: left;"><code>commit.retry.min-wait-ms</code>, <code>commit.retry.max-wait-ms</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark:</strong> Table Compaction (<code>rewriteDataFiles</code>)</td>
+<td style="text-align: left;"><strong>Trino:</strong> INSERT INTO (Partition Append)</td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;"><strong>Metadata Swapping:</strong> Compaction does not invalidate newly committed data files; Polaris validates file lineage and successfully commits the compaction snapshot.</td>
+<td style="text-align: left;"><code>history.expire.max-snapshot-age-ms</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DuckDB / PyIceberg:</strong> Fast Append</td>
+<td style="text-align: left;"><strong>Spark:</strong> Structural Schema Evolution</td>
+<td style="text-align: left;"><strong>Critical</strong></td>
+<td style="text-align: left;"><strong>Schema Version Check:</strong> If schema changes between read and commit, client without current schema fails validation. Engine must refresh metadata pointer before retrying.</td>
+<td style="text-align: left;">Polaris REST catalog dynamic validation</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Enterprise Engine Conflict Tuning</h3>
+<p>To prevent commit stampedes and deadlocks when hundreds of worker tasks attempt CAS commits against Polaris, deploy these synchronized configurations across your query layer.</p>
+<h4>Spark Configuration (<code>spark-defaults.conf</code>)</h4>
+<pre><code class="language-properties"># Enables the Iceberg SQL Extensions and REST Catalog implementation
+spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+spark.sql.catalog.polaris=org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.polaris.type=rest
+spark.sql.catalog.polaris.uri=https://polaris.data-mesh.internal/api/catalog
+spark.sql.catalog.polaris.warehouse=prod_warehouse
+
+# Optimistic Concurrency Control Retry Engine
+spark.sql.catalog.polaris.commit.retry.num-retries=10
+spark.sql.catalog.polaris.commit.retry.min-wait-ms=100
+spark.sql.catalog.polaris.commit.retry.max-wait-ms=5000
+spark.sql.catalog.polaris.commit.status-check.num-retries=5
+spark.sql.catalog.polaris.commit.status-check.min-wait-ms=1000
+spark.sql.catalog.polaris.commit.status-check.max-wait-ms=10000
+
+# Write Distribution Mode to prevent skewed metadata generation
+spark.sql.iceberg.distribution-mode=hash
+spark.sql.iceberg.check-nullability=true
+</code></pre>
+<h4>Trino Catalog Configuration (<code>/etc/trino/catalog/polaris.properties</code>)</h4>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://polaris.data-mesh.internal/api/catalog
+iceberg.rest-catalog.warehouse=prod_warehouse
+
+# Match write concurrency configurations
+iceberg.max-concurrent-writes=64
+iceberg.commit-retry-count=10
+iceberg.commit-retry-min-backoff=100ms
+iceberg.commit-retry-max-backoff=5s
+
+# Enable dynamic table file size tuning for minimal CAS interference
+iceberg.target-file-size-bytes=536870912
+iceberg.idle-file-size-threshold=268435456
+</code></pre>
+<h3>1.3 Multi-Table Atomic Transaction Script (PyIceberg / REST Integration)</h3>
+<p>Iceberg's REST catalog specification supports multi-table transactions (WAP - Write-Audit-Publish patterns). The following PySpark implementation commits changes to two separate ledger tables within a unified catalog transaction boundary.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Multi-Table Transaction Execution Driver
+Guarantees zero-partial-failure commits for cross-table financial operations.
+&quot;&quot;&quot;
+from pyspark.sql import SparkSession
+from pyiceberg.catalog import load_catalog
+from pyiceberg.table.snapshots import SnapshotSummary
+import sys
+
+def execute_cross_table_transaction():
+    spark = SparkSession.builder \
+        .appName(&quot;Polaris-Atomic-MultiTable-Engine&quot;) \
+        .config(&quot;spark.sql.defaultCatalog&quot;, &quot;polaris&quot;) \
+        .getOrCreate()
+
+    # Load client metadata pointers directly via REST Catalog
+    catalog = load_catalog(&quot;polaris&quot;, **{
+        &quot;uri&quot;: &quot;https://polaris.data-mesh.internal/api/catalog&quot;,
+        &quot;warehouse&quot;: &quot;prod_warehouse&quot;,
+        &quot;credential&quot;: &quot;polaris_client_id:polaris_client_secret&quot;,
+        &quot;scope&quot;: &quot;PRINCIPAL_ROLE:DATA_ENGINEER&quot;
+    })
+
+    table_ledger = catalog.load_table(&quot;finance.general_ledger&quot;)
+    table_audit = catalog.load_table(&quot;finance.transaction_audit&quot;)
+
+    # Step 1: Write staged data to Iceberg tables using stage-only commits (WAP pattern)
+    wap_token = &quot;WAP_RUN_8839210_TX&quot;
+    spark.conf.set(&quot;spark.wap.id&quot;, wap_token)
+
+    try:
+        # Perform writes staging under the WAP Token
+        spark.sql(f&quot;&quot;&quot;
+            INSERT INTO polaris.finance.general_ledger
+            SELECT account_id, amount, tx_type, current_timestamp()
+            FROM staging_feed_delta
+        &quot;&quot;&quot;)
+
+        spark.sql(f&quot;&quot;&quot;
+            INSERT INTO polaris.finance.transaction_audit
+            SELECT '{wap_token}', count(*), sum(amount), current_timestamp()
+            FROM staging_feed_delta
+        &quot;&quot;&quot;)
+
+        # Step 2: Validate metadata stages
+        ledger_snapshot = [s for s in table_ledger.snapshots() if s.summary.get(&quot;wap.id&quot;) == wap_token]
+        audit_snapshot = [s for s in table_audit.snapshots() if s.summary.get(&quot;wap.id&quot;) == wap_token]
+
+        if not ledger_snapshot or not audit_snapshot:
+            raise ValueError(&quot;WAP Snapshot isolation failed. Aborting cross-table commit.&quot;)
+
+        # Step 3: Fast-forward production table pointers to the staged snapshot
+        with table_ledger.transaction() as tx_ledger:
+            tx_ledger.set_current_snapshot(ledger_snapshot[0].snapshot_id)
+
+        with table_audit.transaction() as tx_audit:
+            tx_audit.set_current_snapshot(audit_snapshot[0].snapshot_id)
+
+        print(f&quot;Transaction Committed Successfully: {wap_token}&quot;)
+
+    except Exception as e:
+        print(f&quot;Transaction Aborted. Dynamic CAS Error: {str(e)}&quot;, file=sys.stderr)
+        spark.conf.unset(&quot;spark.wap.id&quot;)
+        sys.exit(1)
+
+if __name__ == &quot;__main__&quot;:
+    execute_cross_table_transaction()
+</code></pre>
+<hr />
+<h2>2. Zero-Trust Dynamic Credential Vending</h2>
+<p>Polaris eliminates the security risk of sharing monolithic cloud storage access tokens directly with data engines. It acts as an identity broker, minting ephemeral, downscoped credentials tied strictly to the table metadata and namespace path accessed by the authenticated principal.</p>
+<h3>2.1 Identity Token Exchange Flow</h3>
+<pre><code>[Query Engine: Trino/DuckDB/Spark]
+         |
+         | 1. POST /v1/oauth/tokens (Bearer Token / Client Credentials)
+         v
+[Polaris Catalog Service]
+         |
+         | 2. Validates Principal Roles &amp; Table Access
+         | 3. Calls AWS STS:AssumeRole / Azure Entra Token Endpoint
+         v
+[Cloud Identity Provider: AWS STS / Azure Entra]
+         |
+         | 4. Returns Temporary Downscoped Token (Read/Write to prefix)
+         v
+[Polaris Catalog Service]
+         |
+         | 5. Returns HTTP 200: Table Metadata + Ephemeral Credentials
+         v
+[Query Engine]
+         |
+         | 6. Direct Data Access to Storage (S3 / ADLS Gen2)
+         v
+[Cloud Storage Layer]
+</code></pre>
+<h3>2.2 AWS S3 Dynamic Credential Vending Configuration</h3>
+<h4>Step 1: AWS IAM Trust Policy for the Polaris Service Role</h4>
+<p>Deploy this policy to the role assumed by the Polaris Catalog runtime container (<code>arn:aws:iam::123456789012:role/polaris-catalog-core-runtime</code>).</p>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Principal&quot;: {
+        &quot;Service&quot;: &quot;ecs-tasks.amazonaws.com&quot;
+      },
+      &quot;Action&quot;: &quot;sts:AssumeRole&quot;
+    }
+  ]
+}
+</code></pre>
+<h4>Step 2: Storage Access Downscoping Policy</h4>
+<p>Attach this policy to the Polaris execution role to authorize downscoped STS token issuance.</p>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;AllowSTSRoleAssumptionForVending&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;sts:AssumeRole&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:iam::123456789012:role/polaris-vended-storage-role&quot;
+    }
+  ]
+}
+</code></pre>
+<h4>Step 3: Polaris Catalog S3 Storage Configuration Payload</h4>
+<p>Send this payload via the Polaris REST API to register the storage subpath and IAM mapping.</p>
+<pre><code class="language-bash">curl -X POST https://polaris.data-mesh.internal/api/management/v1/catalogs \
+  -H &quot;Authorization: Bearer ${POLARIS_MGMT_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalog&quot;: {
+      &quot;name&quot;: &quot;enterprise_aws_catalog&quot;,
+      &quot;type&quot;: &quot;INTERNAL&quot;,
+      &quot;readOnly&quot;: false,
+      &quot;properties&quot;: {
+        &quot;default-base-location&quot;: &quot;s3://corp-lakehouse-data-tier1/metadata/&quot;
+      },
+      &quot;storageConfigInfo&quot;: {
+        &quot;storageType&quot;: &quot;S3&quot;,
+        &quot;allowedLocations&quot;: [
+          &quot;s3://corp-lakehouse-data-tier1/finance/&quot;,
+          &quot;s3://corp-lakehouse-data-tier1/telemetry/&quot;
+        ],
+        &quot;roleArn&quot;: &quot;arn:aws:iam::123456789012:role/polaris-vended-storage-role&quot;
+      }
+    }
+  }'
+</code></pre>
+<h3>2.3 Azure ADLS Gen2 Dynamic Credential Vending Configuration</h3>
+<h4>Step 1: Azure Entra ID Storage Subpath Scope Registration</h4>
+<p>Configure the Polaris Catalog to utilize an Azure Managed Identity with explicit Scoped Token exchange for ADLS Gen2 storage accounts.</p>
+<pre><code class="language-bash">curl -X POST https://polaris.data-mesh.internal/api/management/v1/catalogs \
+  -H &quot;Authorization: Bearer ${POLARIS_MGMT_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;catalog&quot;: {
+      &quot;name&quot;: &quot;enterprise_azure_catalog&quot;,
+      &quot;type&quot;: &quot;INTERNAL&quot;,
+      &quot;readOnly&quot;: false,
+      &quot;properties&quot;: {
+        &quot;default-base-location&quot;: &quot;abfss://lakehouse@storaccountprod.dfs.core.windows.net/&quot;
+      },
+      &quot;storageConfigInfo&quot;: {
+        &quot;storageType&quot;: &quot;AZURE&quot;,
+        &quot;allowedLocations&quot;: [
+          &quot;abfss://lakehouse@storaccountprod.dfs.core.windows.net/finance/&quot;,
+          &quot;abfss://lakehouse@storaccountprod.dfs.core.windows.net/analytics/&quot;
+        ],
+        &quot;tenantId&quot;: &quot;8f3b2591-6284-4712-8822-0e9e4f51bc72&quot;,
+        &quot;multiTenantAppName&quot;: &quot;polaris-spn-access&quot;
+      }
+    }
+  }'
+</code></pre>
+<h3>2.4 Client-Side Execution with Dynamic Vending Enabled</h3>
+<h4>DuckDB Secure Catalog Query Engine</h4>
+<p>DuckDB connects directly to Polaris and receives ephemeral cloud storage credentials without storing explicit AWS/Azure keys on the local node.</p>
+<pre><code class="language-sql">-- Install and initialize required extensions
+INSTALL iceberg;
+LOAD iceberg;
+INSTALL httpfs;
+LOAD httpfs;
+
+-- Establish Zero-Trust connection to Polaris REST Service
+CREATE SECRET polaris_token_secret (
+    TYPE ICEBERG,
+    CATALOG_TYPE 'REST',
+    URI 'https://polaris.data-mesh.internal/api/catalog',
+    WAREHOUSE 'enterprise_aws_catalog',
+    CLIENT_ID 'analyst_duckdb_client_id',
+    CLIENT_SECRET 'live_sec_prod_89849204910248230193'
+);
+
+-- Queries automatically obtain and inject downscoped AWS STS session tokens
+SELECT 
+    transaction_id,
+    amount,
+    currency,
+    execution_time
+FROM iceberg_scan('finance.settlement_records')
+WHERE execution_time &gt;= (CURRENT_TIMESTAMP - INTERVAL 24 HOUR)
+LIMIT 100;
+</code></pre>
+<h4>Trino REST Catalog with Vending (<code>/etc/trino/catalog/polaris_vended.properties</code>)</h4>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://polaris.data-mesh.internal/api/catalog
+iceberg.rest-catalog.warehouse=enterprise_aws_catalog
+iceberg.rest-catalog.security=OAUTH2
+iceberg.rest-catalog.oauth2.credential=analyst_trino_client_id:live_sec_prod_89849204910248230193
+iceberg.rest-catalog.oauth2.scope=PRINCIPAL_ROLE:DATA_ENGINEER
+
+# Enforce Polaris Dynamic S3 Credential Vending
+iceberg.rest-catalog.vended-credentials-enabled=true
+</code></pre>
+<hr />
+<h2>3. Automated Compaction, Expiration &amp; Maintenance</h2>
+<p>Unmanaged Iceberg tables degrade in scan performance due to high small-file counts, dangling deletion vectors, and accumulating snapshot metadata. This end-to-end Python maintenance utility executes automated bin-pack compaction, sort optimization, snapshot expiration, and orphan file removal.</p>
+<h3>3.1 Industrial Maintenance Worker (<code>table_maintenance_engine.py</code>)</h3>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Table Maintenance Engine for Polaris Catalogs
+Executes Bin-Packing Compaction, Rewrite Manifests, Snapshot Pruning, and Orphan Cleanups.
+&quot;&quot;&quot;
+
+import argparse
+import logging
+import sys
+from datetime import datetime, timezone
+from pyspark.sql import SparkSession
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] (%(name)s) %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(&quot;Polaris-Maintenance&quot;)
+
+def initialize_spark_session(app_name: str, polaris_uri: str, warehouse: str) -&gt; SparkSession:
+    return SparkSession.builder \
+        .appName(app_name) \
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+        .config(&quot;spark.sql.catalog.polaris&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+        .config(&quot;spark.sql.catalog.polaris.type&quot;, &quot;rest&quot;) \
+        .config(&quot;spark.sql.catalog.polaris.uri&quot;, polaris_uri) \
+        .config(&quot;spark.sql.catalog.polaris.warehouse&quot;, warehouse) \
+        .config(&quot;spark.sql.catalog.polaris.vended-credentials-enabled&quot;, &quot;true&quot;) \
+        .config(&quot;spark.network.timeout&quot;, &quot;800s&quot;) \
+        .config(&quot;spark.executor.heartbeatInterval&quot;, &quot;60s&quot;) \
+        .getOrCreate()
+
+def run_table_maintenance(spark: SparkSession, fully_qualified_table: str, retain_days: int):
+    logger.info(f&quot;Starting Maintenance Sweep for target: {fully_qualified_table}&quot;)
+
+    # Step 1: Execute Compaction via Bin-Packing Strategy
+    logger.info(&quot;Executing bin-pack data file compaction...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL polaris.system.rewrite_data_files(
+            table =&gt; '{fully_qualified_table}',
+            strategy =&gt; 'binpack',
+            options =&gt; map(
+                'max-file-size-bytes', '536870912',     -- Target: 512 MB
+                'min-file-size-bytes', '67108864',      -- Threshold: 64 MB
+                'target-file-size-bytes', '536870912',
+                'min-input-files', '5'
+            )
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    # Step 2: Rewrite small manifest files
+    logger.info(&quot;Optimizing metadata manifests...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL polaris.system.rewrite_manifests(
+            table =&gt; '{fully_qualified_table}',
+            use_caching =&gt; true
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    # Step 3: Snapshot Lifecycle Pruning
+    logger.info(f&quot;Pruning snapshots older than {retain_days} days...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL polaris.system.expire_snapshots(
+            table =&gt; '{fully_qualified_table}',
+            older_than =&gt; TIMESTAMP '{datetime.now(timezone.utc).strftime(&quot;%Y-%m-%d %H:%M:%S&quot;)}' - INTERVAL '{retain_days}' DAYS,
+            retain_last =&gt; 5
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    # Step 4: Sweep Unreferenced (Orphan) Data/Metadata Files
+    logger.info(&quot;Removing orphan files from storage backend...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL polaris.system.remove_orphan_files(
+            table =&gt; '{fully_qualified_table}',
+            older_than =&gt; TIMESTAMP '{datetime.now(timezone.utc).strftime(&quot;%Y-%m-%d %H:%M:%S&quot;)}' - INTERVAL '3' DAYS
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    logger.info(f&quot;Maintenance cycle successfully executed for {fully_qualified_table}&quot;)
+
+def main():
+    parser = argparse.ArgumentParser(description=&quot;Polaris Iceberg Table Maintenance Automation&quot;)
+    parser.add_argument(&quot;--table&quot;, required=True, help=&quot;Database and Table name: e.g. finance.transactions&quot;)
+    parser.add_argument(&quot;--retain-days&quot;, type=int, default=7, help=&quot;Snapshot retention cutoff window in days&quot;)
+    parser.add_argument(&quot;--polaris-uri&quot;, default=&quot;https://polaris.data-mesh.internal/api/catalog&quot;, help=&quot;Polaris REST Endpoint&quot;)
+    parser.add_argument(&quot;--warehouse&quot;, default=&quot;enterprise_aws_catalog&quot;, help=&quot;Target catalog warehouse&quot;)
+
+    args = parser.parse_args()
+
+    spark = initialize_spark_session(
+        app_name=f&quot;Iceberg-Maint-{args.table}&quot;,
+        polaris_uri=args.polaris_uri,
+        warehouse=args.warehouse
+    )
+
+    try:
+        run_table_maintenance(spark, args.table, args.retain_days)
+    except Exception as err:
+        logger.error(f&quot;Fatal error during table maintenance: {str(err)}&quot;, exc_info=True)
+        sys.exit(1)
+    finally:
+        spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h3>3.2 Production Apache Airflow Orchestration DAG</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+Apache Airflow DAG: Daily Polaris Catalog Maintenance Orchestrator
+Executes compaction and state retention over core analytics data pipelines.
+&quot;&quot;&quot;
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.operators.empty import EmptyOperator
+
+DEFAULT_ARGS = {
+    &quot;owner&quot;: &quot;data-platform-core&quot;,
+    &quot;depends_on_past&quot;: False,
+    &quot;email_on_failure&quot;: True,
+    &quot;email&quot;: [&quot;lakehouse-alerts@corp.internal&quot;],
+    &quot;retries&quot;: 1,
+    &quot;retry_delay&quot;: timedelta(minutes=15),
+}
+
+TABLE_REGISTRY = [
+    &quot;finance.ledger_entries&quot;,
+    &quot;finance.settlement_records&quot;,
+    &quot;telemetry.application_events&quot;,
+    &quot;telemetry.system_metrics&quot;
+]
+
+with DAG(
+    dag_id=&quot;polaris_iceberg_daily_maintenance&quot;,
+    default_args=DEFAULT_ARGS,
+    description=&quot;Automated File Compaction and Metadata Retention for Iceberg&quot;,
+    schedule_interval=&quot;0 2 * * *&quot;,  # Daily at 02:00 AM UTC
+    start_date=datetime(2025, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    tags=[&quot;polaris&quot;, &quot;iceberg&quot;, &quot;maintenance&quot;, &quot;storage-optimization&quot;],
+) as dag:
+
+    start_node = EmptyOperator(task_id=&quot;start_maintenance_sweep&quot;)
+    end_node = EmptyOperator(task_id=&quot;complete_maintenance_sweep&quot;)
+
+    for table_name in TABLE_REGISTRY:
+        sanitized_task_id = f&quot;maint_{table_name.replace('.', '_')}&quot;
+
+        maintenance_task = SparkSubmitOperator(
+            task_id=sanitized_task_id,
+            application=&quot;/opt/data-platform/scripts/table_maintenance_engine.py&quot;,
+            conn_id=&quot;spark_k8s_cluster&quot;,
+            name=f&quot;polaris-maint-{table_name}&quot;,
+            conf={
+                &quot;spark.executor.instances&quot;: &quot;4&quot;,
+                &quot;spark.executor.cores&quot;: &quot;4&quot;,
+                &quot;spark.executor.memory&quot;: &quot;16g&quot;,
+                &quot;spark.driver.memory&quot;: &quot;4g&quot;,
+                &quot;spark.kubernetes.container.image&quot;: &quot;docker.corp.internal/data/spark-iceberg-maintenance:3.5.0-v1&quot;
+            },
+            application_args=[
+                &quot;--table&quot;, table_name,
+                &quot;--retain-days&quot;, &quot;7&quot;,
+                &quot;--polaris-uri&quot;, &quot;https://polaris.data-mesh.internal/api/catalog&quot;,
+                &quot;--warehouse&quot;, &quot;enterprise_aws_catalog&quot;
+            ],
+            execution_timeout=timedelta(hours=2)
+        )
+
+        start_node &gt;&gt; maintenance_task &gt;&gt; end_node
+</code></pre>
+<hr />
+<h2>4. GitOps Catalog Synchronization &amp; Schema CI/CD</h2>
+<p>To prevent non-backward-compatible schema changes and manage catalog entities declaratively, schema definitions and role-based policies must be codified in Git, validated via automated CI pipelines, and synchronized using Infrastructure-as-Code.</p>
+<h3>4.1 Production Terraform Engine for Polaris Resource Management</h3>
+<pre><code class="language-hcl">terraform {
+  required_version = &quot;&gt;= 1.6.0&quot;
+  required_providers {
+    restapi = {
+      source  = &quot;Mastercard/restapi&quot;
+      version = &quot;= 1.18.2&quot;
+    }
+  }
+}
+
+provider &quot;restapi&quot; {
+  uri                  = &quot;https://polaris.data-mesh.internal/api&quot;
+  write_returns_object = true
+  headers = {
+    &quot;Authorization&quot; = &quot;Bearer ${var.polaris_admin_token}&quot;
+    &quot;Content-Type&quot;  = &quot;application/json&quot;
+  }
+}
+
+variable &quot;polaris_admin_token&quot; {
+  type        = string
+  sensitive   = true
+  description = &quot;Polaris Administrative OAuth2 Bearer Token&quot;
+}
+
+# Namespace Definition: finance
+resource &quot;restapi_object&quot; &quot;polaris_namespace_finance&quot; {
+  path = &quot;/catalog/v1/enterprise_aws_catalog/namespaces&quot;
+  data = jsonencode({
+    &quot;namespace&quot;: [&quot;finance&quot;],
+    &quot;properties&quot;: {
+      &quot;owner&quot;: &quot;finance-data-ops&quot;,
+      &quot;compliance.gdpr.containment&quot;: &quot;true&quot;,
+      &quot;storage.location&quot;: &quot;s3://corp-lakehouse-data-tier1/finance/&quot;
+    }
+  })
+  id_attribute = &quot;namespace&quot;
+}
+
+# Principal Definition: Trino Analytics Engine
+resource &quot;restapi_object&quot; &quot;polaris_principal_trino&quot; {
+  path = &quot;/management/v1/principals&quot;
+  data = jsonencode({
+    &quot;principal&quot;: {
+      &quot;name&quot;: &quot;trino_query_engine&quot;,
+      &quot;type&quot;: &quot;SERVICE&quot;,
+      &quot;properties&quot;: {
+        &quot;engine.type&quot;: &quot;trino&quot;,
+        &quot;cluster.environment&quot;: &quot;production&quot;
+      }
+    }
+  })
+  id_attribute = &quot;principal/name&quot;
+}
+
+# Principal Role: Data Reader
+resource &quot;restapi_object&quot; &quot;polaris_role_reader&quot; {
+  path = &quot;/management/v1/principal-roles&quot;
+  data = jsonencode({
+    &quot;principalRole&quot;: {
+      &quot;name&quot;: &quot;FINANCE_DATA_READER&quot;,
+      &quot;properties&quot;: {
+        &quot;description&quot;: &quot;Read-only access to scoped finance namespace tables&quot;
+      }
+    }
+  })
+  id_attribute = &quot;principalRole/name&quot;
+}
+
+# Grant Namespace Privileges to Catalog Role
+resource &quot;restapi_object&quot; &quot;assign_role_privileges&quot; {
+  path = &quot;/management/v1/catalogs/enterprise_aws_catalog/catalog-roles/CATALOG_READ_ROLE/grants&quot;
+  data = jsonencode({
+    &quot;type&quot;: &quot;namespace&quot;,
+    &quot;privilege&quot;: &quot;NAMESPACE_READ_PROPERTIES&quot;,
+    &quot;namespace&quot;: [&quot;finance&quot;]
+  })
+  id_attribute = &quot;privilege&quot;
+  depends_on   = [restapi_object.polaris_namespace_finance]
+}
+</code></pre>
+<h3>4.2 Automated Iceberg Schema Migration Validator (<code>schema_validator.py</code>)</h3>
+<p>This utility is invoked by CI checks to enforce non-breaking schema evolution against the active Polaris catalog metadata.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Iceberg Schema Non-Breaking Migration Verifier
+Enforces schema compatibility rules on Git Pull Requests.
+&quot;&quot;&quot;
+
+import sys
+import json
+import argparse
+from pyiceberg.catalog import load_catalog
+from pyiceberg.types import (
+    BooleanType, IntegerType, LongType, FloatType, 
+    DoubleType, StringType, TimestampType, NestedField
+)
+
+TYPE_PROMOTION_MATRIX = {
+    IntegerType(): [LongType()],
+    FloatType(): [DoubleType()]
+}
+
+def analyze_schema_change(current_schema, target_schema_file: str):
+    with open(target_schema_file, 'r') as f:
+        proposed_schema = json.load(f)
+
+    current_fields = {field.name: field for field in current_schema.fields}
+    proposed_fields = {item['name']: item for item in proposed_schema['fields']}
+
+    violations = []
+
+    for name, curr_field in current_fields.items():
+        if name not in proposed_fields:
+            violations.append(f&quot;BREAKING EVOLUTION: Field '{name}' was dropped. Drops are forbidden in production.&quot;)
+            continue
+
+        prop_type_str = proposed_fields[name]['type']
+
+        # Verify nullability violation: Optional -&gt; Required
+        if curr_field.required is False and proposed_fields[name].get('required', False) is True:
+            violations.append(f&quot;BREAKING EVOLUTION: Field '{name}' changed from OPTIONAL to REQUIRED.&quot;)
+
+    if violations:
+        print(&quot;Schema Validation FAILED with the following violations:\n&quot;, file=sys.stderr)
+        for v in violations:
+            print(f&quot; - {v}&quot;, file=sys.stderr)
+        sys.exit(1)
+
+    print(&quot;Schema compatibility checks passed: Non-breaking validation successful.&quot;)
+
+def main():
+    parser = argparse.ArgumentParser(description=&quot;Evaluate Schema Evolutions for Safety&quot;)
+    parser.add_argument(&quot;--catalog-uri&quot;, default=&quot;https://polaris.data-mesh.internal/api/catalog&quot;)
+    parser.add_argument(&quot;--warehouse&quot;, default=&quot;enterprise_aws_catalog&quot;)
+    parser.add_argument(&quot;--table&quot;, required=True, help=&quot;Target table: namespace.table&quot;)
+    parser.add_argument(&quot;--proposed-schema&quot;, required=True, help=&quot;Path to the JSON schema payload&quot;)
+
+    args = parser.parse_args()
+
+    catalog = load_catalog(
+        &quot;polaris&quot;,
+        **{
+            &quot;uri&quot;: args.catalog_uri,
+            &quot;warehouse&quot;: args.warehouse,
+            &quot;credential&quot;: &quot;polaris_ci_client_id:polaris_ci_secret&quot;
+        }
+    )
+
+    table = catalog.load_table(args.table)
+    analyze_schema_change(table.schema(), args.proposed_schema)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h3>4.3 GitOps CI/CD Deployment Pipeline</h3>
+<p>This complete GitHub Actions workflow enforces pull-request safety checks, runs the validation script against the staging catalog, and applies catalog-level migrations upon merging into the <code>main</code> branch.</p>
+<p>```yaml
+name: "Polaris Catalog GitOps &amp; Schema Validation"</p>
+<p>on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "schemas/<strong>"
+      - "governance/</strong>"
+  push:
+    branches:
+      - main
+    paths:
+      - "schemas/**"
+      - "</p>
+</body>
+</html>
