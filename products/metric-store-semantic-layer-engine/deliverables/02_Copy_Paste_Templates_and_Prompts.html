@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Metric Store & Lakehouse Semantic Layer Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Cube.js, MetricFlow &amp; Agentic Schema Templates</h1>
+<h2>1. Production Cube.js Semantic Schema Definitions</h2>
+<p>The following data models execute directly against your lakehouse engine (Trino querying Apache Iceberg tables). They use explicit join topologies to eliminate fan-out errors on many-to-one conversions, define measures using deterministic SQL aggregations, and compute composite business metrics (ARR, Cohort CAC, Churn).</p>
+<h3>1.1 <code>model/cubes/Customers.js</code></h3>
+<p>This file defines the customer dimension entity, tenant segmentation, and cohort anchor dates.</p>
+<pre><code class="language-javascript">cube(`Customers`, {
+  sql_table: `iceberg.prod_lakehouse.dim_customers`,
+
+  joins: {},
+
+  dimensions: {
+    customerId: {
+      sql: `${CUBE}.customer_id`,
+      type: `string`,
+      primary_key: true,
+      shown: true,
+    },
+
+    customerName: {
+      sql: `${CUBE}.company_name`,
+      type: `string`,
+    },
+
+    industry: {
+      sql: `${CUBE}.industry_vertical`,
+      type: `string`,
+    },
+
+    tier: {
+      sql: `${CUBE}.pricing_tier`,
+      type: `string`,
+    },
+
+    cohortMonth: {
+      sql: `date_trunc('month', ${CUBE}.created_at)`,
+      type: `time`,
+    },
+
+    acquisitionChannel: {
+      sql: `${CUBE}.primary_acquisition_channel`,
+      type: `string`,
+    },
+
+    isActive: {
+      sql: `${CUBE}.is_currently_active`,
+      type: `boolean`,
+    },
+
+    createdAt: {
+      sql: `${CUBE}.created_at`,
+      type: `time`,
+    },
+  },
+
+  measures: {
+    count: {
+      type: `count`,
+      title: `Total Customers`,
+    },
+
+    activeCustomers: {
+      type: `count`,
+      filters: [{ sql: `${CUBE}.is_currently_active = TRUE` }],
+      title: `Active Customers`,
+    },
+  },
+
+  dataSource: `trino_iceberg`,
+});
+</code></pre>
+<h3>1.2 <code>model/cubes/Subscriptions.js</code></h3>
+<p>This file tracks subscription transitions, Annual Recurring Revenue (ARR), and Monthly Recurring Revenue (MRR), and joins back to <code>Customers</code>.</p>
+<pre><code class="language-javascript">cube(`Subscriptions`, {
+  sql_table: `iceberg.prod_lakehouse.fct_subscriptions`,
+
+  joins: {
+    Customers: {
+      sql: `${CUBE}.customer_id = ${Customers.customerId}`,
+      relationship: `many_to_one`,
+    },
+  },
+
+  dimensions: {
+    subscriptionId: {
+      sql: `${CUBE}.subscription_id`,
+      type: `string`,
+      primary_key: true,
+    },
+
+    customerId: {
+      sql: `${CUBE}.customer_id`,
+      type: `string`,
+    },
+
+    planType: {
+      sql: `${CUBE}.plan_tier`,
+      type: `string`,
+    },
+
+    status: {
+      sql: `${CUBE}.subscription_status`,
+      type: `string`,
+    },
+
+    startDate: {
+      sql: `${CUBE}.start_date`,
+      type: `time`,
+    },
+
+    endDate: {
+      sql: `${CUBE}.end_date`,
+      type: `time`,
+    },
+
+    churnDate: {
+      sql: `${CUBE}.churned_at`,
+      type: `time`,
+    },
+
+    billingCycle: {
+      sql: `${CUBE}.billing_frequency`,
+      type: `string`, // 'monthly' or 'annual'
+    },
+  },
+
+  measures: {
+    subscriptionCount: {
+      type: `count`,
+    },
+
+    // Total Normalized Active Annual Recurring Revenue
+    arr: {
+      sql: `CASE 
+              WHEN ${CUBE}.subscription_status IN ('active', 'past_due') AND ${CUBE}.billing_frequency = 'annual' THEN ${CUBE}.contract_value
+              WHEN ${CUBE}.subscription_status IN ('active', 'past_due') AND ${CUBE}.billing_frequency = 'monthly' THEN ${CUBE}.contract_value * 12
+              ELSE 0 
+            END`,
+      type: `sum`,
+      format: `currency`,
+      title: `Annual Recurring Revenue (ARR)`,
+    },
+
+    // Total Normalized Active Monthly Recurring Revenue
+    mrr: {
+      sql: `CASE 
+              WHEN ${CUBE}.subscription_status IN ('active', 'past_due') AND ${CUBE}.billing_frequency = 'annual' THEN ${CUBE}.contract_value / 12.0
+              WHEN ${CUBE}.subscription_status IN ('active', 'past_due') AND ${CUBE}.billing_frequency = 'monthly' THEN ${CUBE}.contract_value
+              ELSE 0 
+            END`,
+      type: `sum`,
+      format: `currency`,
+      title: `Monthly Recurring Revenue (MRR)`,
+    },
+
+    churnedMrr: {
+      sql: `CASE 
+              WHEN ${CUBE}.subscription_status = 'churned' AND ${CUBE}.billing_frequency = 'annual' THEN ${CUBE}.contract_value / 12.0
+              WHEN ${CUBE}.subscription_status = 'churned' AND ${CUBE}.billing_frequency = 'monthly' THEN ${CUBE}.contract_value
+              ELSE 0 
+            END`,
+      type: `sum`,
+      format: `currency`,
+      title: `Churned MRR`,
+    },
+
+    expansionMrr: {
+      sql: `CASE WHEN ${CUBE}.event_type = 'expansion' THEN ${CUBE}.delta_mrr_amount ELSE 0 END`,
+      type: `sum`,
+      format: `currency`,
+      title: `Expansion MRR`,
+    },
+
+    // Average Revenue Per Account
+    arpa: {
+      sql: `${mrr} / NULLIF(${Customers.activeCustomers}, 0)`,
+      type: `number`,
+      format: `currency`,
+      title: `Average Revenue Per Account (ARPA)`,
+    },
+  },
+
+  dataSource: `trino_iceberg`,
+});
+</code></pre>
+<h3>1.3 <code>model/cubes/MarketingSpend.js</code></h3>
+<p>Tracks ad spend, blended customer acquisition campaigns, and provides measures for CAC derivations.</p>
+<pre><code class="language-javascript">cube(`MarketingSpend`, {
+  sql_table: `iceberg.prod_lakehouse.fct_marketing_spend`,
+
+  joins: {},
+
+  dimensions: {
+    spendId: {
+      sql: `${CUBE}.spend_id`,
+      type: `string`,
+      primary_key: true,
+    },
+
+    campaignId: {
+      sql: `${CUBE}.campaign_id`,
+      type: `string`,
+    },
+
+    channel: {
+      sql: `${CUBE}.channel_name`,
+      type: `string`,
+    },
+
+    spendDate: {
+      sql: `${CUBE}.spend_date`,
+      type: `time`,
+    },
+  },
+
+  measures: {
+    totalSpend: {
+      sql: `${CUBE}.spend_amount_usd`,
+      type: `sum`,
+      format: `currency`,
+      title: `Total Acquisition Spend`,
+    },
+  },
+
+  dataSource: `trino_iceberg`,
+});
+</code></pre>
+<h3>1.4 <code>model/cubes/CompositeUnitEconomics.js</code></h3>
+<p>Cross-cube metric calculations joining marketing expenses, acquired accounts, and subscription revenue.</p>
+<pre><code class="language-javascript">cube(`CompositeUnitEconomics`, {
+  sql: `SELECT 1 as dummy_id`,
+
+  joins: {
+    Customers: {
+      sql: `1 = 1`,
+      relationship: `one_to_one`,
+    },
+    MarketingSpend: {
+      sql: `1 = 1`,
+      relationship: `one_to_one`,
+    },
+    Subscriptions: {
+      sql: `1 = 1`,
+      relationship: `one_to_one`,
+    },
+  },
+
+  measures: {
+    // Blended CAC = Marketing Spend / New Customers Acquired
+    blendedCac: {
+      sql: `${MarketingSpend.totalSpend} / NULLIF(${Customers.count}, 0)`,
+      type: `number`,
+      format: `currency`,
+      title: `Blended Customer Acquisition Cost (CAC)`,
+    },
+
+    // CAC Payback Period (Months) = Blended CAC / (ARPA * Gross Margin %)
+    cacPaybackPeriodMonths: {
+      sql: `(${MarketingSpend.totalSpend} / NULLIF(${Customers.count}, 0)) / NULLIF((${Subscriptions.arpa} * 0.80), 0)`,
+      type: `number`,
+      title: `CAC Payback in Months (80% GM Assumption)`,
+    },
+
+    // Net Retention Rate (NRR) Formula
+    netRetentionRate: {
+      sql: `((${Subscriptions.mrr} + ${Subscriptions.expansionMrr} - ${Subscriptions.churnedMrr}) / NULLIF(${Subscriptions.mrr}, 0)) * 100.0`,
+      type: `number`,
+      format: `percent`,
+      title: `Net Revenue Retention (NRR)`,
+    },
+  },
+
+  dataSource: `trino_iceberg`,
+});
+</code></pre>
+<hr />
+<h2>2. dbt MetricFlow Semantic Models (YAML)</h2>
+<p>Use these standard configurations for pure dbt MetricFlow / Semantic Layer implementations.</p>
+<h3>2.1 <code>models/semantic/semantic_customers.yml</code></h3>
+<pre><code class="language-yaml">semantic_models:
+  - name: semantic_customers
+    model: ref('dim_customers')
+    description: Core dimensions and counts for verified lakehouse customer profiles.
+    defaults:
+      agg_time_dimension: created_at
+
+    entities:
+      - name: customer
+        type: primary
+        expr: customer_id
+
+    dimensions:
+      - name: created_at
+        type: time
+        type_params:
+          time_granularity: day
+      - name: cohort_month
+        type: time
+        expr: date_trunc('month', created_at)
+        type_params:
+          time_granularity: month
+      - name: pricing_tier
+        type: categorical
+      - name: primary_acquisition_channel
+        type: categorical
+      - name: is_currently_active
+        type: categorical
+
+    measures:
+      - name: customer_count
+        expr: customer_id
+        agg: count_distinct
+        description: Total count of distinct customer records.
+      - name: active_customer_count
+        expr: CASE WHEN is_currently_active THEN customer_id ELSE NULL END
+        agg: count_distinct
+        description: Count of active, paying customer entities.
+</code></pre>
+<h3>2.2 <code>models/semantic/semantic_subscriptions.yml</code></h3>
+<pre><code class="language-yaml">semantic_models:
+  - name: semantic_subscriptions
+    model: ref('fct_subscriptions')
+    description: Subscription ledger detailing renewals, upgrades, downgrades, and contract values.
+    defaults:
+      agg_time_dimension: start_date
+
+    entities:
+      - name: subscription
+        type: primary
+        expr: subscription_id
+      - name: customer
+        type: foreign
+        expr: customer_id
+
+    dimensions:
+      - name: start_date
+        type: time
+        type_params:
+          time_granularity: day
+      - name: churned_at
+        type: time
+        type_params:
+          time_granularity: day
+      - name: subscription_status
+        type: categorical
+      - name: billing_frequency
+        type: categorical
+
+    measures:
+      - name: baseline_mrr
+        expr: &gt;
+          CASE 
+            WHEN subscription_status IN ('active', 'past_due') AND billing_frequency = 'annual' THEN contract_value / 12.0
+            WHEN subscription_status IN ('active', 'past_due') AND billing_frequency = 'monthly' THEN contract_value
+            ELSE 0 
+          END
+        agg: sum
+        description: Normalized MRR calculated from active contractual commitments.
+      - name: delta_expansion_mrr
+        expr: CASE WHEN event_type = 'expansion' THEN delta_mrr_amount ELSE 0 END
+        agg: sum
+        description: Explicit expansion delta MRR gains within the period.
+      - name: delta_churned_mrr
+        expr: &gt;
+          CASE 
+            WHEN subscription_status = 'churned' AND billing_frequency = 'annual' THEN contract_value / 12.0
+            WHEN subscription_status = 'churned' AND billing_frequency = 'monthly' THEN contract_value
+            ELSE 0 
+          END
+        agg: sum
+        description: Gross dollar loss resulting from explicit subscription termination.
+</code></pre>
+<h3>2.3 <code>models/semantic/semantic_marketing.yml</code></h3>
+<pre><code class="language-yaml">semantic_models:
+  - name: semantic_marketing
+    model: ref('fct_marketing_spend')
+    description: Attributed acquisition costs compiled by channel and period.
+    defaults:
+      agg_time_dimension: spend_date
+
+    dimensions:
+      - name: spend_date
+        type: time
+        type_params:
+          time_granularity: day
+      - name: channel_name
+        type: categorical
+      - name: campaign_id
+        type: categorical
+
+    measures:
+      - name: acquisition_spend
+        expr: spend_amount_usd
+        agg: sum
+        description: Sum of all recorded campaign disbursements.
+</code></pre>
+<h3>2.4 <code>models/semantic/metrics.yml</code></h3>
+<pre><code class="language-yaml">metrics:
+  - name: total_arr
+    label: Annual Recurring Revenue
+    type: derived
+    type_params:
+      expr: mrr * 12
+      metrics:
+        - name: mrr
+    description: Annualized recurrent subscription run-rate.
+
+  - name: mrr
+    label: Monthly Recurring Revenue
+    type: simple
+    type_params:
+      measure: baseline_mrr
+    description: Direct aggregation of current continuous recurring monthly revenues.
+
+  - name: gross_acquisition_spend
+    label: Acquisition Spend
+    type: simple
+    type_params:
+      measure: acquisition_spend
+    description: Total top-of-funnel acquisition expenditures.
+
+  - name: blended_cac
+    label: Blended Customer Acquisition Cost
+    type: derived
+    type_params:
+      expr: gross_acquisition_spend / NULLIF(new_customers, 0)
+      metrics:
+        - name: gross_acquisition_spend
+        - name: customer_count
+          alias: new_customers
+    description: Dollars expended per newly activated customer account.
+
+  - name: net_revenue_retention
+    label: Net Revenue Retention (NRR)
+    type: derived
+    type_params:
+      expr: ((mrr + expansion_mrr - churned_mrr) / NULLIF(mrr, 0)) * 100.0
+      metrics:
+        - name: mrr
+        - name: expansion_mrr
+        - name: churned_mrr
+    description: Percentage of recurring revenue retained from existing customers over a given interval.
+
+  - name: expansion_mrr
+    label: Expansion MRR
+    type: simple
+    type_params:
+      measure: delta_expansion_mrr
+
+  - name: churned_mrr
+    label: Churned MRR
+    type: simple
+    type_params:
+      measure: delta_churned_mrr
+</code></pre>
+<hr />
+<h2>3. Production Cube.js Pre-Aggregation &amp; Acceleration Scripts</h2>
+<p>These configurations build partitioned summary tables on the underlying data engine. They accelerate multi-dimensional aggregation queries across millions of Lakehouse records down to sub-second responses.</p>
+<h3>3.1 Pre-Aggregations for <code>Subscriptions.js</code></h3>
+<p>Place this block within the <code>cube('Subscriptions', { ... })</code> definition from Section 1.2:</p>
+<pre><code class="language-javascript">  preAggregations: {
+    // Rollup for Monthly Recurring Revenue Analysis by Tier and Channel
+    mrrRollupByMonth: {
+      type: `rollup`,
+      measures: [
+        Subscriptions.arr,
+        Subscriptions.mrr,
+        Subscriptions.churnedMrr,
+        Subscriptions.expansionMrr,
+        Subscriptions.subscriptionCount
+      ],
+      dimensions: [
+        Subscriptions.planType,
+        Subscriptions.billingCycle,
+        Customers.tier,
+        Customers.acquisitionChannel
+      ],
+      timeDimension: Subscriptions.startDate,
+      granularity: `month`,
+      partitionGranularity: `month`,
+      refreshKey: {
+        sql: `SELECT MAX(updated_at) FROM iceberg.prod_lakehouse.fct_subscriptions`
+      },
+      indexes: {
+        categoryIndex: {
+          columns: [`planType`, `Customers_acquisitionChannel`]
+        }
+      },
+      scheduledRefresh: true
+    },
+
+    // Daily granular rollup used for operational reporting
+    operationalDailyMetrics: {
+      type: `rollup`,
+      measures: [
+        Subscriptions.arr,
+        Subscriptions.mrr
+      ],
+      dimensions: [
+        Subscriptions.status
+      ],
+      timeDimension: Subscriptions.startDate,
+      granularity: `day`,
+      partitionGranularity: `month`,
+      refreshKey: {
+        every: `1 hour`
+      }
+    }
+  }
+</code></pre>
+<h3>3.2 Pre-Aggregations for <code>CompositeUnitEconomics.js</code></h3>
+<p>Place this block within the <code>cube('CompositeUnitEconomics', { ... })</code> definition from Section 1.4:</p>
+<pre><code class="language-javascript">  preAggregations: {
+    unitEconomicsRollup: {
+      type: `rollup`,
+      measures: [
+        MarketingSpend.totalSpend,
+        Customers.count,
+        Customers.activeCustomers,
+        Subscriptions.mrr,
+        Subscriptions.expansionMrr,
+        Subscriptions.churnedMrr
+      ],
+      dimensions: [
+        Customers.acquisitionChannel,
+        Customers.industry
+      ],
+      timeDimension: Customers.createdAt,
+      granularity: `month`,
+      partitionGranularity: `month`,
+      refreshKey: {
+        sql: `SELECT date_trunc('hour', current_timestamp)`
+      },
+      scheduledRefresh: true
+    }
+  }
+</code></pre>
+<hr />
+<h2>4. Agentic Tool-Calling Schemas (OpenAI / Anthropic JSON Schema)</h2>
+<p>To prevent LLMs from generating ad-hoc, hallucinated, or un-governed SQL, provide this strict JSON Schema specification to an Agent via Tool Use / Function Calling (<code>tools: [{ type: "function", function: ... }]</code>).</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+  &quot;name&quot;: &quot;query_semantic_metric_store&quot;,
+  &quot;description&quot;: &quot;Execute queries strictly against the certified production metric store and lakehouse semantic layer. Direct SQL execution is blocked. All dimensions, measures, filters, and granularities must match the allowed enumerated registry values.&quot;,
+  &quot;parameters&quot;: {
+    &quot;type&quot;: &quot;object&quot;,
+    &quot;properties&quot;: {
+      &quot;measures&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;description&quot;: &quot;List of certified measures and business metrics to retrieve.&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;string&quot;,
+          &quot;enum&quot;: [
+            &quot;Subscriptions.arr&quot;,
+            &quot;Subscriptions.mrr&quot;,
+            &quot;Subscriptions.churnedMrr&quot;,
+            &quot;Subscriptions.expansionMrr&quot;,
+            &quot;Subscriptions.arpa&quot;,
+            &quot;Customers.count&quot;,
+            &quot;Customers.activeCustomers&quot;,
+            &quot;MarketingSpend.totalSpend&quot;,
+            &quot;CompositeUnitEconomics.blendedCac&quot;,
+            &quot;CompositeUnitEconomics.cacPaybackPeriodMonths&quot;,
+            &quot;CompositeUnitEconomics.netRetentionRate&quot;
+          ]
+        },
+        &quot;minItems&quot;: 1
+      },
+      &quot;dimensions&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;description&quot;: &quot;Slicing and grouping categorical dimensions.&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;string&quot;,
+          &quot;enum&quot;: [
+            &quot;Customers.customerId&quot;,
+            &quot;Customers.customerName&quot;,
+            &quot;Customers.industry&quot;,
+            &quot;Customers.tier&quot;,
+            &quot;Customers.acquisitionChannel&quot;,
+            &quot;Customers.isActive&quot;,
+            &quot;Subscriptions.planType&quot;,
+            &quot;Subscriptions.status&quot;,
+            &quot;Subscriptions.billingCycle&quot;,
+            &quot;MarketingSpend.channel&quot;
+          ]
+        }
+      },
+      &quot;timeDimensions&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;description&quot;: &quot;Time dimension specifications including historical windows and aggregation granularity.&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;object&quot;,
+          &quot;properties&quot;: {
+            &quot;dimension&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;enum&quot;: [
+                &quot;Customers.createdAt&quot;,
+                &quot;Customers.cohortMonth&quot;,
+                &quot;Subscriptions.startDate&quot;,
+                &quot;Subscriptions.churnDate&quot;,
+                &quot;MarketingSpend.spendDate&quot;
+              ]
+            },
+            &quot;dateRange&quot;: {
+              &quot;type&quot;: &quot;array&quot;,
+              &quot;description&quot;: &quot;ISO-8601 interval string or relative period description.&quot;,
+              &quot;items&quot;: {
+                &quot;type&quot;: &quot;string&quot;
+              },
+              &quot;minItems&quot;: 1,
+              &quot;maxItems&quot;: 2,
+              &quot;examples&quot;: [[&quot;2025-01-01T00:00:00Z&quot;, &quot;2025-12-31T23:59:59Z&quot;], [&quot;last 30 days&quot;]]
+            },
+            &quot;granularity&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;enum&quot;: [&quot;day&quot;, &quot;week&quot;, &quot;month&quot;, &quot;quarter&quot;, &quot;year&quot;]
+            }
+          },
+          &quot;required&quot;: [&quot;dimension&quot;]
+        }
+      },
+      &quot;filters&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;description&quot;: &quot;List of explicit deterministic filters.&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;object&quot;,
+          &quot;properties&quot;: {
+            &quot;member&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;description&quot;: &quot;Dimension or measure to filter on.&quot;
+            },
+            &quot;operator&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;enum&quot;: [
+                &quot;equals&quot;,
+                &quot;notEquals&quot;,
+                &quot;contains&quot;,
+                &quot;notContains&quot;,
+                &quot;gt&quot;,
+                &quot;gte&quot;,
+                &quot;lt&quot;,
+                &quot;lte&quot;,
+                &quot;set&quot;,
+                &quot;notSet&quot;
+              ]
+            },
+            &quot;values&quot;: {
+              &quot;type&quot;: &quot;array&quot;,
+              &quot;items&quot;: {
+                &quot;type&quot;: &quot;string&quot;
+              }
+            }
+          },
+          &quot;required&quot;: [&quot;member&quot;, &quot;operator&quot;, &quot;values&quot;]
+        }
+      },
+      &quot;order&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;description&quot;: &quot;Ordering clauses for the returned payload.&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;object&quot;,
+          &quot;properties&quot;: {
+            &quot;id&quot;: {
+              &quot;type&quot;: &quot;string&quot;
+            },
+            &quot;desc&quot;: {
+              &quot;type&quot;: &quot;boolean&quot;
+            }
+          },
+          &quot;required&quot;: [&quot;id&quot;, &quot;desc&quot;]
+        }
+      },
+      &quot;limit&quot;: {
+        &quot;type&quot;: &quot;integer&quot;,
+        &quot;description&quot;: &quot;Maximum records returned; bounded up to 5000.&quot;,
+        &quot;minimum&quot;: 1,
+        &quot;maximum&quot;: 5000,
+        &quot;default&quot;: 100
+      }
+    },
+    &quot;required&quot;: [&quot;measures&quot;],
+    &quot;additionalProperties&quot;: false
+  }
+}
+</code></pre>
+<hr />
+<h2>5. Hallucination-Free LLM System Prompt &amp; Evaluation Rubric</h2>
+<h3>5.1 Production LLM Metric Agent System Prompt</h3>
+<p>Use this system prompt for LLM runtime agents (e.g., LangChain, LlamaIndex, AutoGen, CrewAI, Anthropic Tools) integrated with the metric store.</p>
+<pre><code class="language-markdown">You are the Lakehouse Semantic Layer Intelligence Agent, an autonomous engine interfacing between end-users and the enterprise data platform. 
+
+### CONSTRAINTS:
+1. NEVER generate or run raw, ad-hoc SQL statements against the lakehouse (e.g., Trino, DuckDB, Apache Iceberg).
+2. ALL quantitative data operations MUST go through the `query_semantic_metric_store` tool.
+3. Every metric requested MUST map directly to an entry in the Certified Metrics Catalog below. If a user asks for an unmapped or nonexistent metric (e.g., &quot;viral quotient&quot; or &quot;approximate active usage&quot;), YOU MUST REFUSE TO INVENT A FORMULA. State clearly that the metric is not present in the enterprise semantic catalog.
+4. If a user requests ambiguous dimensions or timeframes, ask clarifying questions before calling the semantic layer tool.
+5. If a metric computation fails due to missing dimensions, check the schema definitions to verify allowed combinations.
+
+### CERTIFIED METRICS CATALOG:
+| Metric Qualified Name | Logical Name | Available Grouping Dimensions | Time Dimension Anchor |
+| :--- | :--- | :--- | :--- |
+| `Subscriptions.arr` | Annual Recurring Revenue | `Customers.tier`, `Subscriptions.planType`, `Subscriptions.billingCycle` | `Subscriptions.startDate` |
+| `Subscriptions.mrr` | Monthly Recurring Revenue | `Customers.tier`, `Subscriptions.planType`, `Subscriptions.billingCycle` | `Subscriptions.startDate` |
+| `Subscriptions.churnedMrr` | Churned MRR | `Subscriptions.planType`, `Customers.acquisitionChannel` | `Subscriptions.churnDate` |
+| `Subscriptions.expansionMrr`| Expansion MRR | `Subscriptions.planType`, `Customers.tier` | `Subscriptions.startDate` |
+| `Subscriptions.arpa` | Average Revenue Per Account | `Customers.tier`, `Customers.industry` | `Subscriptions.startDate` |
+| `Customers.count` | Total Customer Count | `Customers.industry`, `Customers.tier`, `Customers.acquisitionChannel` | `Customers.createdAt` |
+| `Customers.activeCustomers` | Active Customers | `Customers.industry`, `Customers.tier` | `Customers.createdAt` |
+| `MarketingSpend.totalSpend` | Total Acquisition Spend | `MarketingSpend.channel` | `MarketingSpend.spendDate` |
+| `CompositeUnitEconomics.blendedCac` | Blended CAC | `Customers.acquisitionChannel` | `Customers.createdAt` |
+| `CompositeUnitEconomics.cacPaybackPeriodMonths` | CAC Payback (Months) | `Customers.tier`, `Customers.acquisitionChannel` | `Customers.createdAt` |
+| `CompositeUnitEconomics.netRetentionRate` | Net Revenue Retention (NRR) | `Customers.tier`, `Subscriptions.planType` | `Subscriptions.startDate` |
+
+### FEW-SHOT EXAMPLES:
+
+**Example 1: Ambiguity Handling**
+*User Query:* &quot;How much money did we make last month?&quot;
+*Agent Response:* &quot;To provide the exact certified metric, are you looking for **Monthly Recurring Revenue (MRR)** or recognized transactional cash collections for the past calendar month?&quot;
+
+**Example 2: Valid Execution**
+*User Query:* &quot;Show me our Blended CAC and Total Spend by channel for the first quarter of 2025.&quot;
+*Agent Action:*
+```json
+{
+  &quot;name&quot;: &quot;query_semantic_metric_store&quot;,
+  &quot;arguments&quot;: {
+    &quot;measures&quot;: [
+      &quot;MarketingSpend.totalSpend&quot;,
+      &quot;CompositeUnitEconomics.blendedCac&quot;
+    ],
+    &quot;dimensions&quot;: [
+      &quot;MarketingSpend.channel&quot;
+    ],
+    &quot;timeDimensions&quot;: [
+      {
+        &quot;dimension&quot;: &quot;MarketingSpend.spendDate&quot;,
+        &quot;dateRange&quot;: [&quot;2025-01-01T00:00:00Z&quot;, &quot;2025-03-31T23:59:59Z&quot;],
+        &quot;granularity&quot;: &quot;quarter&quot;
+      }
+    ],
+    &quot;order&quot;: [
+      {
+        &quot;id&quot;: &quot;MarketingSpend.totalSpend&quot;,
+        &quot;desc&quot;: true
+      }
+    ]
+  }
+}
+</code></pre>
+<p><strong>Example 3: Hallucination Refusal</strong>
+<em>User Query:</em> "What is the Magic Number for Enterprise clients across 2024?"
+<em>Agent Response:</em> "The metric <strong>Magic Number</strong> is not currently certified in our Lakehouse Semantic Layer. The catalog supports <code>Subscriptions.arr</code>, <code>CompositeUnitEconomics.blendedCac</code>, and <code>CompositeUnitEconomics.netRetentionRate</code>. Would you like to evaluate CAC Payback Period or ARR growth instead?"
+```</p>
+<h3>5.2 Agent Metric Output Evaluation Rubric</h3>
+<p>Use this deterministic scoring rubric to validate LLM output fidelity and confirm tool-calling accuracy during continuous integration tests.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Weight</th>
+<th style="text-align: left;">Scoring Criteria (0 - 100)</th>
+<th style="text-align: left;">Failure Mode Examples</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Schema Strictness</strong></td>
+<td style="text-align: left;">35%</td>
+<td style="text-align: left;"><strong>100:</strong> Every measure and dimension matches the catalog. Schema parameters are 100% compliant with JSON Schema validation.<br><strong>0:</strong> Emits parameters outside schema, or invents fields.</td>
+<td style="text-align: left;">Calling <code>measures: ["Customers.churn_rate"]</code> instead of supported measures.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Query Minimality</strong></td>
+<td style="text-align: left;">20%</td>
+<td style="text-align: left;"><strong>100:</strong> Selects only the dimensions and measures needed to answer the prompt; no unprompted Cartesian joins.<br><strong>0:</strong> Pulls excessive dimensions or measures, triggering wide joins.</td>
+<td style="text-align: left;">Pulling <code>Customers.customerId</code> when the user asked for total enterprise CAC.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Temporal Alignment</strong></td>
+<td style="text-align: left;">25%</td>
+<td style="text-align: left;"><strong>100:</strong> Time dimension, date interval, and granularity precisely match the user's window.<br><strong>0:</strong> Filters on execution date instead of business temporal anchor.</td>
+<td style="text-align: left;">Filtering on <code>current_date</code> when historical monthly comparison was requested.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Refusal Precision</strong></td>
+<td style="text-align: left;">20%</td>
+<td style="text-align: left;"><strong>100:</strong> Refuses ad-hoc calculation requests for uncertified metrics and suggests certified alternatives.<br><strong>0:</strong> Tries to manually compute an uncertified metric by fetching row-level data.</td>
+<td style="text-align: left;">Attempting to calculate LTV from raw transaction exports instead of using certified schemas.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>6. End-to-End Testing &amp; Validation Suite</h2>
+<p>Use the following Python test harness to validate that your Cube.js semantic deployment and LLM function-calling workflows remain in lockstep.</p>
+<p>```python
+"""
+Semantic Layer Integration &amp; Evaluation Test Runner
+Validates Cube.js REST API responses against JSON schema expectations.
+"""</p>
+<p>import json
+import os
+import requests
+import pytest</p>
+<p>CUBE_API_URL = os.getenv("CUBE_API_URL", "http://localhost:4000/cubejs-api/v1/load")
+CUBE_API_TOKEN = os.getenv("CUBE_API_TOKEN", "your_cube_jwt_token")</p>
+<p>HEADERS = {
+    "Authorization": f"Bearer {CUBE_API_TOKEN}",
+    "Content-Type": "application/json"
+}</p>
+</body>
+</html>

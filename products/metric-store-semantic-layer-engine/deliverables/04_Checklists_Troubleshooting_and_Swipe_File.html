@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Metric Store & Lakehouse Semantic Layer Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Performance Audits, Latency Tuning &amp; Production Checklist</h1>
+<h2>1. Pre-Flight Production Launch Checklist</h2>
+<p>Deploying a lakehouse semantic layer into production requires strict operational tolerances across storage formats, execution engines, caching tiers, and downstream LLM consumption interfaces. This checklist establishes the definitive gating criteria for production readiness.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Subsystem</th>
+<th style="text-align: left;">Audit Verification Item</th>
+<th style="text-align: left;">Target Production Metric / Threshold</th>
+<th style="text-align: left;">Verification Command or Query</th>
+<th style="text-align: left;">Remediation Action if Failed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Iceberg Storage</strong></td>
+<td style="text-align: left;">Small File Compaction</td>
+<td style="text-align: left;">File count to data ratio: 128MB to 512MB per Parquet data file</td>
+<td style="text-align: left;"><code>SELECT file_path, file_size_in_bytes FROM "&lt;catalog&gt;"."&lt;db&gt;"."&lt;table&gt;$files" WHERE file_size_in_bytes &lt; 33554432;</code></td>
+<td style="text-align: left;">Execute <code>ALTER TABLE &lt;table&gt; EXECUTE optimize(file_size_threshold =&gt; '128MB');</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Iceberg Metadata</strong></td>
+<td style="text-align: left;">Snapshot Log Retention</td>
+<td style="text-align: left;">Snapshot history $\le$ 7 days; Manifest files $\le$ 50MB total</td>
+<td style="text-align: left;"><code>SELECT count(*) FROM "&lt;catalog&gt;"."&lt;db&gt;"."&lt;table&gt;$snapshots";</code></td>
+<td style="text-align: left;">Run <code>ALTER TABLE &lt;table&gt; EXECUTE expire_snapshots(retention_threshold =&gt; '7d');</code> followed by <code>remove_orphan_files</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Trino Engine</strong></td>
+<td style="text-align: left;">Memory Spill to Disk</td>
+<td style="text-align: left;">Active spill count = 0 during peak concurrent query load</td>
+<td style="text-align: left;"><code>SELECT query_id, spill_data_size_in_bytes FROM system.runtime.queries WHERE state = 'RUNNING' AND spill_data_size_in_bytes &gt; 0;</code></td>
+<td style="text-align: left;">Increase <code>query.max-memory-per-node</code> or redistribute cluster memory away from system reservation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Trino Engine</strong></td>
+<td style="text-align: left;">Catalog Metadata Latency</td>
+<td style="text-align: left;">Iceberg catalog metadata fetch $&lt; 150\text{ ms}$ at 95th percentile</td>
+<td style="text-align: left;">Check Trino JMX: <code>trino.plugin.iceberg:name=IcebergMetadata,type=MetadataManager</code> -&gt; <code>GetTableMetadataTime</code>.</td>
+<td style="text-align: left;">Enable <code>iceberg.metadata-cache.enabled=true</code> with a 20-minute TTL and max 1,000 cached tables in <code>iceberg.properties</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Semantic Layer</strong></td>
+<td style="text-align: left;">Pre-aggregation Hit Rate</td>
+<td style="text-align: left;">Serving tier pre-aggregate hit rate $\ge 85\%$ for BI/AI traffic</td>
+<td style="text-align: left;"><code>SELECT sum(cache_hits) * 1.0 / sum(total_requests) FROM metric_store_internal.query_telemetry WHERE window_start &gt;= now() - INTERVAL '24' HOUR;</code></td>
+<td style="text-align: left;">Run the pre-aggregation build pipeline over missed dimensional combinations; lower time granularity to hourly.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DuckDB Serving</strong></td>
+<td style="text-align: left;">Local Buffer Pool Saturation</td>
+<td style="text-align: left;">Cache buffer usage $\le 80\%$ of assigned RAM; zero OS page swapping</td>
+<td style="text-align: left;">Execute via DuckDB connection: <code>PRAGMA database_size;</code> and check system memory via OS <code>vmstat 1</code>.</td>
+<td style="text-align: left;">Increase <code>SET max_memory = 'XGB';</code> or reduce concurrency slot allocation in the gateway layer.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Agentic AI</strong></td>
+<td style="text-align: left;">Metric Schema Token Budget</td>
+<td style="text-align: left;">Injected semantic schema payload $\le 3,500\text{ tokens}$ per context window</td>
+<td style="text-align: left;">Run Python token counter (<code>tiktoken</code> with <code>cl100k_base</code>) on the exposed JSON schema payload.</td>
+<td style="text-align: left;">Apply schema pruning: hide internal technical keys, unindexed attributes, and raw dimension keys from the prompt context.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Agentic AI</strong></td>
+<td style="text-align: left;">Deterministic Generation</td>
+<td style="text-align: left;">Zero non-existent dimension or measure hallucinations in generated plans</td>
+<td style="text-align: left;">Run integration test suite against semantic compiler validator using evaluation prompt harness.</td>
+<td style="text-align: left;">Hard-fail compilation via AST validation against the semantic manifest; route query to rejection handler.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Memory Sizing Formulas &amp; Concurrency Mathematics</h2>
+<p>Improperly balanced memory allocations cause distributed engines to fail through <code>Query exceeded per-node memory limit</code> errors or trigger Linux Out-Of-Memory (OOM) killer terminations. Apply these deterministic formulas before sizing worker nodes.</p>
+<h3>Trino Engine Memory Sizing Formula</h3>
+<p>Trino requires deterministic distribution across OS reserve, JVM heap, user memory, and system memory.</p>
+<pre><code>Total Node RAM (Physical) = M_phys
+OS / Daemon Reservation    = M_os   = min(0.10 * M_phys, 16 GB)
+JVM Heap Allocation        = M_jvm  = M_phys - M_os
+Query Max Memory Per Node  = M_qmn  = M_jvm * 0.70
+System Memory Pool         = M_sys  = M_jvm * 0.30
+</code></pre>
+<p>Where concurrency ($C$) dictates the upper bound of single-query memory thresholds:</p>
+<p>$$\text{Query Max Total Memory (Cluster)} = M_{\text{qmn}} \times N_{\text{workers}} \times 0.75$$</p>
+<p>$$\text{Target Concurrency per Worker} = \left\lfloor \frac{M_{\text{jvm}} \times 0.70}{\text{P95 Query Memory Footprint}} \right\rfloor$$</p>
+<h4>Concrete Trino Production Sizing Configuration</h4>
+<p>For an AWS <code>r6i.8xlarge</code> instance (32 vCPU, 256 GB RAM):</p>
+<pre><code class="language-properties"># /etc/trino/jvm.config
+-server
+-Xmx230G
+-Xms230G
+-XX:+UseG1GC
+-XX:G1ReservePercent=15
+-XX:InitiatingHeapOccupancyPercent=40
+-XX:G1HeapRegionSize=32M
+-XX:+ExplicitGCInvokesConcurrent
+-XX:+ExitOnOutOfMemoryError
+
+# /etc/trino/config.properties
+query.max-memory=3500GB
+query.max-total-memory=4200GB
+query.max-memory-per-node=161GB
+query.max-total-memory-per-node=184GB
+memory.heap-headroom-per-node=46GB
+</code></pre>
+<h3>DuckDB In-Process Semantic Caching Tier Sizing</h3>
+<p>When utilizing embedded DuckDB nodes to serve pre-aggregated Parquet data directly to BI tools or LLM agents, sizing follows a single-process thread-to-buffer ratio:</p>
+<p>$$\text{DuckDB Memory Limit} = (\text{Allocated Process Memory}) - (\text{Thread Count} \times 256\text{ MB})$$</p>
+<pre><code class="language-sql">-- Apply immediately upon thread-pool initialization
+SET preserve_insertion_order = false;
+SET max_memory = '64GB';
+SET threads = 16;
+SET temp_directory = '/mnt/nvme/duckdb_spill';
+</code></pre>
+<h3>Pre-Aggregation Rollup Compression Ratio</h3>
+<p>To predict storage costs and scan speeds, compute the dimension cardinality expansion factor ($E$):</p>
+<p>$$E = \prod_{i=1}^{k} \min(C_{d_i}, T)$$</p>
+<p>Where $C_{d_i}$ is the distinct cardinality of dimension $i$ within time-window $T$. </p>
+<p>$$\text{Expected Footprint (Bytes)} = E \times \left( \sum_{m=1}^{n} S_m + \sum_{i=1}^{k} S_{d_i} \right) \times (1 - \text{ParquetCompressionRatio})$$</p>
+<ul>
+<li>$S_m$: Average raw byte size of measure column $m$ (typically 8 bytes for <code>DOUBLE</code> or <code>BIGINT</code>).</li>
+<li>$S_{d_i}$: Average raw byte size of dimension column $d_i$ (e.g., 16 bytes for UUIDs, 4 bytes for dates).</li>
+<li>$\text{ParquetCompressionRatio}$: Assume $0.85$ (85% reduction) for dictionary/RLE-encoded partitioned temporal data.</li>
+</ul>
+<hr />
+<h2>3. Sub-Second Latency Tuning Playbook: Pre-Aggregations &amp; Materializations</h2>
+<p>To achieve sub-second execution across billions of records, raw transactional Iceberg tables must be compiled into intermediate pre-aggregated structures, then queried directly or cached in DuckDB.</p>
+<h3>Step 1: Automated Iceberg Table Optimization</h3>
+<p>Execute this compaction script weekly or after high-volume ingest jobs to prevent small file manifest overhead:</p>
+<pre><code class="language-sql">-- Run inside Trino CLI or scheduled through an orchestrator
+ALTER TABLE metric_catalog.gold.fact_orders 
+EXECUTE optimize(
+    file_size_threshold =&gt; '134217728' -- 128MB
+);
+
+ALTER TABLE metric_catalog.gold.fact_orders 
+EXECUTE expire_snapshots(
+    retention_threshold =&gt; '3d'
+);
+
+ALTER TABLE metric_catalog.gold.fact_orders 
+EXECUTE remove_orphan_files(
+    created_before =&gt; CURRENT_TIMESTAMP - INTERVAL '2' DAY
+);
+</code></pre>
+<h3>Step 2: Deterministic Pre-Aggregation DDL (Iceberg)</h3>
+<p>Create a dimensionally aggregated rollup table partitioned by a deterministic temporal dimension.</p>
+<pre><code class="language-sql">CREATE TABLE metric_catalog.gold.agg_daily_customer_orders
+WITH (
+    format = 'PARQUET',
+    partitioning = ARRAY['order_date_day'],
+    sorted_by = ARRAY['tenant_id', 'customer_region'],
+    location = 's3://lakehouse-gold-metrics/pre_aggregations/agg_daily_customer_orders/'
+) AS 
+SELECT 
+    CAST(date_trunc('day', order_timestamp) AS DATE) AS order_date_day,
+    tenant_id,
+    customer_region,
+    customer_tier,
+    COUNT(DISTINCT order_id) AS total_order_count,
+    SUM(net_amount) AS total_net_revenue,
+    SUM(discount_amount) AS total_discount_amount,
+    COUNT(DISTINCT customer_id) AS active_purchasers
+FROM metric_catalog.gold.fact_orders
+GROUP BY 
+    CAST(date_trunc('day', order_timestamp) AS DATE),
+    tenant_id,
+    customer_region,
+    customer_tier;
+</code></pre>
+<h3>Step 3: Fast-Path Serving via Embedded DuckDB</h3>
+<p>Use DuckDB to read pre-aggregated Iceberg Parquet files directly from S3, applying predicate pushdown and zero intermediate serialization to deliver sub-100ms responses.</p>
+<pre><code class="language-python">import duckdb
+
+def query_fast_path(tenant_id: str, start_date: str, end_date: str) -&gt; list[dict]:
+    con = duckdb.connect(database=&quot;:memory:&quot;)
+
+    con.execute(&quot;&quot;&quot;
+        INSTALL httpfs;
+        LOAD httpfs;
+        SET s3_region = 'us-east-1';
+        SET s3_use_ssl = true;
+    &quot;&quot;&quot;)
+
+    query = &quot;&quot;&quot;
+        SELECT 
+            order_date_day,
+            customer_region,
+            SUM(total_net_revenue) AS revenue,
+            SUM(total_order_count) AS orders,
+            ROUND(SUM(total_net_revenue) / NULLIF(SUM(total_order_count), 0), 2) AS aov
+        FROM read_parquet('s3://lakehouse-gold-metrics/pre_aggregations/agg_daily_customer_orders/order_date_day=*/*.parquet')
+        WHERE tenant_id = $tenant_id
+          AND order_date_day BETWEEN $start_date AND $end_date
+        GROUP BY 
+            order_date_day,
+            customer_region
+        ORDER BY 
+            order_date_day ASC, 
+            revenue DESC;
+    &quot;&quot;&quot;
+
+    df = con.execute(query, {
+        &quot;tenant_id&quot;: tenant_id,
+        &quot;start_date&quot;: start_date,
+        &quot;end_date&quot;: end_date
+    }).fetchdf()
+
+    con.close()
+    return df.to_dict(orient=&quot;records&quot;)
+</code></pre>
+<hr />
+<h2>4. Semantic Query Optimization Rubrics</h2>
+<p>Before any query generated by BI or an LLM reaches storage, it must be evaluated against this optimization rubric.</p>
+<pre><code>                   Semantic Query AST Generation
+                                |
+                                v
+               [Check 1: Non-Additive Metric?]
+                               / \
+                             YES  NO
+                             /     \
+    [Apply HLL / Pushdown Split]   [Use Additive Direct Scan]
+                             \     /
+                              v   v
+                [Check 2: Join Path Cyclic?]
+                               / \
+                             YES  NO
+                             /     \
+      [Route via Bridge Table]     [Standard Join Tree]
+                             \     /
+                              v   v
+                [Check 3: Predicate Pushdown?]
+                               / \
+                             YES  NO
+                             /     \
+             [Inject Partition]     [Rewrite Filter Tree]
+                               \   /
+                                 v
+                     [Explain Plan Execution]
+                                 |
+                                 v
+               Cost Threshold &gt; Max Allowed Cost?
+                               / \
+                             YES  NO
+                             /     \
+       [Rewrite: Materialize Scan]  [Submit to Trino/DuckDB Engine]
+</code></pre>
+<h3>Rubric Execution Criteria</h3>
+<ol>
+<li><strong>Partition Pruning Enforcement</strong>: <ul>
+<li><em>Violation</em>: Missing temporal filters on Iceberg partition columns (<code>order_timestamp</code>, <code>event_date</code>).</li>
+<li><em>Resolution</em>: Inject default lookback constraints (e.g., <code>WHERE event_date &gt;= CURRENT_DATE - INTERVAL '30' DAY</code>) during AST compilation.</li>
+</ul>
+</li>
+<li><strong>Projection Pushdown Audit</strong>:<ul>
+<li><em>Violation</em>: <code>SELECT *</code> emissions from intermediate semantic nodes.</li>
+<li><em>Resolution</em>: Prune unused measures and unreferenced dimension foreign keys before building the SQL text.</li>
+</ul>
+</li>
+<li><strong>Cross-Join Elimination</strong>:<ul>
+<li><em>Violation</em>: Joining dimensions lacking direct relationships in the semantic model graph without traversing intermediate fact nodes.</li>
+<li><em>Resolution</em>: Throw a semantic compilation error (<code>E_UNCONNECTED_NODES</code>) rather than emitting Cartesian products.</li>
+</ul>
+</li>
+</ol>
+<hr />
+<h2>5. Debugging Swipe File: Anti-Patterns &amp; Root-Cause Fixes</h2>
+<h3>Anti-Pattern 1: The Chasm Trap (Fan-Out Aggregation Multipliers)</h3>
+<p><strong>Problem Description:</strong> A user asks for <code>Total Net Revenue</code> (from <code>fact_orders</code>) alongside <code>Total Support Tickets Raised</code> (from <code>fact_support_tickets</code>) sliced by <code>Customer</code>. Because one customer has multiple orders and multiple support tickets, joining <code>fact_orders</code> directly to <code>fact_support_tickets</code> on <code>customer_id</code> produces a Cartesian product between the two child tables, multiplying revenue and support counts exponentially.</p>
+<h4>The Broken SQL</h4>
+<pre><code class="language-sql">-- WRONG: Results in gross metric inflation
+SELECT 
+    c.customer_id,
+    c.customer_name,
+    SUM(o.net_amount) AS broken_inflated_revenue,
+    COUNT(DISTINCT t.ticket_id) AS ticket_count
+FROM metric_catalog.gold.dim_customers c
+LEFT JOIN metric_catalog.gold.fact_orders o ON c.customer_id = o.customer_id
+LEFT JOIN metric_catalog.gold.fact_support_tickets t ON c.customer_id = t.customer_id
+GROUP BY 1, 2;
+</code></pre>
+<h4>The Production-Grade Semantic Layer Fix</h4>
+<p>The engine must implement <strong>Symmetric Aggregations</strong> or use <strong>Isolated Common Table Expression (CTE) Subqueries</strong> joined on the shared conformable dimension:</p>
+<pre><code class="language-sql">-- CORRECT: Isolate aggregation contexts before joining
+WITH metric_orders AS (
+    SELECT 
+        customer_id,
+        SUM(net_amount) AS total_revenue
+    FROM metric_catalog.gold.fact_orders
+    GROUP BY customer_id
+),
+metric_tickets AS (
+    SELECT 
+        customer_id,
+        COUNT(ticket_id) AS total_tickets
+    FROM metric_catalog.gold.fact_support_tickets
+    GROUP BY customer_id
+)
+SELECT 
+    c.customer_id,
+    c.customer_name,
+    COALESCE(mo.total_revenue, 0.0) AS total_net_revenue,
+    COALESCE(mt.total_tickets, 0) AS total_support_tickets
+FROM metric_catalog.gold.dim_customers c
+LEFT JOIN metric_orders mo ON c.customer_id = mo.customer_id
+LEFT JOIN metric_tickets mt ON c.customer_id = mt.customer_id;
+</code></pre>
+<hr />
+<h3>Anti-Pattern 2: Non-Additive Metric Mismatches (Count Distinct Over Rollups)</h3>
+<p><strong>Problem Description:</strong> A semantic engine uses a daily rollup pre-aggregation table containing a column <code>daily_active_users</code> (calculated via <code>COUNT(DISTINCT user_id)</code>). When the user asks for <em>Monthly Active Users (MAU)</em>, the engine sums the daily distinct counts. This is mathematically invalid because users active on multiple days are double counted.</p>
+<h4>The Broken SQL</h4>
+<pre><code class="language-sql">-- WRONG: Summing distinct counts introduces duplicate user identities across dates
+SELECT 
+    date_trunc('month', order_date_day) AS order_month,
+    SUM(daily_active_users) AS invalid_mau
+FROM metric_catalog.gold.agg_daily_user_metrics
+GROUP BY 1;
+</code></pre>
+<h4>The Production-Grade Semantic Layer Fix</h4>
+<p>To maintain fast pre-aggregations without dropping back to raw transactional fact tables, use <strong>HyperLogLog (HLL)</strong> state sketches. Store the serialized sketch binary directly in the Iceberg rollup table and re-aggregate sketches at query time.</p>
+<pre><code class="language-sql">-- Step 1: Materialization Job (Pre-aggregation build)
+CREATE TABLE metric_catalog.gold.agg_daily_user_sketches
+WITH (
+    format = 'PARQUET',
+    partitioning = ARRAY['order_date_day']
+) AS 
+SELECT 
+    CAST(date_trunc('day', activity_timestamp) AS DATE) AS order_date_day,
+    tenant_id,
+    cast(approx_set(user_id) AS varbinary) AS hll_user_sketch
+FROM metric_catalog.gold.fact_user_activity
+GROUP BY 1, 2;
+
+-- Step 2: Query-Time Execution (Trino Semantic Engine Compilation)
+SELECT 
+    date_trunc('month', order_date_day) AS order_month,
+    cardinality(merge(cast(hll_user_sketch AS HyperLogLog))) AS precise_mau
+FROM metric_catalog.gold.agg_daily_user_sketches
+WHERE tenant_id = 'tenant_enterprise_01'
+  AND order_date_day BETWEEN DATE '2024-01-01' AND DATE '2024-03-31'
+GROUP BY 1;
+</code></pre>
+<hr />
+<h3>Anti-Pattern 3: Circular Dependencies in Semantic Layer Graph DAGs</h3>
+<p><strong>Problem Description:</strong> Model definitions create cycles when dimensions join to facts which join to other dimensions that circularly reference the original fact. This causes infinite recursion inside the semantic layer compiler's Abstract Syntax Tree (AST) parser.</p>
+<pre><code>[dim_organizations] 
+      | (1:N)
+      v
+[fact_subscriptions] ---&gt; [dim_plans] 
+      ^                         |
+      |-------------------------| (Cyclic reference: Plan requires Account Org context)
+</code></pre>
+<h4>Production Python Graph Validator (Prevents Circular Joins at Compile Time)</h4>
+<p>Implement this Directed Acyclic Graph (DAG) validator within your metric engine ingestion pipeline:</p>
+<pre><code class="language-python">from collections import defaultdict, deque
+
+class SemanticModelCycleValidator:
+    def __init__(self):
+        self.adjacency_list = defaultdict(list)
+        self.in_degree = defaultdict(int)
+        self.nodes = set()
+
+    def add_relationship(self, from_node: str, to_node: str):
+        self.nodes.add(from_node)
+        self.nodes.add(to_node)
+        self.adjacency_list[from_node].append(to_node)
+        self.in_degree[to_node] += 1
+        if from_node not in self.in_degree:
+            self.in_degree[from_node] = 0
+
+    def validate_acyclic(self) -&gt; None:
+        &quot;&quot;&quot;
+        Validates topological sorting using Kahn's algorithm.
+        Raises ValueError if a circular join dependency is detected.
+        &quot;&quot;&quot;
+        in_degree_copy = self.in_degree.copy()
+        queue = deque([node for node in self.nodes if in_degree_copy[node] == 0])
+        visited_count = 0
+
+        while queue:
+            current = queue.popleft()
+            visited_count += 1
+            for neighbor in self.adjacency_list[current]:
+                in_degree_copy[neighbor] -= 1
+                if in_degree_copy[neighbor] == 0:
+                    queue.append(neighbor)
+
+        if visited_count != len(self.nodes):
+            cyclic_nodes = [node for node, deg in in_degree_copy.items() if deg &gt; 0]
+            raise ValueError(
+                f&quot;FATAL: Circular join graph dependency detected in Semantic Layer manifest. &quot;
+                f&quot;Offending cyclical nodes: {cyclic_nodes}. Break the cycle using role-playing dimensions &quot;
+                f&quot;or isolated CTE subquery definitions.&quot;
+            )
+
+# Production assertion harness
+validator = SemanticModelCycleValidator()
+validator.add_relationship(&quot;dim_organizations&quot;, &quot;fact_subscriptions&quot;)
+validator.add_relationship(&quot;fact_subscriptions&quot;, &quot;dim_plans&quot;)
+# Introduce the break: Instead of pointing dim_plans back to fact_subscriptions,
+# define an aliased/role-playing node:
+validator.add_relationship(&quot;dim_plans&quot;, &quot;dim_organizations_billing_context&quot;)
+validator.validate_acyclic() # Passes cleanly
+</code></pre>
+<hr />
+<h3>Anti-Pattern 4: Late-Arriving Fact Rows Causing Silent Data Degradation</h3>
+<p><strong>Problem Description:</strong> A streaming or batch micro-partition ingestion job writes records with event timestamps occurring 48 hours in the past into an Iceberg table. If your pre-aggregation tables rely on a simple <code>order_timestamp &gt;= CURRENT_DATE - INTERVAL '1' DAY</code> watermark, late-arriving events are ignored in rollups, leading to discrepancies between the raw table and the pre-aggregation tier.</p>
+<h4>Production Self-Healing Merge (Trino SQL)</h4>
+<p>Run this idempotent reconciliation script on a scheduled 6-hour lookback window to absorb late-arriving records into the pre-aggregated summary layer:</p>
+<pre><code class="language-sql">MERGE INTO metric_catalog.gold.agg_daily_customer_orders target
+USING (
+    SELECT 
+        CAST(date_trunc('day', order_timestamp) AS DATE) AS order_date_day,
+        tenant_id,
+        customer_region,
+        customer_tier,
+        COUNT(DISTINCT order_id) AS total_order_count,
+        SUM(net_amount) AS total_net_revenue,
+        SUM(discount_amount) AS total_discount_amount,
+        COUNT(DISTINCT customer_id) AS active_purchasers
+    FROM metric_catalog.gold.fact_orders
+    WHERE order_timestamp &gt;= CURRENT_TIMESTAMP - INTERVAL '3' DAY
+    GROUP BY 
+        CAST(date_trunc('day', order_timestamp) AS DATE),
+        tenant_id,
+        customer_region,
+        customer_tier
+) source
+ON (
+    target.order_date_day = source.order_date_day AND
+    target.tenant_id = source.tenant_id AND
+    target.customer_region = source.customer_region AND
+    target.customer_tier = source.customer_tier
+)
+WHEN MATCHED THEN
+    UPDATE SET 
+        total_order_count = source.total_order_count,
+        total_net_revenue = source.total_net_revenue,
+        total_discount_amount = source.total_discount_amount,
+        active_purchasers = source.active_purchasers
+WHEN NOT MATCHED THEN
+    INSERT (
+        order_date_day, 
+        tenant_id, 
+        customer_region, 
+        customer_tier, 
+        total_order_count, 
+        total_net_revenue, 
+        total_discount_amount, 
+        active_purchasers
+    )
+    VALUES (
+        source.order_date_day, 
+        source.tenant_id, 
+        source.customer_region, 
+        source.customer_tier, 
+        source.total_order_count, 
+        source.total_net_revenue, 
+        source.total_discount_amount, 
+        source.active_purchasers
+    );
+</code></pre>
+<hr />
+<h2>6. AI Agent Semantic Validation System Prompt</h2>
+<p>When routing user questions to an LLM for metric generation, enforce this system prompt. It prevents hallucinated entities and mandates output compatible with the semantic engine compiler.</p>
+<pre><code class="language-markdown">You are the deterministic semantic query planner for a production metric store.
+Your job is to translate user natural language questions into an intermediate semantic query AST (Abstract Syntax Tree) represented as JSON.
+
+STRICT OPERATIONAL DIRECTIVES:
+1. ONLY reference measures, dimensions, and filters defined explicitly in the SEMANTIC SCHEMA below.
+2. NEVER generate raw SQL tables, joins, or arbitrary column names.
+3. If the user query is ambiguous, select the most constrained time window and lowest grain aggregation available.
+4. Non-additive measures (e.g., Distinct Counts, Percentiles) MUST NOT be combined across disparate dimensions without explicit grouping.
+5. If the request requires a measure or dimension that does not exist in the manifest, reject the request with error code &quot;METRIC_NOT_FOUND&quot;.
+
+### SEMANTIC SCHEMA MANIFEST:
+{
+  &quot;semantic_models&quot;: [
+    {
+      &quot;name&quot;: &quot;orders&quot;,
+      &quot;measures&quot;: [
+        {&quot;name&quot;: &quot;net_revenue&quot;, &quot;agg&quot;: &quot;SUM&quot;, &quot;data_type&quot;: &quot;DOUBLE&quot;},
+        {&quot;name&quot;: &quot;order_count&quot;, &quot;agg&quot;: &quot;COUNT_DISTINCT&quot;, &quot;data_type&quot;: &quot;BIGINT&quot;},
+        {&quot;name&quot;: &quot;average_order_value&quot;, &quot;expr&quot;: &quot;net_revenue / order_count&quot;, &quot;data_type&quot;: &quot;DOUBLE&quot;}
+      ],
+      &quot;dimensions&quot;: [
+        {&quot;name&quot;: &quot;tenant_id&quot;, &quot;type&quot;: &quot;CATEGORICAL&quot;},
+        {&quot;name&quot;: &quot;customer_region&quot;, &quot;type&quot;: &quot;CATEGORICAL&quot;},
+        {&quot;name&quot;: &quot;customer_tier&quot;, &quot;type&quot;: &quot;CATEGORICAL&quot;},
+        {&quot;name&quot;: &quot;order_timestamp&quot;, &quot;type&quot;: &quot;TEMPORAL&quot;}
+      ]
+    }
+  ]
+}
+
+### REQUIRED OUTPUT FORMAT:
+Emit ONLY valid JSON using this structure:
+{
+  &quot;model&quot;: &quot;orders&quot;,
+  &quot;measures&quot;: [&quot;net_revenue&quot;],
+  &quot;dimensions&quot;: [&quot;customer_region&quot;],
+  &quot;time_dimension&quot;: {
+    &quot;dimension&quot;: &quot;order_timestamp&quot;,
+    &quot;granularity&quot;: &quot;month&quot;,
+    &quot;date_range&quot;: {
+      &quot;start&quot;: &quot;2024-01-01&quot;,
+      &quot;end&quot;: &quot;2024-03-31&quot;
+    }
+  },
+  &quot;filters&quot;: [
+    {&quot;dimension&quot;: &quot;tenant_id&quot;, &quot;operator&quot;: &quot;EQUALS&quot;, &quot;value&quot;: &quot;acme_corp&quot;}
+  ],
+  &quot;order_by&quot;: [
+    {&quot;field&quot;: &quot;net_revenue&quot;, &quot;direction&quot;: &quot;DESC&quot;}
+  ],
+  &quot;limit&quot;: 100
+}
+</code></pre>
+<hr />
+<h2>7. Operational Incident Runbook</h2>
+<p>Execute these steps during a high-severity metric engine incident.</p>
+<pre><code>                       Production Outage / Latency Alert
+                                       |
+                                       v
+               +-----------------------------------------------+
+               | Check System Health: Trino UI / Cluster Stats |
+               +-----------------------------------------------+
+                                       |
+                   Query Queue Time &gt; 2000ms or Queries Failing?
+                                      / \
+                                    YES  NO
+                                    /     \
+                                   /       v
+                                  /  [Check DuckDB / Edge Gateway Logs]
+                                 /   - Buffer limits hit?
+                                /    - Cache hit rate drops?
+                               v     - Restart Edge Gateway processes.
+      +-----------------------------------------------------+
+      | 1. Check Trino System Spill and Running Query Count |
+      |    `system.runtime.queries`                         |
+      +-----------------------------------------------------+
+                               |
+              Are queries spilling to disk or hung?
+                              / \
+                            YES  NO
+                            /     \
+                           v       v
++-------------------------------+ +------------------------------------+
+| 2. Kill offending long-running| | 3. Check Iceberg Metadata Latency  |
+|    queries:                   | |    - Snapshot count &gt; 10,000?      |
+|    `CALL system.runtime.kill_ | |    - Manifest list &gt; 100MB?        |
+|     query('query_id');`       | +------------------------------------+
++-------------------------------+                    |
+               |                        Snapshot bloated?
+               v                                    / \
++-------------------------------+                 YES  NO
+| Restart Trino worker pool     |                 /     \
+| with clean JVM memory state.  |                v       v
++-------------------------------+   +----------------+ +---------------+
+                                    | Run Iceberg    | | Check Catalog |
+                                    | maintenance:   | | connectivity  |
+                                    | expire_        | | (Hive/Glue/   |
+                                    | snapshots()    | | Nessie).      |
+                                    +----------------+ +---------------+
+</code></pre>
+<h3>Remediation Protocol: Emergency Pre-Aggregation Bypass</h3>
+<p>If pre-aggregations are corrupted, unaligned, or failing after an upstream schema migration, invoke this runtime fallback flag directly in your metric engine configuration layer:</p>
+<pre><code class="language-json">{
+  &quot;semantic_engine_flags&quot;: {
+    &quot;force_direct_lakehouse_scan&quot;: true,
+    &quot;bypass_preaggregations&quot;: true,
+    &quot;max_allowed_scan_window_days&quot;: 14,
+    &quot;enforce_partition_predicates&quot;: true,
+    &quot;concurrency_limit_override&quot;: 10
+  }
+}
+</code></pre>
+<p>This configuration protects the Trino cluster from unbounded table scans while routing critical user traffic directly around corrupted rollup tables to base Iceberg partitions.</p>
+</body>
+</html>

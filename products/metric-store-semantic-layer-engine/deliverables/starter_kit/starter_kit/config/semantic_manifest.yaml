@@ -1,0 +1,93 @@
+version: "1.0"
+models:
+  - name: orders
+    table: data/lakehouse/orders.parquet
+    primary_key: order_id
+    dimensions:
+      - name: order_id
+        type: string
+        expr: order_id
+      - name: customer_id
+        type: string
+        expr: customer_id
+      - name: created_at
+        type: timestamp
+        expr: order_timestamp
+      - name: status
+        type: string
+        expr: status
+    measures:
+      - name: total_gross_amount
+        expr: gross_amount
+        agg: sum
+      - name: total_discount
+        expr: discount_amount
+        agg: sum
+      - name: order_count
+        expr: order_id
+        agg: count_distinct
+
+  - name: customers
+    table: data/lakehouse/customers.parquet
+    primary_key: customer_id
+    dimensions:
+      - name: customer_id
+        type: string
+        expr: customer_id
+      - name: customer_tier
+        type: string
+        expr: tier
+      - name: country
+        type: string
+        expr: country
+    measures:
+      - name: customer_count
+        expr: customer_id
+        agg: count_distinct
+
+  - name: subscriptions
+    table: data/lakehouse/subscriptions.parquet
+    primary_key: subscription_id
+    dimensions:
+      - name: subscription_id
+        type: string
+        expr: subscription_id
+      - name: is_active
+        type: boolean
+        expr: is_active
+      - name: renew_date
+        type: timestamp
+        expr: renew_date
+    measures:
+      - name: active_sub_count
+        expr: CASE WHEN is_active THEN subscription_id ELSE NULL END
+        agg: count_distinct
+      - name: mrr_amount
+        expr: monthly_fee
+        agg: sum
+
+joins:
+  - left: orders
+    right: customers
+    on: orders.customer_id = customers.customer_id
+    type: left
+  - left: orders
+    right: subscriptions
+    on: orders.customer_id = subscriptions.customer_id
+    type: left
+
+metrics:
+  - name: net_revenue
+    description: Total revenue net of customer discounts.
+    formula: total_gross_amount - total_discount
+    required_measures: [total_gross_amount, total_discount]
+
+  - name: active_subscribers
+    description: Count of distinct customers with currently active recurring subscriptions.
+    formula: active_sub_count
+    required_measures: [active_sub_count]
+
+  - name: arpu
+    description: Average Revenue Per Customer.
+    formula: (total_gross_amount - total_discount) / NULLIF(customer_count, 0)
+    required_measures: [total_gross_amount, total_discount, customer_count]
