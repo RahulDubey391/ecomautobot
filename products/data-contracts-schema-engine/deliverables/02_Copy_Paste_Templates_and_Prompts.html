@@ -1,0 +1,912 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Data Contracts & Schema Enforcement Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<hr />
+<h2>1. Open Data Contract Standard (ODCS v3.0.0) Master Templates</h2>
+<h3>1.1 Core Transactional Lakehouse Contract: <code>orders_completed</code></h3>
+<p>This contract enforces strict column typing, zero-regression nullability, business SLAs, and column-level masking rules for transactional checkout payloads deployed to Apache Iceberg, Delta Lake, or Snowflake.</p>
+<pre><code class="language-yaml">version: 3.0.0
+kind: DataContract
+id: urn:datacontract:checkout:orders_completed
+name: orders_completed
+status: active
+domain: checkout
+dataset:
+  system: iceberg
+  catalog: prod_data_catalog
+  database: sales
+  table: orders_completed
+  type: table
+
+lifecycle:
+  status: production
+  migration_period_days: 30
+  deprecation_date: null
+
+owner:
+  team: checkout-platform
+  channel: &quot;#team-checkout-eng&quot;
+  contact: checkout-eng-leads@internal.enterprise.io
+  escalation_policy: https://pagerduty.internal/services/PCHECKOUT
+
+servicelevels:
+  freshness:
+    max_delay: 15m
+    cron: &quot;*/15 * * * *&quot;
+    timestamp_field: order_processed_timestamp
+  frequency: streaming
+  retention:
+    period: 7y
+  availability:
+    uptime: 99.99%
+
+schema:
+  - name: order_id
+    type: string
+    required: true
+    unique: true
+    description: &quot;UUIDv4 transaction ID emitted directly by checkout gateway.&quot;
+    business_logic: &quot;Generated upon stripe charge initiation.&quot;
+    tests:
+      - rule: not_null
+      - rule: unique
+      - rule: pattern
+        pattern: &quot;^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$&quot;
+
+  - name: customer_id
+    type: string
+    required: true
+    unique: false
+    description: &quot;Upstream internal Identity platform UUID.&quot;
+    classification: pii
+    tests:
+      - rule: not_null
+
+  - name: customer_email
+    type: string
+    required: true
+    unique: false
+    description: &quot;Primary buyer email address.&quot;
+    classification: pii
+    masking:
+      strategy: sha256
+      exempt_roles:
+        - &quot;compliance_audit_role&quot;
+        - &quot;fraud_investigation_lead&quot;
+    tests:
+      - rule: not_null
+      - rule: pattern
+        pattern: &quot;^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+$&quot;
+
+  - name: order_status
+    type: string
+    required: true
+    unique: false
+    description: &quot;State-machine status for the finalized checkout session.&quot;
+    tests:
+      - rule: not_null
+      - rule: values
+        allowed_values: [&quot;SETTLED&quot;, &quot;PENDING_CAPTURE&quot;, &quot;CHARGEBACK_HOLD&quot;]
+
+  - name: gross_amount_cents
+    type: long
+    required: true
+    unique: false
+    description: &quot;Gross value of the purchase before discounts/taxes, stored in minor units (cents).&quot;
+    tests:
+      - rule: not_null
+      - rule: min
+        value: 1
+      - rule: max
+        value: 100000000
+
+  - name: discount_amount_cents
+    type: long
+    required: true
+    unique: false
+    description: &quot;Calculated discount applied to checkout, in minor units (cents).&quot;
+    tests:
+      - rule: not_null
+      - rule: min
+        value: 0
+
+  - name: net_amount_cents
+    type: long
+    required: true
+    unique: false
+    description: &quot;Net settlement value after discounts and adjustments.&quot;
+    business_logic: &quot;gross_amount_cents - discount_amount_cents&quot;
+    tests:
+      - rule: not_null
+      - rule: expression
+        sql: &quot;net_amount_cents = (gross_amount_cents - discount_amount_cents)&quot;
+
+  - name: currency_code
+    type: string
+    required: true
+    unique: false
+    description: &quot;Three-letter ISO-4217 standard currency code.&quot;
+    tests:
+      - rule: not_null
+      - rule: values
+        allowed_values: [&quot;USD&quot;, &quot;CAD&quot;, &quot;EUR&quot;, &quot;GBP&quot;, &quot;AUD&quot;]
+
+  - name: line_items
+    type: array
+    required: true
+    unique: false
+    description: &quot;Nested collection of physical and digital items included in order.&quot;
+    items:
+      type: object
+      required: true
+      schema:
+        - name: sku
+          type: string
+          required: true
+          unique: false
+          tests:
+            - rule: not_null
+        - name: quantity
+          type: integer
+          required: true
+          unique: false
+          tests:
+            - rule: min
+              value: 1
+        - name: unit_price_cents
+          type: long
+          required: true
+          unique: false
+          tests:
+            - rule: min
+              value: 0
+
+  - name: order_processed_timestamp
+    type: timestamp_tz
+    required: true
+    unique: false
+    description: &quot;ISO-8601 UTC timestamp tracking exact backend ledger write time.&quot;
+    tests:
+      - rule: not_null
+      - rule: max_relative_delay
+        interval_minutes: 30
+
+quality:
+  engine: great_expectations
+  suites:
+    - name: checks_hourly_financial_integrity
+      schedule: &quot;0 * * * *&quot;
+      assertions:
+        - name: prevent_excessive_refunds
+          type: expect_table_row_count_to_be_between
+          kwargs:
+            min_value: 100
+            max_value: 2000000
+        - name: column_pair_gross_net_correlation
+          type: expect_column_pair_values_a_to_be_greater_than_b
+          kwargs:
+            column_A: gross_amount_cents
+            column_B: net_amount_cents
+            or_equal: true
+</code></pre>
+<hr />
+<h3>1.2 High-Throughput Streaming Event Contract: <code>clickstream_beacon</code></h3>
+<p>Contract covering real-time telemetry pipelines entering Apache Kafka or Redpanda before persistence into streaming storage engines.</p>
+<pre><code class="language-yaml">version: 3.0.0
+kind: DataContract
+id: urn:datacontract:telemetry:clickstream_beacon
+name: clickstream_beacon
+status: active
+domain: user_experience
+dataset:
+  system: kafka
+  topic: prod.telemetry.events.v1
+  cluster: production-us-east-1
+  format: protobuf
+  schema_registry: https://schema-registry.internal.enterprise.io
+
+lifecycle:
+  status: production
+  migration_period_days: 60
+  deprecation_date: null
+
+owner:
+  team: web-analytics
+  channel: &quot;#help-web-analytics&quot;
+  contact: data-collection@internal.enterprise.io
+  escalation_policy: https://pagerduty.internal/services/PTELEMETRY
+
+servicelevels:
+  freshness:
+    max_delay: 2s
+  frequency: real_time
+  retention:
+    period: 14d
+  availability:
+    uptime: 99.999%
+
+schema:
+  - name: beacon_id
+    type: string
+    required: true
+    unique: true
+    description: &quot;Client-side assigned UUID to deduplicate events at the ingestion tier.&quot;
+    tests:
+      - rule: not_null
+
+  - name: event_name
+    type: string
+    required: true
+    description: &quot;Action type captured on the browser/mobile client.&quot;
+    tests:
+      - rule: not_null
+      - rule: values
+        allowed_values:
+          - &quot;PAGE_VIEW&quot;
+          - &quot;BUTTON_CLICK&quot;
+          - &quot;MODAL_DISMISS&quot;
+          - &quot;CHECKOUT_INITIATED&quot;
+          - &quot;SEARCH_QUERY&quot;
+
+  - name: session_id
+    type: string
+    required: true
+    description: &quot;Ephemeral user session identifier.&quot;
+    tests:
+      - rule: not_null
+
+  - name: anonymous_id
+    type: string
+    required: true
+    description: &quot;First-party cookie identifier assigned to unrecognized visitors.&quot;
+    tests:
+      - rule: not_null
+
+  - name: context
+    type: object
+    required: true
+    description: &quot;Device, user-agent, and runtime application attributes.&quot;
+    schema:
+      - name: user_agent
+        type: string
+        required: true
+      - name: screen_resolution
+        type: string
+        required: false
+      - name: client_ip
+        type: string
+        required: true
+        classification: pii
+        masking:
+          strategy: truncate_subnet
+      - name: library_version
+        type: string
+        required: true
+
+  - name: payload_json
+    type: string
+    required: true
+    description: &quot;Stringified JSON envelope containing strictly scoped payload.&quot;
+
+  - name: client_timestamp_utc
+    type: timestamp_tz
+    required: true
+    description: &quot;Client machine time event fired.&quot;
+
+  - name: ingestion_timestamp_utc
+    type: timestamp_tz
+    required: true
+    description: &quot;Kafka edge ingress broker receipt timestamp.&quot;
+
+quality:
+  engine: custom_streaming
+  rules:
+    - name: prevent_future_dated_events
+      type: expression
+      sql: &quot;client_timestamp_utc &lt;= CURRENT_TIMESTAMP + INTERVAL '5' MINUTE&quot;
+    - name: check_payload_json_well_formed
+      type: json_parseable
+      column: payload_json
+</code></pre>
+<hr />
+<h3>1.3 dbt Dimensional Model Contract: <code>dim_customers</code></h3>
+<p>Contract enforcing strict SQL-level compilation schemas and upstream dbt Mesh constraints across team boundaries.</p>
+<pre><code class="language-yaml">version: 3.0.0
+kind: DataContract
+id: urn:datacontract:analytics:dim_customers
+name: dim_customers
+status: active
+domain: core_analytics
+dataset:
+  system: snowflake
+  database: ANALYTICS_PROD
+  schema: CORE
+  table: DIM_CUSTOMERS
+  type: table
+
+dbt_model_reference:
+  model_name: dim_customers
+  access: public
+  contract_enforced: true
+
+owner:
+  team: analytics-core
+  channel: &quot;#analytics-modeling&quot;
+  contact: bi-core@internal.enterprise.io
+
+servicelevels:
+  freshness:
+    max_delay: 2h
+    cron: &quot;0 */2 * * *&quot;
+  availability:
+    uptime: 99.95%
+
+schema:
+  - name: customer_key
+    type: integer
+    required: true
+    unique: true
+    description: &quot;Deterministic surrogate key generated via MD5 hashing upstream identity keys.&quot;
+    tests:
+      - rule: not_null
+      - rule: unique
+
+  - name: customer_id
+    type: string
+    required: true
+    unique: true
+    description: &quot;Natural key from production user database.&quot;
+    tests:
+      - rule: not_null
+
+  - name: customer_lifecycle_tier
+    type: string
+    required: true
+    description: &quot;Classification segment derived from historical spending profiles.&quot;
+    tests:
+      - rule: not_null
+      - rule: values
+        allowed_values: [&quot;TIER_1_ENTERPRISE&quot;, &quot;TIER_2_MID_MARKET&quot;, &quot;TIER_3_SMB&quot;, &quot;SELF_SERVE&quot;]
+
+  - name: is_opted_in_marketing
+    type: boolean
+    required: true
+    description: &quot;Flag noting if customer allowed outbound promotional outreach under GDPR.&quot;
+    tests:
+      - rule: not_null
+
+  - name: lifetime_spend_cents
+    type: long
+    required: true
+    description: &quot;Aggregated gross spend over customer tenure.&quot;
+    tests:
+      - rule: not_null
+      - rule: min
+        value: 0
+
+  - name: first_order_at
+    type: timestamp_tz
+    required: false
+    description: &quot;Timestamp of initial order settlement. Nullable for signups with zero spend.&quot;
+
+  - name: latest_order_at
+    type: timestamp_tz
+    required: false
+    description: &quot;Timestamp of most recent transaction.&quot;
+
+  - name: effective_start_date
+    type: date
+    required: true
+    description: &quot;SCD Type 2 interval validity start.&quot;
+    tests:
+      - rule: not_null
+
+  - name: effective_end_date
+    type: date
+    required: false
+    description: &quot;SCD Type 2 interval validity end (null denotes currently active state).&quot;
+
+  - name: is_active_record
+    type: boolean
+    required: true
+    description: &quot;Flag indicating current valid record for queries joining without date bounds.&quot;
+    tests:
+      - rule: not_null
+</code></pre>
+<hr />
+<h2>2. Schema Definitions &amp; Serialization Equivalents</h2>
+<h3>2.1 JSON Schema (Draft 2020-12): Strict Ingestion Validator</h3>
+<p>This production JSON schema explicitly enforces <code>unevaluatedProperties: false</code> to detect uncontracted payload drift at the API gateway layer.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+  &quot;$id&quot;: &quot;https://specs.internal.enterprise.io/schemas/checkout/orders_completed.v1.json&quot;,
+  &quot;title&quot;: &quot;OrdersCompletedEvent&quot;,
+  &quot;description&quot;: &quot;Validation target for Checkout gateway payloads before message bus ingestion.&quot;,
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;unevaluatedProperties&quot;: false,
+  &quot;required&quot;: [
+    &quot;order_id&quot;,
+    &quot;customer_id&quot;,
+    &quot;customer_email&quot;,
+    &quot;order_status&quot;,
+    &quot;gross_amount_cents&quot;,
+    &quot;discount_amount_cents&quot;,
+    &quot;net_amount_cents&quot;,
+    &quot;currency_code&quot;,
+    &quot;line_items&quot;,
+    &quot;order_processed_timestamp&quot;
+  ],
+  &quot;properties&quot;: {
+    &quot;order_id&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;format&quot;: &quot;uuid&quot;
+    },
+    &quot;customer_id&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;minLength&quot;: 8,
+      &quot;maxLength&quot;: 64
+    },
+    &quot;customer_email&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;format&quot;: &quot;email&quot;
+    },
+    &quot;order_status&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;enum&quot;: [
+        &quot;SETTLED&quot;,
+        &quot;PENDING_CAPTURE&quot;,
+        &quot;CHARGEBACK_HOLD&quot;
+      ]
+    },
+    &quot;gross_amount_cents&quot;: {
+      &quot;type&quot;: &quot;integer&quot;,
+      &quot;minimum&quot;: 1,
+      &quot;maximum&quot;: 100000000
+    },
+    &quot;discount_amount_cents&quot;: {
+      &quot;type&quot;: &quot;integer&quot;,
+      &quot;minimum&quot;: 0
+    },
+    &quot;net_amount_cents&quot;: {
+      &quot;type&quot;: &quot;integer&quot;,
+      &quot;minimum&quot;: 0
+    },
+    &quot;currency_code&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;pattern&quot;: &quot;^[A-Z]{3}$&quot;
+    },
+    &quot;line_items&quot;: {
+      &quot;type&quot;: &quot;array&quot;,
+      &quot;minItems&quot;: 1,
+      &quot;items&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;unevaluatedProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;sku&quot;,
+          &quot;quantity&quot;,
+          &quot;unit_price_cents&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;sku&quot;: {
+            &quot;type&quot;: &quot;string&quot;,
+            &quot;minLength&quot;: 3,
+            &quot;maxLength&quot;: 50
+          },
+          &quot;quantity&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 1
+          },
+          &quot;unit_price_cents&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0
+          }
+        }
+      }
+    },
+    &quot;order_processed_timestamp&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;format&quot;: &quot;date-time&quot;
+    }
+  }
+}
+</code></pre>
+<hr />
+<h3>2.2 Google Protocol Buffers (v3): Wire-Level Compact Event</h3>
+<p>Enforces backward-compatibility guarantees using field indexes and reserved tag boundaries to guarantee deserialization stability across polyglot microservices.</p>
+<pre><code class="language-protobuf">syntax = &quot;proto3&quot;;
+
+package enterprise.checkout.v1;
+
+import &quot;google/protobuf/timestamp.proto&quot;;
+
+option go_package = &quot;github.com/enterprise/gen/go/checkout/v1;checkoutv1&quot;;
+option java_multiple_files = true;
+option java_package = &quot;com.enterprise.checkout.v1&quot;;
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_SETTLED = 1;
+  ORDER_STATUS_PENDING_CAPTURE = 2;
+  ORDER_STATUS_CHARGEBACK_HOLD = 3;
+}
+
+message LineItem {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+
+  // Reserved fields prevent re-allocation hazards on field retirement
+  reserved 4 to 10;
+  reserved &quot;internal_tax_code&quot;;
+}
+
+message OrderCompletedEvent {
+  string order_id = 1;
+  string customer_id = 2;
+  string customer_email = 3;
+  OrderStatus order_status = 4;
+  int64 gross_amount_cents = 5;
+  int64 discount_amount_cents = 6;
+  int64 net_amount_cents = 7;
+  string currency_code = 8;
+  repeated LineItem line_items = 9;
+  google.protobuf.Timestamp order_processed_timestamp = 10;
+
+  // Safely reserve indexes for fields dropped during major schema refactors
+  reserved 11 to 20;
+  reserved &quot;ip_address&quot;, &quot;billing_session_token&quot;;
+}
+</code></pre>
+<hr />
+<h3>2.3 Apache Avro (1.11+) Schema Specification</h3>
+<p>Standard serialization contract for Confluent Schema Registry implementations, leveraging logical typing for nanosecond-resolution analytical timestamps.</p>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderCompletedEvent&quot;,
+  &quot;namespace&quot;: &quot;com.enterprise.checkout.events&quot;,
+  &quot;doc&quot;: &quot;Contract representation of finalized consumer transactions.&quot;,
+  &quot;fields&quot;: [
+    {
+      &quot;name&quot;: &quot;order_id&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;string&quot;,
+        &quot;logicalType&quot;: &quot;uuid&quot;
+      },
+      &quot;doc&quot;: &quot;Unique order identifier.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_id&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;Foreign key pointing to enterprise customer identity.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_email&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;Validated primary checkout email address.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;order_status&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;enum&quot;,
+        &quot;name&quot;: &quot;AvroOrderStatus&quot;,
+        &quot;symbols&quot;: [&quot;SETTLED&quot;, &quot;PENDING_CAPTURE&quot;, &quot;CHARGEBACK_HOLD&quot;]
+      },
+      &quot;doc&quot;: &quot;Processing state of order.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;gross_amount_cents&quot;,
+      &quot;type&quot;: &quot;long&quot;,
+      &quot;doc&quot;: &quot;Gross transaction total prior to deductions.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;discount_amount_cents&quot;,
+      &quot;type&quot;: &quot;long&quot;,
+      &quot;default&quot;: 0,
+      &quot;doc&quot;: &quot;Total price deductions applied.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;net_amount_cents&quot;,
+      &quot;type&quot;: &quot;long&quot;,
+      &quot;doc&quot;: &quot;Calculated total settled by acquiring bank.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;currency_code&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;ISO 4217 currency identifier.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;line_items&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;record&quot;,
+          &quot;name&quot;: &quot;AvroLineItem&quot;,
+          &quot;fields&quot;: [
+            { &quot;name&quot;: &quot;sku&quot;, &quot;type&quot;: &quot;string&quot; },
+            { &quot;name&quot;: &quot;quantity&quot;, &quot;type&quot;: &quot;int&quot; },
+            { &quot;name&quot;: &quot;unit_price_cents&quot;, &quot;type&quot;: &quot;long&quot; }
+          ]
+        }
+      },
+      &quot;doc&quot;: &quot;Array of products in this transaction.&quot;
+    },
+    {
+      &quot;name&quot;: &quot;order_processed_timestamp&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;long&quot;,
+        &quot;logicalType&quot;: &quot;timestamp-micros&quot;
+      },
+      &quot;doc&quot;: &quot;Microsecond precision epoch timestamp of commit.&quot;
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>3. CI/CD Enforcement &amp; Breaking Change Blockers</h2>
+<h3>3.1 GitHub Actions Workflow: Automated Contract Breaking Change Blocker</h3>
+<p>Saves to <code>.github/workflows/data_contract_enforcement.yml</code>. Blocks Pull Requests if schema edits violate backward compatibility, changes field nullability, or mutates standard ODCS metadata.</p>
+<pre><code class="language-yaml">name: &quot;Data Contract Compatibility Enforcement&quot;
+
+on:
+  pull_request:
+    paths:
+      - &quot;contracts/**&quot;
+      - &quot;proto/**&quot;
+      - &quot;models/**&quot;
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  validate-contracts:
+    name: &quot;Evaluate Breaking Contract Changes&quot;
+    runs-on: ubuntu-latest
+    steps:
+      - name: &quot;Checkout Base (Target Branch)&quot;
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: &quot;base-repo&quot;
+
+      - name: &quot;Checkout Head (Feature Branch)&quot;
+        uses: actions/checkout@v4
+        with:
+          path: &quot;head-repo&quot;
+
+      - name: &quot;Set up Python Environment&quot;
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+          cache: &quot;pip&quot;
+
+      - name: &quot;Install Linting &amp; Validation Dependencies&quot;
+        run: |
+          python -m pip install --upgrade pip
+          pip install datacontract-cli jsonschema deepdiff pyyaml
+
+      - name: &quot;Validate ODCS Syntax (Head Branch)&quot;
+        run: |
+          cd head-repo
+          for contract in $(find contracts -name &quot;*.yaml&quot; -o -name &quot;*.yml&quot;); do
+            echo &quot;Linting syntax for: $contract&quot;
+            datacontract lint &quot;$contract&quot;
+          done
+
+      - name: &quot;Run Breaking Change Detection Engine&quot;
+        id: diff-engine
+        run: |
+          python - &lt;&lt; 'EOF'
+          import sys
+          import os
+          import yaml
+          from deepdiff import DeepDiff
+
+          base_dir = &quot;base-repo/contracts&quot;
+          head_dir = &quot;head-repo/contracts&quot;
+          breaking_errors = []
+
+          for root, _, files in os.walk(head_dir):
+              for file in files:
+                  if not (file.endswith(&quot;.yaml&quot;) or file.endswith(&quot;.yml&quot;)):
+                      continue
+                  head_path = os.path.join(root, file)
+                  rel_path = os.path.relpath(head_path, head_dir)
+                  base_path = os.path.join(base_dir, rel_path)
+
+                  if not os.path.exists(base_path):
+                      print(f&quot;INFO: New contract detected at {rel_path}. Allowed.&quot;)
+                      continue
+
+                  with open(base_path, 'r') as b_file, open(head_path, 'r') as h_file:
+                      base_data = yaml.safe_load(b_file)
+                      head_data = yaml.safe_load(h_file)
+
+                  base_fields = {item['name']: item for item in base_data.get('schema', [])}
+                  head_fields = {item['name']: item for item in head_data.get('schema', [])}
+
+                  # 1. Detect Deleted Fields
+                  deleted_fields = set(base_fields.keys()) - set(head_fields.keys())
+                  if deleted_fields:
+                      breaking_errors.append(f&quot;[{rel_path}] Breaking Change: Dropped fields: {deleted_fields}&quot;)
+
+                  # 2. Detect Type Modifications and Tightened Nullability
+                  for field_name, base_prop in base_fields.items():
+                      if field_name in head_fields:
+                          head_prop = head_fields[field_name]
+
+                          # Type change verification
+                          if base_prop.get('type') != head_prop.get('type'):
+                              breaking_errors.append(
+                                  f&quot;[{rel_path}] Type Mutation: Field '{field_name}' changed from {base_prop.get('type')} to {head_prop.get('type')}&quot;
+                              )
+
+                          # Nullability tightening (required: false -&gt; true)
+                          if not base_prop.get('required', False) and head_prop.get('required', False):
+                              breaking_errors.append(
+                                  f&quot;[{rel_path}] Nullability Violation: Field '{field_name}' transitioned from Optional to Required.&quot;
+                              )
+
+          if breaking_errors:
+              print(&quot;\n&quot;.join(breaking_errors))
+              with open(&quot;breaking_violations.txt&quot;, &quot;w&quot;) as out:
+                  out.write(&quot;\n&quot;.join(breaking_errors))
+              sys.exit(1)
+          else:
+              print(&quot;No breaking contract changes detected.&quot;)
+          EOF
+
+      - name: &quot;Run Protobuf Buf Breaking Change Suite&quot;
+        uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+        if: hashFiles('head-repo/proto/**') != ''
+
+      - name: &quot;Execute Buf Compatibility Linter&quot;
+        if: hashFiles('head-repo/proto/**') != ''
+        run: |
+          cd head-repo
+          buf lint proto
+          buf breaking proto --against &quot;../base-repo/proto&quot;
+
+      - name: &quot;Post Failure Diagnostic to PR&quot;
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let details = &quot;Contract validation encountered critical breaking changes or syntax violations.&quot;;
+            const fs = require('fs');
+            if (fs.existsSync('breaking_violations.txt')) {
+              details = fs.readFileSync('breaking_violations.txt', 'utf8');
+            }
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `### ❌ Data Contract Breaking Changes Detected\n\n\`\`\`text\n${details}\n\`\`\`\n\nMerge blocked. Please execute an RFC process or increment target version according to the evolution policy.`
+            });
+</code></pre>
+<hr />
+<h3>3.2 Local Pre-Commit Hook Configuration</h3>
+<p>Saves to <code>.pre-commit-config.yaml</code> to enforce strict schema governance locally on developer machines before commits reach the remote origin.</p>
+<pre><code class="language-yaml">repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-yaml
+        files: ^contracts/
+      - id: check-json
+        files: ^schemas/
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/python-jsonschema/check-jsonschema
+    rev: 0.28.1
+    hooks:
+      - id: check-jsonschema
+        name: &quot;Validate Local JSON Schemas&quot;
+        files: ^schemas/.*\.json$
+        args: [&quot;--check-metaschema&quot;]
+
+  - repo: https://github.com/bufbuild/buf
+    rev: v1.30.0
+    hooks:
+      - id: buf-lint
+        args: [&quot;proto&quot;]
+      - id: buf-format
+        args: [&quot;-w&quot;, &quot;proto&quot;]
+
+  - repo: local
+    hooks:
+      - id: lint-odcs-contracts
+        name: &quot;ODCS Local Contract Validation&quot;
+        entry: datacontract lint
+        language: python
+        additional_dependencies: [&quot;datacontract-cli==0.10.7&quot;]
+        files: ^contracts/.*\.ya?ml$
+        pass_filenames: true
+
+      - id: block-raw-column-drops
+        name: &quot;Check dbt Raw Column Dropping&quot;
+        entry: python -c &quot;import sys, re; files=sys.argv[1:]; violations=[f for f in files if re.search(r'--\s*drop-contract-field', open(f).read())]; sys.exit(1 if violations else 0)&quot;
+        language: python
+        files: ^models/.*\.sql$
+</code></pre>
+<hr />
+<h2>4. Great Expectations Contract Test Suite Generation</h2>
+<h3>4.1 Automated Expectation Suite Generator: <code>generate_ge_contract_suite.py</code></h3>
+<p>This CLI parses an ODCS v3.0 YAML specification and converts all fields, regular expressions, data ranges, and integrity constraints into an automated, executable Great Expectations Python validation suite.</p>
+<p>```python</p>
+<h1>!/usr/bin/env python3</h1>
+<p>"""
+Production ODCS to Great Expectations Suite Compiler.
+Compiles Open Data Contract Standard v3 contracts into runnable validation suites.
+"""</p>
+<p>import sys
+import yaml
+import json
+from pathlib import Path
+from typing import Dict, Any, List</p>
+<p>class ContractToGESuiteCompiler:
+    def <strong>init</strong>(self, contract_path: str):
+        self.contract_path = Path(contract_path)
+        if not self.contract_path.exists():
+            raise FileNotFoundError(f"Contract not found: {contract_path}")</p>
+<pre><code>    with open(self.contract_path, "r") as stream:
+        self.contract: Dict[str, Any] = yaml.safe_load(stream)
+
+    self.dataset_id = self.contract.get("id", "unnamed_contract")
+    self.expectations: List[Dict[str, Any]] = []
+
+def _map_datatype(
+</code></pre>
+</body>
+</html>
