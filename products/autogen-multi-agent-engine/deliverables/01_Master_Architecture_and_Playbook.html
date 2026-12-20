@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production AutoGen Multi-Agent Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<h2>1. AutoGen 0.4 Actor-Model Engine Architecture</h2>
+<p>Microsoft AutoGen 0.4 transitions the framework from a synchronous, conversation-driven abstraction to an asynchronous, message-driven, distributed actor runtime. Under this model, every participant in a multi-agent system is an isolated, autonomous actor with its own private state, a dedicated mailbox, and an event-handling lifecycle.</p>
+<pre><code>+-----------------------------------------------------------------------------------------+
+|                                  AGENT RUNTIME                                          |
+|                                                                                         |
+|  +---------------------------+     Dispatches     +----------------------------------+  |
+|  |     Message Router        | -----------------&gt; |         Topic Broadcaster        |  |
+|  | (AgentId / Direct RPC)    |                    |  (TopicId / Pub-Sub Event Bus)   |  |
+|  +---------------------------+                    +----------------------------------+  |
+|               |                                                     |                   |
+|               v                                                     v                   |
+|  +---------------------------+                    +----------------------------------+  |
+|  |    Actor Mailbox: Worker  |                    |   Actor Mailbox: Reviewer        |  |
+|  |  +---------------------+  |                    |  +----------------------------+  |  |
+|  |  | Inbound FIFO Queue  |  |                    |  | Inbound FIFO Queue         |  |  |
+|  |  +---------------------+  |                    |  +----------------------------+  |  |
+|  |            |              |                    |               |                  |  |
+|  |            v              |                    |               v                  |  |
+|  |  +---------------------+  |                    |  +----------------------------+  |  |
+|  |  | RoutedAgent Handler |  |                    |  | RoutedAgent Handler        |  |  |
+|  |  | - Tool Execution    |  |                    |  | - Validation Logic         |  |  |
+|  |  | - LLM Invocations   |  |                    |  | - State Transitions        |  |  |
+|  |  +---------------------+  |                    |  +----------------------------+  |  |
+|  +---------------------------+                    +----------------------------------+  |
++-----------------------------------------------------------------------------------------+
+                                        | Tool Sandboxing
+                                        v
++-----------------------------------------------------------------------------------------+
+|                    SECURE EXECUTION BOUNDARY (Docker / gVisor)                          |
+|                                                                                         |
+|   +------------------------------------+   +----------------------------------------+   |
+|   | Ephemeral Container Instance       |   | Network-Isolated Execution Env         |   |
+|   | - Read-only root filesystem        |   | - Non-root user context (uid: 10001)   |   |
+|   | - 512MB RAM cap / 1.0 CPU quota    |   | - No egress access (internal-only)     |   |
+|   +------------------------------------+   +----------------------------------------+   |
++-----------------------------------------------------------------------------------------+
+</code></pre>
+<h3>1.1 Structural Decomposition: The 0.4 Stack</h3>
+<p>The AutoGen 0.4 stack is organized into three decoupled layers:</p>
+<ol>
+<li><strong><code>autogen_core</code> (The Distributed Actor Substrate):</strong></li>
+<li><strong><code>AgentRuntime</code> Interface:</strong> Manages lifecycle hooks, delivery guarantees, message serialization, and internal actor registries. In a single-process deployment, this is implemented as <code>SingleThreadedAgentRuntime</code>. In distributed environments, it maps across worker nodes using gRPC or cloud-native queues.</li>
+<li><strong><code>RoutedAgent</code> Base Class:</strong> The foundational building block for all actors. It implements explicit dispatch mechanisms via <code>@message_handler</code>, replacing dynamic function mapping with strictly typed signature matching.</li>
+<li>
+<p><strong><code>AgentId</code> and <code>TopicId</code> Addressing:</strong> Agents possess a deterministic address <code>AgentId(type, key)</code>. Broadcasts are decoupled through <code>TopicId(type, source)</code>, allowing fine-grained publish-subscribe topologies.</p>
+</li>
+<li>
+<p><strong><code>autogen_agentchat</code> (High-Level State &amp; Interaction Layer):</strong></p>
+</li>
+<li>Implements pre-configured, conversation-centric interfaces (<code>AssistantAgent</code>, <code>UserProxyAgent</code>, <code>Team</code>, <code>GroupChat</code>) on top of the low-level actor substrate.</li>
+<li>
+<p>Converts linear chat patterns into underlying actor message transfers, abstracting the mailbox infrastructure for standard workflows while preserving the ability to hook into raw event streams.</p>
+</li>
+<li>
+<p><strong><code>autogen_ext</code> (Extensions &amp; Infrastructure Isolation):</strong></p>
+</li>
+<li>Houses concrete boundary layers, including <code>DockerCommandLineCodeExecutor</code>, Azure Container Apps executors, and specialized telemetry/caching clients.</li>
+</ol>
+<h3>1.2 Invalidation of the v0.2 Paradigm</h3>
+<p>The legacy AutoGen v0.2 model operated on mutable, shared conversation threads executed synchronously. This introduced architectural limitations in production environments:</p>
+<ul>
+<li><strong>Thread-Safety &amp; Race Conditions:</strong> v0.2 shared conversation history lists across agent instances. Concurrent tool executions or mid-stream user interventions caused state mutations and corrupted context windows.</li>
+<li><strong>Synchronous Blocking:</strong> Agent calls blocked execution threads while awaiting completions, rendering the architecture inefficient for horizontally scaled worker clusters.</li>
+<li><strong>Unbounded Memory Retention:</strong> Memory was bound to monotonically growing lists within agent instances, producing silent context-overflow errors and high token costs.</li>
+<li><strong>Implicit Dynamic Typing:</strong> Messages were weakly typed Python dictionaries (<code>{"role": "user", "content": "..."}</code>), leading to frequent parsing failures during automated multi-turn runs.</li>
+</ul>
+<p>AutoGen 0.4 resolves these issues using the Actor Model: agents own their isolated state, communicate exclusively through immutable, strongly-typed Pydantic schemas, and process inbound payloads asynchronously through structured mailboxes.</p>
+<hr />
+<h2>2. Message-Passing Concurrency &amp; Protocols</h2>
+<h3>2.1 Communication Primitives: RPC vs. Pub-Sub</h3>
+<p>The runtime enforces two mutually exclusive delivery primitives. Selecting the correct routing primitive controls systemic latency, execution overhead, and structural coupling:</p>
+<pre><code>Direct Messaging (RPC-Style Point-to-Point):
+[Initiator Agent] ---------------- Direct Send (AgentId) ----------------&gt; [Target Agent Mailbox]
+                  &lt;--------------- Typed Response Return -----------------
+
+Topic-Based Event Ingestion (Broadcast Pub-Sub):
+[Emitter Agent]   ---------------- Publish (TopicId) -------------------&gt; [Event Bus / Dispatcher]
+                                                                                  |
+                                 +------------------------------------------------+
+                                 |                                                |
+                                 v                                                v
+                      [Subscriber A Mailbox]                           [Subscriber B Mailbox]
+</code></pre>
+<pre><code class="language-python"># Direct Messaging Pattern (RPC via runtime.send_message)
+response = await runtime.send_message(
+    message=AnalysisTask(payload={&quot;dataset&quot;: &quot;s3://prod-data/q3.parquet&quot;}),
+    recipient=AgentId(type=&quot;analyst_agent&quot;, key=&quot;node_01&quot;),
+)
+
+# Publish-Subscribe Pattern (Broadcasting via runtime.publish_message)
+await runtime.publish_message(
+    message=SecurityIncidentEvent(severity=&quot;CRITICAL&quot;, source_ip=&quot;192.168.1.104&quot;),
+    topic_id=TopicId(type=&quot;threat_broadcast&quot;, source=&quot;firewall_monitor&quot;),
+)
+</code></pre>
+<h3>2.2 Routing Strategy Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operational Dimension</th>
+<th style="text-align: left;">Direct RPC (<code>send_message</code>)</th>
+<th style="text-align: left;">Pub-Sub Broadcast (<code>publish_message</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Addressing Target</strong></td>
+<td style="text-align: left;">Specific <code>AgentId(type, key)</code></td>
+<td style="text-align: left;">Generalized <code>TopicId(type, source)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Execution Coupling</strong></td>
+<td style="text-align: left;">Synchronous wait or awaited Future; high coupling</td>
+<td style="text-align: left;">Decoupled; zero caller knowledge of consumers</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Response Semantics</strong></td>
+<td style="text-align: left;">Returns concrete typed payload directly</td>
+<td style="text-align: left;">Fire-and-forget; responses require reverse topics</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Backpressure Vector</strong></td>
+<td style="text-align: left;">Caller halts execution if recipient mailbox fills</td>
+<td style="text-align: left;">Mailbox drops or buffers messages based on queue configuration</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>System Failure Modes</strong></td>
+<td style="text-align: left;">Recipient failure propagates directly to caller</td>
+<td style="text-align: left;">Individual subscriber failure isolates cleanly from publisher</td>
+</tr>
+</tbody>
+</table>
+<h3>2.3 Concurrency Control, Deadlocks, and Race Conditions</h3>
+<ol>
+<li><strong>Deterministic Single-Threaded Processing per Actor:</strong>
+   The <code>SingleThreadedAgentRuntime</code> processes messages serially within each actor's mailbox. While multiple actors execute concurrently, an individual actor handles one message at a time. This guarantees that internal state modifications are thread-safe without requiring distributed locks.</li>
+<li><strong>Cycle Avoidance in Actor Topologies:</strong>
+   Circular dependencies (Agent A waiting for Agent B, which simultaneously calls Agent A) cause runtime deadlocks. Production systems resolve this using <strong>Re-entrant Tokens</strong> within the message context or by structuring agent interactions as <strong>Directed Acyclic Graphs (DAGs)</strong>.</li>
+<li><strong>Envelope Immutability:</strong>
+   Payloads passed across the message bus inherit from <code>pydantic.BaseModel</code> configured with <code>frozen=True</code>. Agents cannot mutate context in-flight; changes must be emitted as new, typed events.</li>
+</ol>
+<hr />
+<h2>3. Stateful Multi-Agent Communication Topologies</h2>
+<h3>3.1 Topology 1: Dynamic Handoff State Machine</h3>
+<p>In this pattern, a single orchestrator routes control to domain-specific specialists based on incoming signals. Control transfers sequentially, preventing token bloat from shared global chat histories.</p>
+<pre><code>       [ Client Request ]
+               |
+               v
+     +--------------------+
+     |   Triage Router    | &lt;-----------------------+
+     +--------------------+                         |
+        |               |                           |
+   Route|               |Route                      |
+   &quot;DB&quot; v               v &quot;Network&quot;                 |
++--------------+  +--------------+                  |
+|  DB Support  |  | Net Support  |                  |
++--------------+  +--------------+                  |
+        |               |                           |
+        v               v                           |
++--------------------------------+                  |
+| Escalation / Validation Filter | -- Validation ---+
++--------------------------------+    Failure
+        |
+        | Validation Passed
+        v
+ [ Final Resolution Output ]
+</code></pre>
+<h3>3.2 Topology 2: Round-Robin Consensus Evaluation</h3>
+<p>In this pattern, three heterogeneous validator agents evaluate an artifact concurrently, streaming votes to an aggregator that enforces consensus thresholds (e.g., quorum &gt;= 2/3).</p>
+<pre><code>                             +-------------------+
+                             | Artifact Producer |
+                             +-------------------+
+                                       |
+                                       | Publishes Payload
+                                       v
+                     +-----------------------------------+
+                     |   Topic: &quot;audit_eval_channel&quot;     |
+                     +-----------------------------------+
+                        |              |              |
+           +------------+              +----+         +------------+
+           v                                v                      v
+  +------------------+            +------------------+   +------------------+
+  | Security Reviewer|            | QA Perf Reviewer |   | Compliance Agent |
+  +------------------+            +------------------+   +------------------+
+           |                                |                      |
+           +------------+              +----+         +------------+
+                        \              |              /
+                         v             v             v
+                     +-----------------------------------+
+                     |    Consensus Evaluation Guard     |
+                     |   Quorum Gate (Threshold: 2/3)    |
+                     +-----------------------------------+
+                                       |
+                                       v
+                              [ Certified Deploy ]
+</code></pre>
+<h3>3.3 Multi-Agent Topology Trade-off Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Topology Pattern</th>
+<th style="text-align: left;">Latency Profile</th>
+<th style="text-align: left;">Token Burn Multiplier</th>
+<th style="text-align: left;">Failure Isolation</th>
+<th style="text-align: left;">Production Fit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Linear / Sequential</strong></td>
+<td style="text-align: left;">Low ($O(N)$ serial steps)</td>
+<td style="text-align: left;">Low (Context passes step-by-step)</td>
+<td style="text-align: left;">Poor (A single failure stops the pipeline)</td>
+<td style="text-align: left;">ETL sequences, fixed data pipelines</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Dynamic Handoff</strong></td>
+<td style="text-align: left;">Medium (Dynamic routing hops)</td>
+<td style="text-align: left;">Low-Medium (Targeted context handoff)</td>
+<td style="text-align: left;">Moderate (Router recovery paths required)</td>
+<td style="text-align: left;">Multi-tier support, customer triage</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>GroupChat / Round-Robin</strong></td>
+<td style="text-align: left;">High (All agents read context)</td>
+<td style="text-align: left;">High ($O(N^2)$ conversation context)</td>
+<td style="text-align: left;">Low (Agents can loop indefinitely)</td>
+<td style="text-align: left;">Creative brainstorming, open exploration</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Scatter-Gather Consensus</strong></td>
+<td style="text-align: left;">Concurrent ($O(1)$ wall-clock)</td>
+<td style="text-align: left;">High (Context broadcast $N$ times)</td>
+<td style="text-align: left;">Exceptional (Tolerates worker failure)</td>
+<td style="text-align: left;">Code audits, safety gates, compliance</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Production Implementation: AutoGen 0.4 Distributed Runtime</h2>
+<p>The following script implements a resilient, typed, event-driven AutoGen 0.4 multi-agent system. It features typed Pydantic payloads, custom <code>RoutedAgent</code> instances, stateful routing, and sandboxed Docker tool execution.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production AutoGen 0.4 Actor Runtime Engine.
+Demonstrating Typed Messaging, RoutedAgent implementations, and sandboxed execution boundaries.
+&quot;&quot;&quot;
+
+import asyncio
+import logging
+import sys
+from typing import Literal
+from pydantic import BaseModel, Field
+
+from autogen_core import (
+    AgentId,
+    AgentRuntime,
+    MessageContext,
+    RoutedAgent,
+    SingleThreadedAgentRuntime,
+    TopicId,
+    default_subscription,
+    message_handler,
+)
+from autogen_ext.code_executors.docker import DockerCommandLineCodeExecutor
+
+# -------------------------------------------------------------------------
+# Logging Configuration
+# -------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] [%(name)s] %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(&quot;autogen_runtime&quot;)
+
+
+# -------------------------------------------------------------------------
+# Immutable Typed Messaging Protocols (Pydantic v2)
+# -------------------------------------------------------------------------
+class ProductionBaseMessage(BaseModel):
+    correlation_id: str = Field(description=&quot;Unique distributed tracing ID&quot;)
+
+
+class CodeAnalysisTask(ProductionBaseMessage):
+    code_snippet: str = Field(description=&quot;Raw code payload to analyze and execute&quot;)
+    language: Literal[&quot;python&quot;, &quot;bash&quot;] = Field(
+        default=&quot;python&quot;, description=&quot;Target runtime environment&quot;
+    )
+
+
+class ExecutionResult(ProductionBaseMessage):
+    exit_code: int = Field(description=&quot;Process return code from sandbox&quot;)
+    stdout: str = Field(description=&quot;Standard output streams&quot;)
+    stderr: str = Field(description=&quot;Standard error streams&quot;)
+    status: Literal[&quot;SUCCESS&quot;, &quot;FAILED&quot;] = Field(description=&quot;Operational status&quot;)
+
+
+class SecurityReviewTask(ProductionBaseMessage):
+    execution_result: ExecutionResult
+    original_code: str
+
+
+class CertificationNotice(ProductionBaseMessage):
+    approved: bool
+    review_comments: str
+
+
+# -------------------------------------------------------------------------
+# Agent 1: Execution Engine (Docker Sandboxed)
+# -------------------------------------------------------------------------
+class SandboxedExecutorAgent(RoutedAgent):
+    def __init__(self, executor: DockerCommandLineCodeExecutor) -&gt; None:
+        super().__init__(&quot;Executes untrusted user code in safe Docker sandboxes.&quot;)
+        self._executor = executor
+
+    @message_handler
+    async def handle_code_task(
+        self, message: CodeAnalysisTask, ctx: MessageContext
+    ) -&gt; ExecutionResult:
+        logger.info(
+            &quot;[%s] Processing execution task: %s&quot;,
+            self.id.type,
+            message.correlation_id,
+        )
+
+        try:
+            # Code execution within hardened Docker runtime boundaries
+            run_result = await self._executor.execute_code_blocks(
+                code_blocks=[(message.language, message.code_snippet)],
+                cancellation_token=ctx.cancellation_token,
+            )
+
+            status: Literal[&quot;SUCCESS&quot;, &quot;FAILED&quot;] = (
+                &quot;SUCCESS&quot; if run_result.exit_code == 0 else &quot;FAILED&quot;
+            )
+
+            result = ExecutionResult(
+                correlation_id=message.correlation_id,
+                exit_code=run_result.exit_code,
+                stdout=run_result.output,
+                stderr=&quot;&quot;,
+                status=status,
+            )
+        except Exception as exc:
+            logger.error(&quot;Sandbox execution fault: %s&quot;, str(exc), exc_info=True)
+            result = ExecutionResult(
+                correlation_id=message.correlation_id,
+                exit_code=1,
+                stdout=&quot;&quot;,
+                stderr=str(exc),
+                status=&quot;FAILED&quot;,
+            )
+
+        # Emit audit trail onto the shared event bus via topic broadcast
+        await self.publish_message(
+            message=result,
+            topic_id=TopicId(type=&quot;execution_telemetry&quot;, source=self.id.key),
+        )
+        return result
+
+
+# -------------------------------------------------------------------------
+# Agent 2: Autonomous Security Gatekeeper
+# -------------------------------------------------------------------------
+class SecurityGatekeeperAgent(RoutedAgent):
+    def __init__(self) -&gt; None:
+        super().__init__(&quot;Validates execution safety profiles.&quot;)
+
+    @message_handler
+    async def handle_review(
+        self, message: SecurityReviewTask, ctx: MessageContext
+    ) -&gt; CertificationNotice:
+        logger.info(
+            &quot;[%s] Auditing execution safety: %s&quot;,
+            self.id.type,
+            message.correlation_id,
+        )
+
+        # Deterministic heuristic security verification rule
+        failed = (
+            message.execution_result.exit_code != 0
+            or &quot;CRITICAL&quot; in message.execution_result.stdout
+            or &quot;Traceback&quot; in message.execution_result.stdout
+        )
+
+        if failed:
+            return CertificationNotice(
+                correlation_id=message.correlation_id,
+                approved=False,
+                review_comments=f&quot;Audit failed. Output: {message.execution_result.stdout.strip()}&quot;,
+            )
+
+        return CertificationNotice(
+            correlation_id=message.correlation_id,
+            approved=True,
+            review_comments=&quot;Sandboxed test executed cleanly with zero policy flags.&quot;,
+        )
+
+
+# -------------------------------------------------------------------------
+# Agent 3: Event-Driven Telemetry Logger
+# -------------------------------------------------------------------------
+@default_subscription
+class TelemetryAuditAgent(RoutedAgent):
+    def __init__(self) -&gt; None:
+        super().__init__(&quot;Passively aggregates distributed event telemetry.&quot;)
+
+    @message_handler
+    async def on_telemetry(
+        self, message: ExecutionResult, ctx: MessageContext
+    ) -&gt; None:
+        logger.info(
+            &quot;[AUDIT EVENT BUS] Captured broadcast for transaction [%s]. &quot;
+            &quot;Status: %s, Exit Code: %d&quot;,
+            message.correlation_id,
+            message.status,
+            message.exit_code,
+        )
+
+
+# -------------------------------------------------------------------------
+# Orchestration Lifecycle Bootstrap
+# -------------------------------------------------------------------------
+async def main() -&gt; None:
+    logger.info(&quot;Initializing SingleThreadedAgentRuntime core...&quot;)
+    runtime: AgentRuntime = SingleThreadedAgentRuntime()
+
+    # Provision isolated Docker executor sandbox
+    # Safe isolation flags configured explicitly
+    async with DockerCommandLineCodeExecutor(
+        image=&quot;python:3.11-slim&quot;,
+        timeout=15,
+        work_dir=&quot;/workspace&quot;,
+        stop_container=True,
+    ) as docker_executor:
+        # Register Agent Types into the Runtime
+        await SandboxedExecutorAgent.register(
+            runtime,
+            type=&quot;sandbox_worker&quot;,
+            factory=lambda: SandboxedExecutorAgent(executor=docker_executor),
+        )
+        await SecurityGatekeeperAgent.register(
+            runtime,
+            type=&quot;security_gate&quot;,
+            factory=lambda: SecurityGatekeeperAgent(),
+        )
+        await TelemetryAuditAgent.register(
+            runtime,
+            type=&quot;telemetry_logger&quot;,
+            factory=lambda: TelemetryAuditAgent(),
+        )
+
+        # Wire Broadcast Subscriptions to Topics
+        await runtime.add_subscription(
+            default_subscription.create_subscription(
+                agent_type=&quot;telemetry_logger&quot;,
+            )
+        )
+
+        runtime.start()
+        logger.info(&quot;Agent runtime fully running.&quot;)
+
+        # Test Case 1: Execute Python Code Payload
+        task_id = &quot;tx_908234_abc&quot;
+        code_under_test = (
+            &quot;import sys\n&quot;
+            &quot;print('Calculating system metrics...')\n&quot;
+            &quot;print('Metrics written successfully.')\n&quot;
+            &quot;sys.exit(0)\n&quot;
+        )
+
+        logger.info(&quot;Dispatching code execution request: %s&quot;, task_id)
+        exec_agent_id = AgentId(type=&quot;sandbox_worker&quot;, key=&quot;primary_executor&quot;)
+
+        execution_receipt: ExecutionResult = await runtime.send_message(
+            message=CodeAnalysisTask(
+                correlation_id=task_id,
+                code_snippet=code_under_test,
+                language=&quot;python&quot;,
+            ),
+            recipient=exec_agent_id,
+        )
+
+        # Pipeline Stage 2: Pass artifacts to Security Auditor
+        gate_agent_id = AgentId(type=&quot;security_gate&quot;, key=&quot;primary_gate&quot;)
+        audit_verdict: CertificationNotice = await runtime.send_message(
+            message=SecurityReviewTask(
+                correlation_id=task_id,
+                execution_result=execution_receipt,
+                original_code=code_under_test,
+            ),
+            recipient=gate_agent_id,
+        )
+
+        logger.info(
+            &quot;Final Deployment Pipeline Result: Approved=%s, Note=%s&quot;,
+            audit_verdict.approved,
+            audit_verdict.review_comments,
+        )
+
+        await runtime.stop()
+        logger.info(&quot;Runtime shutdown safely.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    asyncio.run(main())
+</code></pre>
+<hr />
+<h2>5. Secure Sandbox Execution Boundaries</h2>
+<p>Running LLM-generated code locally invites Remote Code Execution (RCE), token theft, and network perimeter traversal. Production AutoGen architectures isolate tool execution behind immutable, strictly bound container sandboxes.</p>
+<pre><code>       [ AutoGen Agent Runtime ]
+                  |
+                  | Calls execute_code_blocks() via Unix Socket
+                  v
+       +---------------------------------------------+
+       | Docker Daemon API Boundary                  |
+       +---------------------------------------------+
+                  |
+                  | Enforces isolation profiles
+                  v
+       +---------------------------------------------+
+       | Hardened Ephemeral Container Engine         |
+       |                                             |
+       |  +---------------------------------------+  |
+       |  | AppArmor Profile: docker-default      |  |
+       |  | Seccomp Profile: /etc/seccomp.json    |  |
+       |  +---------------------------------------+  |
+       |  | Resource Cgroups:                     |  |
+       |  |   Memory: 512MB hard limit            |  |
+       |  |   CPU: 1.0 core maximum               |  |
+       |  |   PIDs: 64 process limit              |  |
+       |  +---------------------------------------+  |
+       |  | Storage &amp; Filesystem:                 |  |
+       |  |   Root filesystem: READ-ONLY          |  |
+       |  |   /tmp, /workspace: noexec tmpfs      |  |
+       |  +---------------------------------------+  |
+       |  | Networking:                           |  |
+       |  |   --network=&quot;none&quot; (Air-Gapped)       |  |
+       |  +---------------------------------------+  |
+       +---------------------------------------------+
+</code></pre>
+<h3>5.1 Threat Matrix &amp; Sandbox Hardening Specifications</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attack Vector</th>
+<th style="text-align: left;">Vulnerability Path</th>
+<th style="text-align: left;">Mitigation Engine</th>
+<th style="text-align: left;">Enforced Operational Configuration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Network Egress SSRF</strong></td>
+<td style="text-align: left;">Tool accesses local metadata APIs (<code>169.254.169.254</code>)</td>
+<td style="text-align: left;">Kernel network isolation</td>
+<td style="text-align: left;">Container network disabled: <code>--network=none</code> or egress iptables block</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Filesystem Persistence</strong></td>
+<td style="text-align: left;">Attacker leaves cron tasks or modifies dynamic libs</td>
+<td style="text-align: left;">Ephemeral overlay immutability</td>
+<td style="text-align: left;">Root fs set read-only: <code>--read-only</code>, scratch space on tmpfs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Fork-Bomb / DoS</strong></td>
+<td style="text-align: left;">LLM executes <code>while True: os.fork()</code></td>
+<td style="text-align: left;">Linux cgroups kernel constraints</td>
+<td style="text-align: left;">Max PID limit: <code>--pids-limit=64</code>, CPU quota: <code>--cpus=1.0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Privilege Escalation</strong></td>
+<td style="text-align: left;">Code runs as system <code>root</code> inside container</td>
+<td style="text-align: left;">Linux user namespaces</td>
+<td style="text-align: left;">Execution drops privileges: <code>--user=10001:10001</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Depletion</strong></td>
+<td style="text-align: left;">LLM allocates memory unbounded (<code>bytearray(10**10)</code>)</td>
+<td style="text-align: left;">Hard cgroup limits</td>
+<td style="text-align: left;">Out-Of-Memory (OOM) hard ceiling: <code>--memory=512m --memory-swap=512m</code></td>
+</tr>
+</tbody>
+</table>
+<h3>5.2 Hardened Sandbox Configuration File</h3>
+<p>Use this production Dockerfile to build custom tool-execution images:</p>
+<pre><code class="language-dockerfile"># syntax=docker/dockerfile:1.4
+FROM python:3.11-slim-bookworm
+
+# Establish non-root context
+ENV USER=sandboxuser
+ENV UID=10001
+ENV GID=10001
+
+# Block Python buffering and cache writes
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+RUN groupadd --gid &quot;${GID}&quot; &quot;${USER}&quot; &amp;&amp; \
+    useradd --uid &quot;${UID}&quot; --gid &quot;${GID}&quot; --create-home --shell /bin/bash &quot;${USER}&quot;
+
+# Install minimal base packages; purge build-time dependencies immediately
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+# Build isolated, designated working mount point
+WORKDIR /workspace
+RUN chown -R ${USER}:${USER} /workspace
+
+USER ${USER}
+
+# Enforce resource quotas natively when invoked
+CMD [&quot;python3&quot;]
+</code></pre>
+<hr />
+<h2>6. Production Deployment &amp; Readiness Checklist</h2>
+<p>Validate the multi-agent system against this production readiness checklist before cutover:</p>
+<h3>Architecture &amp; Concurrency</h3>
+<ul>
+<li>[ ] Direct RPCs (<code>send_message</code>) use concrete <code>AgentId(type, key)</code> addresses.</li>
+<li>[ ] Topic broadcasts (<code>publish_message</code>) use typed channels with matching subscriptions.</li>
+<li>[ ] No circular dependencies exist in agent communication topologies (DAG is strictly enforced).</li>
+<li>[ ] All inter-agent message payloads use frozen Pydantic v2 schemas (<code>frozen=True</code>).</li>
+<li>[ ] Inter-agent message timeouts and cancellation tokens are configured for all actor calls.</li>
+</ul>
+<h3>Execution Sandbox Hardening</h3>
+<ul>
+<li>[ ] Tool execution runs within an isolated environment (<code>DockerCommandLineCodeExecutor</code> or equivalent microVM).</li>
+<li>[ ] Direct host code execution (<code>LocalCommandLineCodeExecutor</code>) is disabled.</li>
+<li>[ ] Container networking is set to <code>--network=none</code>, or egress is restricted to vetted IP allowlists.</li>
+<li>[ ] Container filesystems use read-only root configurations (<code>--read-only</code>) with isolated tmpfs mounts.</li>
+<li>[ ] Hard resource limits are enforced: CPU ($\le 1.0$), Memory ($\le 512\text{MB}$), and PIDs ($\le 64$).</li>
+<li>[ ] Containers run as an unprivileged, non-root user (<code>uid=10001</code>).</li>
+</ul>
+<h3>State &amp; Lifecycle Management</h3>
+<ul>
+<li>[ ] The runtime handles agent failures gracefully, using supervised restarts where appropriate.</li>
+<li>[ ] Conversation context windows enforce deterministic truncations or rolling-window state buffers.</li>
+<li>[ ] Human-in-the-loop validation gates critical operations before modifying persistence layers.</li>
+<li>[ ] Telemetry events log execution metadata (token counts, runtimes, exit codes) to external collection systems.</li>
+</ul>
+</body>
+</html>

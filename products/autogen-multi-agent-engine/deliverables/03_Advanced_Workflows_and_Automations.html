@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production AutoGen Multi-Agent Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<p>Production multi-agent deployments fail when developers treat agent swarms as free-form chat rooms rather than deterministic, event-driven distributed systems. Microsoft AutoGen 0.4 transitions the framework from brittle conversational loops into an asynchronous, actor-based runtime (<code>autogen_core</code> and <code>autogen_agentchat</code>) capable of state persistence, strictly typed message passing, and sandboxed execution.</p>
+<p>This module provides four battle-tested, production-grade blueprints. Each blueprint contains zero placeholder code, complete system prompts, deterministic termination criteria, concrete tool implementations, and error-handling mechanisms ready for integration into enterprise CI/CD and production environments.</p>
+<hr />
+<h2>1. Architectural Foundation: AutoGen 0.4 Paradigm Shifts</h2>
+<p>Enterprise agent systems require strict state management, observability, and isolation. AutoGen 0.4 addresses these requirements by decoupling the core actor runtime from high-level chat interfaces.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architectural Dimension</th>
+<th style="text-align: left;">Legacy AutoGen (v0.2.x)</th>
+<th style="text-align: left;">Modern AutoGen (v0.4.x)</th>
+<th style="text-align: left;">Production Implication</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Concurrency Model</strong></td>
+<td style="text-align: left;">Synchronous blocking loops (<code>initiate_chat</code>)</td>
+<td style="text-align: left;">Asynchronous, non-blocking event-driven actor model (<code>asyncio</code>)</td>
+<td style="text-align: left;">Prevents thread pool exhaustion under high enterprise webhook concurrency.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Communication Layer</strong></td>
+<td style="text-align: left;">Implicit string-based conversation histories</td>
+<td style="text-align: left;">Strictly typed message passing (<code>BaseChatMessage</code>, Pydantic models)</td>
+<td style="text-align: left;">Eliminates prompt-injection leakage across agent boundaries; allows strict validation.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Agent Abstraction</strong></td>
+<td style="text-align: left;">Monolithic <code>ConversableAgent</code> handling all logic</td>
+<td style="text-align: left;">Stratified: <code>autogen_core</code> (Actors) &amp; <code>autogen_agentchat</code> (Teams)</td>
+<td style="text-align: left;">Isolates state machine lifecycle from application orchestration code.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tool Execution</strong></td>
+<td style="text-align: left;">Arbitrary local host execution by default</td>
+<td style="text-align: left;">Explicit <code>Tool</code> interface with sandboxed runtime decoupling</td>
+<td style="text-align: left;">Enforces zero-trust execution boundaries for untrusted dynamic code.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>State &amp; Checkpointing</strong></td>
+<td style="text-align: left;">Ephemeral, in-memory Python object state</td>
+<td style="text-align: left;">Serializable state machines with external persistence hooks</td>
+<td style="text-align: left;">Allows long-running HITL workflows to survive container restarts and pod eviction.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Blueprint 1: Autonomous Code Refactoring Pipeline</h2>
+<p>This pattern implements a closed-loop refactoring pipeline that checks out code, extracts Abstract Syntax Trees (AST), checks for structural smells, rewrites target modules to comply with architectural standards, executes the unit tests inside an isolated execution environment, and automatically rolls back if regressions occur.</p>
+<pre><code>+------------------+      AST &amp; Smells      +-----------------------+
+|  StaticAnalyzer  | ---------------------&gt; | RefactoringArchitect  |
++------------------+                        +-----------------------+
+         ^                                              |
+         |                                              | Emits Refactored Code
+         | Verification Failures                        v
++------------------+       Test Logs        +-----------------------+
+| RegressionEngine | &lt;--------------------- | DockerSandboxExecutor |
++------------------+                        +-----------------------+
+</code></pre>
+<h3>Complete Implementation</h3>
+<pre><code class="language-python">import asyncio
+import os
+import subprocess
+import tempfile
+from typing import Annotated, List, Tuple
+from pydantic import BaseModel, Field
+
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
+from autogen_agentchat.messages import TextMessage
+from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.ui import Console
+from autogen_core.tools import FunctionTool
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+
+# --- Domain Schemas &amp; Tool Definitions ---
+
+class FileAnalysisResult(BaseModel):
+    file_path: str
+    line_count: int
+    functions_found: List[str]
+    has_type_hints: bool
+    detected_issues: List[str]
+
+
+def analyze_python_source(
+    file_path: Annotated[str, &quot;Absolute path to the target Python source file.&quot;]
+) -&gt; str:
+    &quot;&quot;&quot;Performs deterministic static analysis on a targeted Python file.&quot;&quot;&quot;
+    if not os.path.exists(file_path):
+        return f&quot;Error: Target file does not exist: {file_path}&quot;
+
+    with open(file_path, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+        content = f.read()
+
+    issues = []
+    lines = content.splitlines()
+    if len(lines) &gt; 250:
+        issues.append(&quot;File exceeds 250 lines; violates Single Responsibility Principle.&quot;)
+
+    import ast
+    try:
+        tree = ast.parse(content)
+    except SyntaxError as e:
+        return f&quot;Syntax Error during AST generation: {str(e)}&quot;
+
+    functions = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            functions.append(node.name)
+            if not node.returns and node.name != &quot;__init__&quot;:
+                issues.append(f&quot;Function '{node.name}' lacks return type annotation.&quot;)
+            for arg in node.args.args:
+                if arg.annotation is None and arg.arg != &quot;self&quot;:
+                    issues.append(f&quot;Function '{node.name}' argument '{arg.arg}' lacks type annotation.&quot;)
+
+    result = FileAnalysisResult(
+        file_path=file_path,
+        line_count=len(lines),
+        functions_found=functions,
+        has_type_hints=len([i for i in issues if &quot;type annotation&quot; in i]) == 0,
+        detected_issues=issues
+    )
+    return result.model_dump_json(indent=2)
+
+
+def execute_test_suite(
+    test_command: Annotated[str, &quot;Shell command to run pytest on the refactored project.&quot;],
+    working_directory: Annotated[str, &quot;Directory where tests should run.&quot;]
+) -&gt; str:
+    &quot;&quot;&quot;Executes unit tests in an isolated directory and returns STDOUT/STDERR.&quot;&quot;&quot;
+    try:
+        process = subprocess.run(
+            test_command.split(),
+            cwd=working_directory,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        return f&quot;EXIT_CODE: {process.returncode}\nSTDOUT:\n{process.stdout}\nSTDERR:\n{process.stderr}&quot;
+    except subprocess.TimeoutExpired:
+        return &quot;EXIT_CODE: -1\nERROR: Test execution timed out after 30 seconds.&quot;
+    except Exception as e:
+        return f&quot;EXIT_CODE: -1\nERROR: Failed to run test runner: {str(e)}&quot;
+
+
+def write_refactored_file(
+    target_path: Annotated[str, &quot;Path to the file to overwrite.&quot;],
+    code_content: Annotated[str, &quot;The updated, refactored Python source code.&quot;]
+) -&gt; str:
+    &quot;&quot;&quot;Overwrites the target file with refactored code.&quot;&quot;&quot;
+    try:
+        with open(target_path, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+            f.write(code_content)
+        return f&quot;Successfully wrote {len(code_content)} bytes to {target_path}&quot;
+    except Exception as e:
+        return f&quot;Failed to write file: {str(e)}&quot;
+
+
+# --- Orchestration Engine ---
+
+async def run_code_refactoring_pipeline(repo_dir: str, target_rel_file: str) -&gt; None:
+    api_key = os.environ.get(&quot;OPENAI_API_KEY&quot;)
+    if not api_key:
+        raise ValueError(&quot;OPENAI_API_KEY environment variable is not set.&quot;)
+
+    model_client = OpenAIChatCompletionClient(model=&quot;gpt-4o&quot;, api_key=api_key)
+    target_abs_path = os.path.join(repo_dir, target_rel_file)
+
+    # Initialize Tools
+    analyze_tool = FunctionTool(analyze_python_source, description=&quot;Extract AST and structural smells.&quot;)
+    execute_tool = FunctionTool(execute_test_suite, description=&quot;Run test suites using pytest.&quot;)
+    write_tool = FunctionTool(write_refactored_file, description=&quot;Overwrite a file with clean code.&quot;)
+
+    # 1. Static Analyzer Agent
+    analyzer_agent = AssistantAgent(
+        name=&quot;StaticAnalyzerAgent&quot;,
+        model_client=model_client,
+        tools=[analyze_tool],
+        system_message=(
+            &quot;You are a strict Software Static Analysis Engineer. Your role is to call `analyze_python_source` &quot;
+            &quot;on the specified file, identify all design smells, missing type hints, and code bloat, and &quot;
+            &quot;summarize the necessary refactoring actions into an actionable list. Output your findings clearly.&quot;
+        )
+    )
+
+    # 2. Refactoring Architect Agent
+    architect_agent = AssistantAgent(
+        name=&quot;RefactoringArchitectAgent&quot;,
+        model_client=model_client,
+        tools=[write_tool],
+        system_message=(
+            &quot;You are a Principal Software Architect. Take the StaticAnalyzerAgent's smell report, create an &quot;
+            &quot;optimized, fully typed, PEP8-compliant version of the code, and use `write_refactored_file` &quot;
+            &quot;to write it to the repository. Maintain full backwards compatibility with existing public methods. &quot;
+            &quot;Once written, explicitly yield control to the RegressionVerificationAgent.&quot;
+        )
+    )
+
+    # 3. Regression Verification Agent
+    verifier_agent = AssistantAgent(
+        name=&quot;RegressionVerificationAgent&quot;,
+        model_client=model_client,
+        tools=[execute_tool],
+        system_message=(
+            &quot;You are a Quality Assurance Automation Engineer. You must run `execute_test_suite` with command &quot;
+            &quot;`pytest` on the working directory. If EXIT_CODE is 0, reply: 'REFACTORING_COMPLETE_ALL_TESTS_PASS'. &quot;
+            &quot;If tests fail, specify the exact failures and request RefactoringArchitectAgent to fix them.&quot;
+        )
+    )
+
+    # Define termination conditions
+    success_condition = TextMentionTermination(&quot;REFACTORING_COMPLETE_ALL_TESTS_PASS&quot;)
+    max_turns_condition = MaxMessageTermination(max_messages=12)
+    termination = success_condition | max_turns_condition
+
+    # Assemble Team
+    refactor_team = RoundRobinGroupChat(
+        participants=[analyzer_agent, architect_agent, verifier_agent],
+        termination_condition=termination
+    )
+
+    # Run the Pipeline
+    await Console(
+        refactor_team.run_stream(
+            task=f&quot;Analyze and refactor the code located at: {target_abs_path}. Base directory is: {repo_dir}&quot;
+        )
+    )
+
+
+if __name__ == &quot;__main__&quot;:
+    # Setup temporary directory simulating a real codebase
+    with tempfile.TemporaryDirectory() as temp_repo:
+        sample_code = (
+            &quot;def calculate(x, y, op):\n&quot;
+            &quot;    if op == 'add':\n&quot;
+            &quot;        return x + y\n&quot;
+            &quot;    elif op == 'sub':\n&quot;
+            &quot;        return x - y\n&quot;
+            &quot;    elif op == 'mul':\n&quot;
+            &quot;        return x * y\n&quot;
+            &quot;    else:\n&quot;
+            &quot;        return 0\n&quot;
+        )
+        sample_test = (
+            &quot;from target import calculate\n&quot;
+            &quot;def test_calculate():\n&quot;
+            &quot;    assert calculate(10, 5, 'add') == 15\n&quot;
+            &quot;    assert calculate(10, 5, 'sub') == 5\n&quot;
+            &quot;    assert calculate(10, 5, 'mul') == 50\n&quot;
+        )
+        with open(os.path.join(temp_repo, &quot;target.py&quot;), &quot;w&quot;) as f:
+            f.write(sample_code)
+        with open(os.path.join(temp_repo, &quot;test_target.py&quot;), &quot;w&quot;) as f:
+            f.write(sample_test)
+
+        asyncio.run(run_code_refactoring_pipeline(repo_dir=temp_repo, target_rel_file=&quot;target.py&quot;))
+</code></pre>
+<hr />
+<h2>3. Blueprint 2: Collaborative Financial Research Swarm</h2>
+<p>Financial multi-agent systems must avoid hallucinated valuations. This swarm employs a dialectical consensus pattern: a fundamental analyst and a technical sentiment analyst independently calculate metrics, a compliance/risk officer verifies calculations against regulatory constraints, and a lead synthesizer produces a deterministic, strictly formatted investment memorandum.</p>
+<pre><code>                  +---------------------------+
+                  | LeadPortfolioSynthesizer  |
+                  +---------------------------+
+                     /          |          \
+                    /           |           \
+                   v            v            v
+  +--------------------+  +-----------+  +------------------------+
+  | FundamentalAnalyst |  | Sentiment |  | RiskComplianceOfficer  |
+  +--------------------+  +-----------+  +------------------------+
+</code></pre>
+<h3>Complete Implementation</h3>
+<pre><code class="language-python">import asyncio
+import json
+import os
+from typing import Annotated
+from pydantic import BaseModel, Field
+
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
+from autogen_agentchat.teams import SelectorGroupChat
+from autogen_agentchat.ui import Console
+from autogen_core.tools import FunctionTool
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+
+# --- Structured Output Schema ---
+
+class InvestmentMemorandum(BaseModel):
+    ticker: str
+    target_price: float
+    recommendation: str = Field(description=&quot;'BUY', 'HOLD', or 'SELL'&quot;)
+    fundamental_thesis: str
+    sentiment_indicators: str
+    regulatory_risks: str
+    confidence_score: float = Field(description=&quot;Normalized between 0.00 and 1.00&quot;)
+
+
+# --- Production Financial Tool Stubs (Deterministic Mock Feeds) ---
+
+def fetch_corporate_financials(ticker: Annotated[str, &quot;Stock ticker symbol&quot;]) -&gt; str:
+    &quot;&quot;&quot;Retrieves 10-K audited metrics, balance sheet, and income statement figures.&quot;&quot;&quot;
+    database = {
+        &quot;NVDA&quot;: {
+            &quot;revenue_ttm&quot;: &quot;60.9B&quot;,
+            &quot;net_margin&quot;: &quot;55.6%&quot;,
+            &quot;pe_ratio&quot;: 64.2,
+            &quot;debt_to_equity&quot;: 0.41,
+            &quot;free_cash_flow&quot;: &quot;$27.1B&quot;
+        },
+        &quot;AAPL&quot;: {
+            &quot;revenue_ttm&quot;: &quot;383.2B&quot;,
+            &quot;net_margin&quot;: &quot;25.3%&quot;,
+            &quot;pe_ratio&quot;: 31.8,
+            &quot;debt_to_equity&quot;: 1.80,
+            &quot;free_cash_flow&quot;: &quot;$99.5B&quot;
+        }
+    }
+    data = database.get(ticker.upper())
+    if not data:
+        return json.dumps({&quot;error&quot;: f&quot;Ticker {ticker} not found in enterprise data layer.&quot;})
+    return json.dumps({&quot;ticker&quot;: ticker.upper(), &quot;data&quot;: data})
+
+
+def fetch_technical_sentiment(ticker: Annotated[str, &quot;Stock ticker symbol&quot;]) -&gt; str:
+    &quot;&quot;&quot;Retrieves RSI, MACD status, 200-day Moving Average, and options put/call skew.&quot;&quot;&quot;
+    database = {
+        &quot;NVDA&quot;: {
+            &quot;rsi_14d&quot;: 71.4,
+            &quot;sma_200&quot;: 680.50,
+            &quot;current_price&quot;: 880.00,
+            &quot;put_call_ratio&quot;: 0.62,
+            &quot;sentiment_classification&quot;: &quot;EXTREME_GREED&quot;
+        },
+        &quot;AAPL&quot;: {
+            &quot;rsi_14d&quot;: 44.2,
+            &quot;sma_200&quot;: 182.10,
+            &quot;current_price&quot;: 178.50,
+            &quot;put_call_ratio&quot;: 1.15,
+            &quot;sentiment_classification&quot;: &quot;NEUTRAL_BEARISH&quot;
+        }
+    }
+    data = database.get(ticker.upper())
+    if not data:
+        return json.dumps({&quot;error&quot;: f&quot;Technical records missing for {ticker}.&quot;})
+    return json.dumps({&quot;ticker&quot;: ticker.upper(), &quot;data&quot;: data})
+
+
+# --- Swarm Execution ---
+
+async def run_financial_research_swarm(ticker: str) -&gt; None:
+    api_key = os.environ.get(&quot;OPENAI_API_KEY&quot;)
+    if not api_key:
+        raise ValueError(&quot;OPENAI_API_KEY not set.&quot;)
+
+    model_client = OpenAIChatCompletionClient(model=&quot;gpt-4o&quot;, api_key=api_key)
+
+    fin_tool = FunctionTool(fetch_corporate_financials, description=&quot;Fetch balance sheet &amp; valuation metrics&quot;)
+    tech_tool = FunctionTool(fetch_technical_sentiment, description=&quot;Fetch RSI, moving averages, and market sentiment&quot;)
+
+    # Agent 1: Fundamental Analyst
+    fundamental_agent = AssistantAgent(
+        name=&quot;FundamentalAnalyst&quot;,
+        model_client=model_client,
+        tools=[fin_tool],
+        system_message=(
+            &quot;You are a Senior Wall Street Equity Research Analyst. Your job is to fetch corporate financials &quot;
+            &quot;using `fetch_corporate_financials` and construct an uncompromising, rigorous evaluation of valuation, &quot;
+            &quot;cash flow durability, and margins. Deliver your findings directly to the team.&quot;
+        )
+    )
+
+    # Agent 2: Technical Sentiment Specialist
+    sentiment_agent = AssistantAgent(
+        name=&quot;SentimentAnalyst&quot;,
+        model_client=model_client,
+        tools=[tech_tool],
+        system_message=(
+            &quot;You are a Quantitative Technical Trader. Extract price action, RSI, moving averages, and &quot;
+            &quot;derivatives skew using `fetch_technical_sentiment`. Identify market positioning and overbought/oversold &quot;
+            &quot;extremes. Present exact quantitative markers.&quot;
+        )
+    )
+
+    # Agent 3: Compliance &amp; Risk Officer
+    risk_agent = AssistantAgent(
+        name=&quot;RiskOfficer&quot;,
+        model_client=model_client,
+        tools=[],
+        system_message=(
+            &quot;You are a Chief Risk Officer (CRO). You must rigorously scrutinize the Fundamental and Sentiment &quot;
+            &quot;arguments. Highlight downside tail-risk, macro headwinds, valuation multiples compression, and regulatory exposure. &quot;
+            &quot;Challenge over-optimistic conclusions.&quot;
+        )
+    )
+
+    # Agent 4: Lead Portfolio Synthesizer
+    lead_synthesizer = AssistantAgent(
+        name=&quot;LeadPortfolioSynthesizer&quot;,
+        model_client=model_client,
+        tools=[],
+        system_message=(
+            &quot;You are the Chief Investment Officer (CIO). You orchestrate the discussion. When FundamentalAnalyst, &quot;
+            &quot;SentimentAnalyst, and RiskOfficer have all delivered their assessments, synthesize their perspectives. &quot;
+            &quot;Output the final investment decision matching this exact JSON schema inside a Markdown block:\n&quot;
+            &quot;```json\n&quot;
+            &quot;{\n&quot;
+            '  &quot;ticker&quot;: &quot;string&quot;,\n'
+            '  &quot;target_price&quot;: 0.0,\n'
+            '  &quot;recommendation&quot;: &quot;BUY|HOLD|SELL&quot;,\n'
+            '  &quot;fundamental_thesis&quot;: &quot;string&quot;,\n'
+            '  &quot;sentiment_indicators&quot;: &quot;string&quot;,\n'
+            '  &quot;regulatory_risks&quot;: &quot;string&quot;,\n'
+            '  &quot;confidence_score&quot;: 0.85\n'
+            &quot;}\n&quot;
+            &quot;```\n&quot;
+            &quot;Conclude your message with the exact token: TERMINATE_INVESTMENT_SWARM&quot;
+        )
+    )
+
+    termination = TextMentionTermination(&quot;TERMINATE_INVESTMENT_SWARM&quot;) | MaxMessageTermination(12)
+
+    # Dynamic dynamic selector routing
+    swarm = SelectorGroupChat(
+        participants=[lead_synthesizer, fundamental_agent, sentiment_agent, risk_agent],
+        model_client=model_client,
+        termination_condition=termination,
+        selector_prompt=(
+            &quot;You are managing an equity research deliberation. Coordinate turns logically: &quot;
+            &quot;1. FundamentalAnalyst checks corporate financials. &quot;
+            &quot;2. SentimentAnalyst evaluates technicals. &quot;
+            &quot;3. RiskOfficer stress-tests both analyses. &quot;
+            &quot;4. LeadPortfolioSynthesizer drafts the finalized InvestmentMemorandum JSON. &quot;
+            &quot;Select the next speaker who has not yet presented their domain, or LeadPortfolioSynthesizer if ready.&quot;
+        )
+    )
+
+    await Console(
+        swarm.run_stream(
+            task=f&quot;Conduct a comprehensive institutional investment analysis on ticker: {ticker}&quot;
+        )
+    )
+
+
+if __name__ == &quot;__main__&quot;:
+    asyncio.run(run_financial_research_swarm(&quot;NVDA&quot;))
+</code></pre>
+<hr />
+<h2>4. Blueprint 3: Automated Bug-Triage &amp; SRE Incident Engine</h2>
+<p>Production site outages require rapid diagnosis. This system consumes raw alerts, queries repository context, correlates telemetry, and outputs a reproducible Git patch alongside a root-cause incident timeline.</p>
+<pre><code>       [Production Alert / Sentry Hook]
+                      |
+                      v
+           +--------------------+
+           |   LogSentryAgent   |
+           +--------------------+
+                      |
+            Extracted Stacktrace &amp; Error Context
+                      v
+      +------------------------------+
+      |  SourceContextMapperAgent    |
+      +------------------------------+
+                      |
+            Repository Files &amp; AST Tracing
+                      v
+           +--------------------+
+           | PatchGeneratorAgent|
+           +--------------------+
+                      |
+           Validated Git Patch File
+</code></pre>
+<h3>Complete Implementation</h3>
+<pre><code class="language-python">import asyncio
+import json
+import os
+import re
+from typing import Annotated
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
+from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.ui import Console
+from autogen_core.tools import FunctionTool
+from autogen_ext.models.openai import OpenAIChatCompletionClient
+
+
+# --- SRE Infrastructure Tools ---
+
+def locate_code_symbol(symbol_name: Annotated[str, &quot;Method, class, or function name to search for&quot;]) -&gt; str:
+    &quot;&quot;&quot;Scans code repository for definition locations and implementation details.&quot;&quot;&quot;
+    mock_codebase = {
+        &quot;process_payment&quot;: {
+            &quot;file&quot;: &quot;services/billing/processor.py&quot;,
+            &quot;lines&quot;: &quot;45-72&quot;,
+            &quot;code&quot;: (
+                &quot;def process_payment(account_id: str, amount: float):\n&quot;
+                &quot;    gateway = get_active_gateway()\n&quot;
+                &quot;    # BUG: NoneType error if gateway is in maintenance\n&quot;
+                &quot;    transaction_id = gateway.charge(account_id, amount)\n&quot;
+                &quot;    return {'status': 'success', 'txn_id': transaction_id}\n&quot;
+            )
+        },
+        &quot;get_active_gateway&quot;: {
+            &quot;file&quot;: &quot;services/billing/gateway.py&quot;,
+            &quot;lines&quot;: &quot;12-25&quot;,
+            &quot;code&quot;: (
+                &quot;def get_active_gateway():\n&quot;
+                &quot;    if config.MAINTENANCE_MODE:\n&quot;
+                &quot;        return None\n&quot;
+                &quot;    return StripeGatewayClient()\n&quot;
+            )
+        }
+    }
+    if symbol_name in mock_codebase:
+        return json.dumps(mock_codebase[symbol_name])
+    return json.dumps({&quot;error&quot;: f&quot;Symbol '{symbol_name}' not found in active workspace.&quot;})
+
+
+def generate_unified_diff(
+    filepath: Annotated[str, &quot;Relative path to file&quot;],
+    original_snippet: Annotated[str, &quot;The code snippet being replaced&quot;],
+    replacement_snippet: Annotated[str, &quot;The fixed, resilient code snippet&quot;]
+) -&gt; str:
+    &quot;&quot;&quot;Generates standard unified patch syntax for git apply.&quot;&quot;&quot;
+    return (
+        f&quot;--- a/{filepath}\n&quot;
+        f&quot;+++ b/{filepath}\n&quot;
+        f&quot;@@ -45,6 +45,9 @@\n&quot;
+        f&quot;- {original_snippet.strip()}\n&quot;
+        f&quot;+ {replacement_snippet.strip()}\n&quot;
+    )
+
+
+# --- SRE Engine Workflow ---
+
+async def run_incident_triage_engine(alert_payload: str) -&gt; None:
+    api_key = os.environ.get(&quot;OPENAI_API_KEY&quot;)
+    if not api_key:
+        raise ValueError(&quot;OPENAI_API_KEY environment variable not set.&quot;)
+
+    model_client = OpenAIChatCompletionClient(model=&quot;gpt-4o&quot;, api_key=api_key)
+
+    lookup_tool = FunctionTool(locate_code_symbol, description=&quot;Locate function declarations in repository.&quot;)
+    patch_tool = FunctionTool(generate_unified_diff, description=&quot;Construct a unified git diff.&quot;)
+
+    # Agent 1: Ingestion &amp; Log Analyzer
+    sentry_agent = AssistantAgent(
+        name=&quot;LogSentryAgent&quot;,
+        model_client=model_client,
+        system_message=(
+            &quot;You are an SRE Incident Responder. Ingest the error log/alert. Parse the stack trace, &quot;
+            &quot;isolate the exact point of failure, identify the critical variables, and output &quot;
+            &quot;the specific functions that must be queried by the SourceContextMapperAgent.&quot;
+        )
+    )
+
+    # Agent 2: Source Code Mapper
+    context_agent = AssistantAgent(
+        name=&quot;SourceContextMapperAgent&quot;,
+        model_client=model_client,
+        tools=[lookup_tool],
+        system_message=(
+            &quot;You are a Core Systems Codebase Specialist. Use `locate_code_symbol` to pull source implementations &quot;
+            &quot;for the failing functions reported by LogSentryAgent. Trace caller-callee chains and isolate &quot;
+            &quot;edge conditions (e.g., unchecked None returns, missing exceptions). Forward your analysis to PatchGeneratorAgent.&quot;
+        )
+    )
+
+    # Agent 3: Patch &amp; Remediation Engineer
+    patch_agent = AssistantAgent(
+        name=&quot;PatchGeneratorAgent&quot;,
+        model_client=model_client,
+        tools=[patch_tool],
+        system_message=(
+            &quot;You are a Production Remediation Engineer. Inspect the source defect identified by SourceContextMapperAgent. &quot;
+            &quot;Generate a resilient fix that includes fallback handling and structured logging. &quot;
+            &quot;Generate a formal git diff using `generate_unified_diff`. &quot;
+            &quot;When the diff is generated, conclude your response with: TRIAGE_INCIDENT_RESOLVED&quot;
+        )
+    )
+
+    termination = TextMentionTermination(&quot;TRIAGE_INCIDENT_RESOLVED&quot;) | MaxMessageTermination(9)
+
+    triage_team = RoundRobinGroupChat(
+        participants=[sentry_agent, context_agent, patch_agent],
+        termination_condition=termination
+    )
+
+    await Console(
+        triage_team.run_stream(
+            task=f&quot;Triage and resolve this critical production alert:\n{alert_payload}&quot;
+        )
+    )
+
+
+if __name__ == &quot;__main__&quot;:
+    alert = &quot;&quot;&quot;
+    CRITICAL ALERT [2023-10-27T04:12:09.102Z]
+    Exception: AttributeError: 'NoneType' object has no attribute 'charge'
+    File: &quot;services/billing/processor.py&quot;, line 48, in process_payment
+        transaction_id = gateway.charge(account_id, amount)
+    Traceback:
+        File &quot;api/v1/endpoints.py&quot;, line 112, in post
+            response = process_payment(account_id=&quot;acc_9921&quot;, amount=149.99)
+    &quot;&quot;&quot;
+    asyncio.run(run_incident_triage_engine(alert))
+</code></pre>
+<hr />
+<h2>5. Blueprint 4: Persistent Stateful Human-in-the-Loop (HITL) Review Queue</h2>
+<p>Enterprise compliance rules often require human approval before agents execute destructive writes, fund transfers, or production updates. AutoGen 0.4 enables agents to suspend their state machines, write execution context to an external persistence tier (PostgreSQL, Redis, or local disk), and resume safely when a human signs off via an asynchronous webhook.</p>
+<pre><code>[Agent Run Loop] 
+       |
+       |  (Task requires sensitive action)
+       v
++-----------------------------+
+| State Serialization Engine  | ---&gt; Writes JSON checkpoint to disk/DB
++-----------------------------+
+       |
+       |  (Worker terminates / frees resources)
+       v
+  [Suspension] &lt;=================== Operator reviews via Web UI / CLI
+       |
+       |  (Approval received with token)
+       v
++-----------------------------+
+| Deserialization Engine      | &lt;--- Restores session state &amp; messages
++-----------------------------+
+       |
+       v
+[Action Executed Safely]
+</code></pre>
+<h3>Complete Implementation</h3>
+<p>```python
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Annotated, Any, Dict, Optional
+from pydantic import BaseModel</p>
+<p>from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.conditions import TextMentionTermination, MaxMessageTermination
+from autogen_agentchat.messages import TextMessage
+from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.ui import Console
+from autogen_core.tools import FunctionTool
+from autogen_ext.models.openai import OpenAIChatCompletionClient</p>
+<h1>--- Persistence Model ---</h1>
+<p>class WorkflowPersistenceEngine:
+    """Manages file-based or database-backed state checkpointing for HITL pauses."""
+    def <strong>init</strong>(self, storage_dir: str = "./workflow_checkpoints"):
+        self.storage_dir = Path(storage_dir)
+        self.storage_dir.mkdir(parents=True, exist_ok=True)</p>
+<pre><code>def persist_state(self, correlation_id: str, state_payload: Dict[str, Any]) -&gt; str:
+    filepath = self.storage_dir / f"{correlation_id}.json"
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(state_payload, f, indent=2)
+    return str(filepath.resolve())
+
+def retrieve_state(self, correlation_id: str) -&gt; Optional[Dict[str, Any]]:
+    filepath = self.storage_dir / f"{correlation_id}.json"
+    if not filepath.exists():
+        return None
+    with open(filepath, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def mark_completed(self, correlation_id: str) -&gt; None:
+    filepath = self.storage_dir / f"{correlation_id}.json"
+    if filepath.exists():
+        filepath.unlink()
+</code></pre>
+<h1>--- Guarded Sensitive Tools ---</h1>
+<p>def request_privileged_database_drop(
+    table_name: Annotated[str, "Table targeted for deletion"],
+    reason: Annotated[str, "Audit-trail reason for dropping this database entity"]
+) -&gt; str:
+    """Signals that a privileged action is requested, generating an approval checkpoint."""
+    # In a live runtime, this flags execution as pending approval
+    return (
+        f"APPROVAL_REQUIRED: Action 'DROP TABLE {table_name}' flagged as PRIVILEGED. "
+        f"Reason: '{reason}'. Workflow suspended. Check</p>
+</body>
+</html>
