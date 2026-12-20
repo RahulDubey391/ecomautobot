@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LlamaIndex Workflows & Agentic Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Multi-Agent Collaboration, HITL &amp; Corrective RAG</h1>
+<p>Production autonomous systems fail when they assume retrieval is always accurate, external tools are inherently safe, and microservices never crash midway through a task. This module delivers the architectural blueprints and complete, runnable implementations for three non-negotiable enterprise requirements:</p>
+<ol>
+<li><strong>Human-in-the-Loop (HITL) Verification Gates</strong> to suspend execution, checkpoint internal context, and safely await authorized external human intervention before high-blast-radius operations.</li>
+<li><strong>Corrective RAG (CRAG) Loops with Self-Reflection</strong> that evaluate document relevance dynamically, strip irrelevant tokens, and fall back to public/web search engines when internal vector indices miss the mark.</li>
+<li><strong>State Persistence and Resilient Recovery</strong> that guarantees a distributed workflow running across spot instances or Kubernetes pods can survive process termination, restart cleanly, and resume without repeating completed sub-tasks.</li>
+</ol>
+<hr />
+<h2>1. Enterprise Event-Driven Workflow Architecture</h2>
+<p>LlamaIndex Workflows operate on an event-driven, directed acyclic or cyclic graph (DAG/DCG) paradigm. Unlike rigid sequential chains, workflows transition between discrete execution states via strongly typed events (<code>Event</code>).</p>
+<pre><code>                              [StartEvent]
+                                   │
+                                   ▼
+                         ┌───────────────────┐
+                         │ Retrieve Documents│
+                         └─────────┬─────────┘
+                                   │ RetrievalEvent
+                                   ▼
+                         ┌───────────────────┐
+                         │  Evaluate &amp; Grade │◄────────────────┐
+                         └─────────┬─────────┘                 │
+                                   │                           │
+                   ┌───────────────┴───────────────┐           │
+        Score ≥ 0.7│                    Score &lt; 0.7│           │ QueryRewriteEvent
+                   ▼                               ▼           │
+         ┌───────────────────┐           ┌───────────────────┐ │
+         │   Synthesize      │           │ Fallback / Web    ├─┘
+         │   Candidate       │           │ Retrieval Step    │
+         └─────────┬─────────┘           └───────────────────┘
+                   │
+                   ▼ CandidateAnswerEvent
+         ┌───────────────────┐
+         │ Check Tool Policy │
+         └─────────┬─────────┘
+                   │
+         ┌─────────┴─────────────────────┐
+Risk High│                       Risk Low│
+         ▼                               ▼
+┌───────────────────┐          ┌───────────────────┐
+│  Emit HITL Pause  │          │   Execute Final   │
+│ (Await Human Auth)│          │   Tool Mutation   │
+└────────┬──────────┘          └─────────┬─────────┘
+         │ HumanApprovedEvent            │
+         └───────────────┬───────────────┘
+                         ▼
+                    [StopEvent]
+</code></pre>
+<h3>Key Architectural Tenets</h3>
+<ul>
+<li><strong>Decoupled Execution Steps</strong>: Each <code>@step</code> function accepts one or more typed event classes and returns an event instance, a stream, or a terminal <code>StopEvent</code>.</li>
+<li><strong>Durable Shared State (<code>Context</code>)</strong>: Workflows manage ephemeral and persistent execution memory through the typed <code>Context</code> container, decoupling agent memory from Python interpreter memory.</li>
+<li><strong>Dynamic Routing</strong>: Branching logic is isolated to event returns; steps do not explicitly invoke downstream methods, allowing zero-friction insertion of observability, guardrails, and validation middleware.</li>
+</ul>
+<hr />
+<h2>2. Production Pattern 1: Human-in-the-Loop (HITL) Approval Gate</h2>
+<p>In mission-critical automation (e.g., database mutation, ERP syncs, external communications), an agent must halt execution, notify a reviewer, persist its state, and resume execution without reprocessing prior steps.</p>
+<p>The following production implementation creates an interruptible workflow. It validates a generated action against a security policy, halts execution via <code>ctx.wait_for_event()</code>, and waits for an explicit <code>HumanApprovalEvent</code> before completing the mutation.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+File: workflows/hitl_mutation_workflow.py
+Description: Production HITL Approval Workflow with durable step waiting and context evaluation.
+&quot;&quot;&quot;
+
+from typing import Any, Dict, Optional
+from pydantic import BaseModel, Field
+from llama_index.core.workflow import (
+    Workflow,
+    Event,
+    StartEvent,
+    StopEvent,
+    step,
+    Context,
+)
+from llama_index.core.llms import ChatMessage, MessageRole
+from llama_index.llms.openai import OpenAI
+
+
+# ==========================================
+# Event Definitions
+# ==========================================
+
+class ActionProposedEvent(Event):
+    &quot;&quot;&quot;Emitted when an agent generates an external tool action.&quot;&quot;&quot;
+    action_type: str
+    target_resource: str
+    payload: Dict[str, Any]
+    risk_level: str
+
+
+class HumanApprovalRequiredEvent(Event):
+    &quot;&quot;&quot;Emitted to notify the external system/user that an approval is pending.&quot;&quot;&quot;
+    action_id: str
+    action_type: str
+    target_resource: str
+    payload: Dict[str, Any]
+    risk_level: str
+
+
+class HumanApprovalEvent(Event):
+    &quot;&quot;&quot;External input event injected by an API controller or webhook to resume execution.&quot;&quot;&quot;
+    action_id: str
+    approved: bool
+    reviewer_id: str
+    rejection_reason: Optional[str] = None
+
+
+class ExecutionCompleteEvent(Event):
+    &quot;&quot;&quot;Emitted when the authorized action is successfully applied.&quot;&quot;&quot;
+    result: Dict[str, Any]
+
+
+# ==========================================
+# Schema Models
+# ==========================================
+
+class ActionClassification(BaseModel):
+    action_type: str = Field(description=&quot;The designated tool: SQL_UPDATE, EMAIL_SEND, or READ_ONLY&quot;)
+    target_resource: str = Field(description=&quot;Target table, mailbox, or API endpoint&quot;)
+    payload: Dict[str, Any] = Field(description=&quot;Parameters to pass to the tool&quot;)
+    risk_level: str = Field(description=&quot;Risk assessment: LOW, MEDIUM, HIGH, CRITICAL&quot;)
+
+
+# ==========================================
+# Workflow Implementation
+# ==========================================
+
+class EnterpriseHITLWorkflow(Workflow):
+    def __init__(
+        self,
+        llm: Optional[OpenAI] = None,
+        timeout: Optional[float] = 3600.0,
+        **kwargs: Any
+    ) -&gt; None:
+        super().__init__(timeout=timeout, **kwargs)
+        self.llm = llm or OpenAI(model=&quot;gpt-4o&quot;, temperature=0.0)
+
+    @step
+    async def analyze_and_plan(self, ctx: Context, ev: StartEvent) -&gt; ActionProposedEvent:
+        &quot;&quot;&quot;
+        Parses user intent and classifies risk level of the downstream tool action.
+        &quot;&quot;&quot;
+        user_request = ev.get(&quot;user_request&quot;)
+        if not user_request:
+            raise ValueError(&quot;StartEvent requires 'user_request' field.&quot;)
+
+        system_prompt = (
+            &quot;You are an enterprise orchestrator. Analyze the user request and determine &quot;
+            &quot;the precise mutation tool required, its parameters, and the risk level.\n&quot;
+            &quot;Risk Rules:\n&quot;
+            &quot;- Any database record modification (UPDATE/DELETE/INSERT) is HIGH.\n&quot;
+            &quot;- Any bulk communication is CRITICAL.\n&quot;
+            &quot;- Read operations are LOW.&quot;
+        )
+
+        sllm = self.llm.as_structured_llm(ActionClassification)
+        response = await sllm.achat(
+            messages=[
+                ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+                ChatMessage(role=MessageRole.USER, content=user_request),
+            ]
+        )
+
+        parsed: ActionClassification = response.raw
+
+        # Save operational state in Context
+        await ctx.set(&quot;action_id&quot;, ev.get(&quot;action_id&quot;, &quot;ACT-DEFAULT-001&quot;))
+        await ctx.set(&quot;original_request&quot;, user_request)
+
+        return ActionProposedEvent(
+            action_type=parsed.action_type,
+            target_resource=parsed.target_resource,
+            payload=parsed.payload,
+            risk_level=parsed.risk_level,
+        )
+
+    @step
+    async def route_by_risk(
+        self, ctx: Context, ev: ActionProposedEvent
+    ) -&gt; HumanApprovalRequiredEvent | ExecutionCompleteEvent:
+        &quot;&quot;&quot;
+        Evaluates risk. If HIGH or CRITICAL, halts and yields HumanApprovalRequiredEvent.
+        Otherwise, executes directly.
+        &quot;&quot;&quot;
+        action_id = await ctx.get(&quot;action_id&quot;)
+
+        if ev.risk_level in [&quot;HIGH&quot;, &quot;CRITICAL&quot;]:
+            # Stash execution parameters for hydration upon human response
+            await ctx.set(&quot;pending_payload&quot;, ev.payload)
+            await ctx.set(&quot;pending_tool&quot;, ev.action_type)
+            await ctx.set(&quot;pending_target&quot;, ev.target_resource)
+
+            return HumanApprovalRequiredEvent(
+                action_id=action_id,
+                action_type=ev.action_type,
+                target_resource=ev.target_resource,
+                payload=ev.payload,
+                risk_level=ev.risk_level,
+            )
+
+        # Bypass approval for LOW/MEDIUM risk
+        result = await self._mock_execute_tool(ev.action_type, ev.target_resource, ev.payload)
+        return ExecutionCompleteEvent(result=result)
+
+    @step
+    async def await_approval_and_execute(
+        self, ctx: Context, ev: HumanApprovalRequiredEvent
+    ) -&gt; ExecutionCompleteEvent:
+        &quot;&quot;&quot;
+        Suspends the step execution until HumanApprovalEvent is injected externally.
+        &quot;&quot;&quot;
+        # Step will block here until an external call to workflow.send_event() supplies HumanApprovalEvent
+        approval_event: HumanApprovalEvent = await ctx.wait_for_event(
+            HumanApprovalEvent,
+            requirements={&quot;action_id&quot;: ev.action_id}
+        )
+
+        if not approval_event.approved:
+            return ExecutionCompleteEvent(
+                result={
+                    &quot;status&quot;: &quot;REJECTED&quot;,
+                    &quot;action_id&quot;: ev.action_id,
+                    &quot;reviewer&quot;: approval_event.reviewer_id,
+                    &quot;reason&quot;: approval_event.rejection_reason or &quot;No reason provided&quot;,
+                }
+            )
+
+        tool = await ctx.get(&quot;pending_tool&quot;)
+        target = await ctx.get(&quot;pending_target&quot;)
+        payload = await ctx.get(&quot;pending_payload&quot;)
+
+        result = await self._mock_execute_tool(tool, target, payload)
+        result[&quot;authorized_by&quot;] = approval_event.reviewer_id
+        return ExecutionCompleteEvent(result=result)
+
+    @step
+    async def finalize(self, ctx: Context, ev: ExecutionCompleteEvent) -&gt; StopEvent:
+        &quot;&quot;&quot;
+        Terminal state handler returning system response.
+        &quot;&quot;&quot;
+        return StopEvent(result=ev.result)
+
+    async def _mock_execute_tool(
+        self, action_type: str, target: str, payload: Dict[str, Any]
+    ) -&gt; Dict[str, Any]:
+        &quot;&quot;&quot;Simulates external enterprise API/database execution.&quot;&quot;&quot;
+        return {
+            &quot;status&quot;: &quot;SUCCESS&quot;,
+            &quot;executed_action&quot;: action_type,
+            &quot;target&quot;: target,
+            &quot;applied_changes&quot;: payload,
+        }
+</code></pre>
+<h3>Complete Runtime Invocation Harness (FastAPI/Asynchronous Controller)</h3>
+<p>To consume this workflow in an API worker where humans approve tasks hours or days later:</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+File: run_hitl_server.py
+Description: Asynchronous execution harness simulating an external webhook resume.
+&quot;&quot;&quot;
+
+import asyncio
+from workflows.hitl_mutation_workflow import (
+    EnterpriseHITLWorkflow,
+    HumanApprovalRequiredEvent,
+    HumanApprovalEvent,
+)
+
+async def main():
+    wf = EnterpriseHITLWorkflow()
+
+    # 1. Start execution in background task
+    print(&quot;[1] Submitting high-risk database mutation task...&quot;)
+    task = asyncio.create_task(
+        wf.run(
+            user_request=&quot;Update salary to $185,000 for employee ID EMP-9920&quot;,
+            action_id=&quot;ACT-TRANS-8874&quot;
+        )
+    )
+
+    # Allow workflow to run up to the suspension gate
+    await asyncio.sleep(2)
+
+    # 2. Simulate webhook/operator inspecting the blocked task and approving it
+    print(&quot;\n[2] Operator reviews action ACT-TRANS-8874. Sending approval event...&quot;)
+    wf.send_event(
+        HumanApprovalEvent(
+            action_id=&quot;ACT-TRANS-8874&quot;,
+            approved=True,
+            reviewer_id=&quot;sec-compliance-auditor@enterprise.internal&quot;
+        )
+    )
+
+    # 3. Await final output
+    final_output = await task
+    print(&quot;\n[3] Final Execution Result Received:&quot;)
+    print(final_output)
+
+if __name__ == &quot;__main__&quot;:
+    asyncio.run(main())
+</code></pre>
+<hr />
+<h2>3. Production Pattern 2: Corrective RAG (CRAG) with Self-Reflection</h2>
+<p>Standard RAG assumes the retrieval vector index always returns relevant context. When irrelevant or noisy documents enter the generation step, the LLM hallucinates or generates incorrect claims. Corrective RAG (CRAG) introduces:</p>
+<ol>
+<li><strong>Relevance Grading</strong>: An automated grading model rates retrieved chunks individually.</li>
+<li><strong>Dynamic Knowledge Refinement</strong>: Relevant segments are decomposed and stripped of noisy tokens.</li>
+<li><strong>Query Transformation &amp; Fallback Search</strong>: If grading falls below threshold confidence ($&lt; 0.60$), the query is rewritten and routed to an external retrieval engine (e.g., Tavily, DuckDuckGo, or broad search API).</li>
+</ol>
+<pre><code class="language-python">&quot;&quot;&quot;
+File: workflows/crag_workflow.py
+Description: Self-reflecting Corrective RAG workflow with fallback web search.
+&quot;&quot;&quot;
+
+from typing import Any, List, Optional
+from pydantic import BaseModel, Field
+from llama_index.core.workflow import (
+    Workflow,
+    Event,
+    StartEvent,
+    StopEvent,
+    step,
+    Context,
+)
+from llama_index.core.schema import NodeWithScore, TextNode
+from llama_index.core.indices import VectorStoreIndex
+from llama_index.core.llms import ChatMessage, MessageRole
+from llama_index.llms.openai import OpenAI
+from llama_index.tools.tavily_research.base import TavilyToolSpec
+
+
+# ==========================================
+# Event Definitions
+# ==========================================
+
+class RetrievalCompletedEvent(Event):
+    nodes: List[NodeWithScore]
+
+
+class GradingCompletedEvent(Event):
+    relevant_nodes: List[NodeWithScore]
+    needs_fallback: bool
+
+
+class FallbackSearchCompletedEvent(Event):
+    fallback_nodes: List[NodeWithScore]
+
+
+# ==========================================
+# Structured Validation Schemas
+# ==========================================
+
+class DocumentGrade(BaseModel):
+    is_relevant: bool = Field(
+        description=&quot;True if document contains semantic information answering the query, False otherwise.&quot;
+    )
+    confidence_score: float = Field(
+        description=&quot;Float between 0.0 and 1.0 indicating relevance confidence.&quot;
+    )
+    rationale: str = Field(
+        description=&quot;One sentence technical rationale for the grading decision.&quot;
+    )
+
+
+class QueryTransform(BaseModel):
+    optimized_query: str = Field(
+        description=&quot;The rephrased query optimized for public web search.&quot;
+    )
+
+
+# ==========================================
+# CRAG Workflow Implementation
+# ==========================================
+
+class CorrectiveRAGWorkflow(Workflow):
+    def __init__(
+        self,
+        index: VectorStoreIndex,
+        tavily_api_key: Optional[str] = None,
+        llm: Optional[OpenAI] = None,
+        confidence_threshold: float = 0.65,
+        **kwargs: Any
+    ) -&gt; None:
+        super().__init__(**kwargs)
+        self.index = index
+        self.retriever = index.as_retriever(similarity_top_k=4)
+        self.llm = llm or OpenAI(model=&quot;gpt-4o&quot;, temperature=0.0)
+        self.confidence_threshold = confidence_threshold
+        self.tavily_spec = TavilyToolSpec(api_key=tavily_api_key) if tavily_api_key else None
+
+    @step
+    async def retrieve_internal(self, ctx: Context, ev: StartEvent) -&gt; RetrievalCompletedEvent:
+        &quot;&quot;&quot;Step 1: Retrieve candidate nodes from internal vector store.&quot;&quot;&quot;
+        query = ev.get(&quot;query&quot;)
+        if not query:
+            raise ValueError(&quot;Query string missing in StartEvent.&quot;)
+
+        await ctx.set(&quot;query&quot;, query)
+        nodes = await self.retriever.aretrieve(query)
+        return RetrievalCompletedEvent(nodes=nodes)
+
+    @step
+    async def grade_retrieval(
+        self, ctx: Context, ev: RetrievalCompletedEvent
+    ) -&gt; GradingCompletedEvent | StopEvent:
+        &quot;&quot;&quot;
+        Step 2: Self-reflect and score relevance of each candidate context node.
+        &quot;&quot;&quot;
+        query = await ctx.get(&quot;query&quot;)
+        grading_llm = self.llm.as_structured_llm(DocumentGrade)
+
+        system_prompt = (
+            &quot;You are a strict technical document grader. Assess if the provided document chunk &quot;
+            &quot;contains exact, factual information relevant to answering the user's query.\n&quot;
+            &quot;Score confidence from 0.0 (entirely useless) to 1.0 (perfect context match).&quot;
+        )
+
+        relevant_nodes: List[NodeWithScore] = []
+
+        for node in ev.nodes:
+            user_eval_prompt = f&quot;Document Chunk:\n{node.node.get_content()}\n\nQuery: {query}&quot;
+            response = await grading_llm.achat(
+                messages=[
+                    ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+                    ChatMessage(role=MessageRole.USER, content=user_eval_prompt),
+                ]
+            )
+            grade: DocumentGrade = response.raw
+
+            # Strip noisy chunks and keep high-confidence context
+            if grade.is_relevant and grade.confidence_score &gt;= self.confidence_threshold:
+                relevant_nodes.append(node)
+
+        # Determine if internal index context is sufficient
+        needs_fallback = len(relevant_nodes) &lt; 2
+
+        return GradingCompletedEvent(
+            relevant_nodes=relevant_nodes,
+            needs_fallback=needs_fallback
+        )
+
+    @step
+    async def execute_fallback_search(
+        self, ctx: Context, ev: GradingCompletedEvent
+    ) -&gt; FallbackSearchCompletedEvent | StopEvent:
+        &quot;&quot;&quot;
+        Step 3 (Conditional): If relevance is poor, optimize the query and search Tavily.
+        &quot;&quot;&quot;
+        if not ev.needs_fallback:
+            # Context sufficient, bypass search
+            await ctx.set(&quot;final_context&quot;, ev.relevant_nodes)
+            return FallbackSearchCompletedEvent(fallback_nodes=[])
+
+        query = await ctx.get(&quot;query&quot;)
+
+        # Query Transformation
+        transformer_llm = self.llm.as_structured_llm(QueryTransform)
+        system_prompt = (
+            &quot;You are an expert search strategist. Given the original query that failed &quot;
+            &quot;to find sufficient context in corporate storage, output an optimized search string &quot;
+            &quot;suitable for a web engine.&quot;
+        )
+
+        transform_res = await transformer_llm.achat(
+            messages=[
+                ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+                ChatMessage(role=MessageRole.USER, content=f&quot;User Query: {query}&quot;),
+            ]
+        )
+        rewritten_query = transform_res.raw.optimized_query
+        await ctx.set(&quot;rewritten_query&quot;, rewritten_query)
+
+        # Web Search Execution
+        fallback_nodes: List[NodeWithScore] = []
+        if self.tavily_spec:
+            search_results = self.tavily_spec.tavily_search(
+                query=rewritten_query,
+                max_results=3
+            )
+            for res in search_results:
+                node = NodeWithScore(
+                    node=TextNode(text=f&quot;[Web Source: {res.url}] {res.text}&quot;),
+                    score=0.85
+                )
+                fallback_nodes.append(node)
+        else:
+            # Fallback stub if API key is not configured
+            fallback_nodes.append(
+                NodeWithScore(
+                    node=TextNode(text=&quot;[Web Stub] No fallback API key supplied. Searching corporate cache.&quot;),
+                    score=0.5
+                )
+            )
+
+        # Combine any remaining verified internal nodes with web nodes
+        combined_context = ev.relevant_nodes + fallback_nodes
+        await ctx.set(&quot;final_context&quot;, combined_context)
+
+        return FallbackSearchCompletedEvent(fallback_nodes=fallback_nodes)
+
+    @step
+    async def synthesize(
+        self, ctx: Context, ev: FallbackSearchCompletedEvent
+    ) -&gt; StopEvent:
+        &quot;&quot;&quot;
+        Step 4: Generate the synthesized answer using filtered context and provenance.
+        &quot;&quot;&quot;
+        query = await ctx.get(&quot;query&quot;)
+        final_context: List[NodeWithScore] = await ctx.get(&quot;final_context&quot;)
+
+        if not final_context:
+            return StopEvent(result=&quot;I am unable to resolve the query. No verified context was identified.&quot;)
+
+        formatted_context = &quot;\n\n---\n\n&quot;.join(
+            [n.node.get_content() for n in final_context]
+        )
+
+        synthesis_prompt = (
+            f&quot;You are a factual synthesis engine. Answer the question relying EXCLUSIVELY on the &quot;
+            f&quot;provided context chunks. If the answer cannot be deduced, explicitly state so.\n\n&quot;
+            f&quot;Context:\n{formatted_context}\n\n&quot;
+            f&quot;Question: {query}\n&quot;
+            f&quot;Answer:&quot;
+        )
+
+        response = await self.llm.acomplete(synthesis_prompt)
+
+        return StopEvent(
+            result={
+                &quot;answer&quot;: response.text,
+                &quot;context_used_count&quot;: len(final_context),
+                &quot;used_fallback&quot;: len(ev.fallback_nodes) &gt; 0,
+            }
+        )
+</code></pre>
+<hr />
+<h2>4. Production Pattern 3: Hierarchical Multi-Document Router &amp; Summarizer</h2>
+<p>When queries target thousands of pages across heterogeneous document silos (e.g., balance sheets, legal contracts, tech docs), passing all chunks directly to a synthesis model exhausts context windows and degrades quality. </p>
+<p>The <strong>Hierarchical Map-Reduce Workflow</strong> routes inputs to domain-specific child summaries, executes parallel map extraction across discrete document trees, and aggregates the results in an executive reduce step.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+File: workflows/hierarchical_summarizer.py
+Description: Parallel map-reduce multi-document synthesis workflow.
+&quot;&quot;&quot;
+
+import asyncio
+from typing import Any, List, Dict
+from llama_index.core.workflow import (
+    Workflow,
+    Event,
+    StartEvent,
+    StopEvent,
+    step,
+    Context,
+)
+from llama_index.core.llms import OpenAI
+
+
+class DocumentBatchReadyEvent(Event):
+    doc_id: str
+    chunks: List[str]
+
+
+class MapSummaryGeneratedEvent(Event):
+    doc_id: str
+    partial_summary: str
+
+
+class ReduceProcessingEvent(Event):
+    all_summaries: List[str]
+
+
+class HierarchicalSummarizationWorkflow(Workflow):
+    def __init__(
+        self,
+        llm: Optional[OpenAI] = None,
+        max_parallel_workers: int = 5,
+        **kwargs: Any
+    ) -&gt; None:
+        super().__init__(**kwargs)
+        self.llm = llm or OpenAI(model=&quot;gpt-4o-mini&quot;, temperature=0.0)
+        self.semaphore = asyncio.Semaphore(max_parallel_workers)
+
+    @step
+    async def partition_corpus(
+        self, ctx: Context, ev: StartEvent
+    ) -&gt; DocumentBatchReadyEvent:
+        &quot;&quot;&quot;
+        Accepts heterogeneous document map and fans out partitioned events per document.
+        Input format expected: ev.docs = {&quot;doc_1&quot;: [&quot;p1...&quot;, &quot;p2...&quot;], &quot;doc_2&quot;: [&quot;p1...&quot;]}
+        &quot;&quot;&quot;
+        docs: Dict[str, List[str]] = ev.get(&quot;docs&quot;)
+        query: str = ev.get(&quot;query&quot;, &quot;Comprehensive analytical overview&quot;)
+
+        if not docs:
+            raise ValueError(&quot;No docs provided in StartEvent.&quot;)
+
+        await ctx.set(&quot;analysis_query&quot;, query)
+        await ctx.set(&quot;expected_docs_count&quot;, len(docs))
+        await ctx.set(&quot;accumulated_summaries&quot;, [])
+
+        # Fan-out: Fire one event per document partition
+        for doc_id, chunks in docs.items():
+            ctx.send_event(DocumentBatchReadyEvent(doc_id=doc_id, chunks=chunks))
+
+        return None
+
+    @step
+    async def map_document_summaries(
+        self, ctx: Context, ev: DocumentBatchReadyEvent
+    ) -&gt; MapSummaryGeneratedEvent:
+        &quot;&quot;&quot;
+        Worker map step: Runs parallel extraction on discrete documents using concurrency limits.
+        &quot;&quot;&quot;
+        query = await ctx.get(&quot;analysis_query&quot;)
+        combined_text = &quot;\n&quot;.join(ev.chunks)
+
+        prompt = (
+            f&quot;Document Source: {ev.doc_id}\n&quot;
+            f&quot;Extraction Target: {query}\n&quot;
+            f&quot;Extract all relevant technical, quantitative, and factual statements from the document &quot;
+            f&quot;pertinent to the Target. Be concise and eliminate noise:\n\n&quot;
+            f&quot;{combined_text[:12000]}&quot;
+        )
+
+        async with self.semaphore:
+            response = await self.llm.acomplete(prompt)
+
+        return MapSummaryGeneratedEvent(
+            doc_id=ev.doc_id,
+            partial_summary=f&quot;[{ev.doc_id} Insights]\n{response.text}&quot;
+        )
+
+    @step
+    async def collect_and_reduce(
+        self, ctx: Context, ev: MapSummaryGeneratedEvent
+    ) -&gt; ReduceProcessingEvent | None:
+        &quot;&quot;&quot;
+        State barrier: Collects and buffers parallel summaries until all documents are processed.
+        &quot;&quot;&quot;
+        expected_count = await ctx.get(&quot;expected_docs_count&quot;)
+
+        # Safe mutable list update using context
+        async with ctx.lock(&quot;accumulator&quot;):
+            summaries: List[str] = await ctx.get(&quot;accumulated_summaries&quot;)
+            summaries.append(ev.partial_summary)
+            await ctx.set(&quot;accumulated_summaries&quot;, summaries)
+            current_count = len(summaries)
+
+        if current_count == expected_count:
+            return ReduceProcessingEvent(all_summaries=summaries)
+
+        # Barrier not yet cleared; wait for sibling map executions
+        return None
+
+    @step
+    async def finalize_executive_reduction(
+        self, ctx: Context, ev: ReduceProcessingEvent
+    ) -&gt; StopEvent:
+        &quot;&quot;&quot;
+        Final reduce step: Combines document-level extractions into a final synthesis.
+        &quot;&quot;&quot;
+        query = await ctx.get(&quot;analysis_query&quot;)
+        intermediate_reports = &quot;\n\n&quot;.join(ev.all_summaries)
+
+        reduce_prompt = (
+            f&quot;You are the Lead Enterprise Analyst.\n&quot;
+            f&quot;Strategic Query: {query}\n&quot;
+            f&quot;Below are summaries extracted independently from disparate document stores:\n\n&quot;
+            f&quot;{intermediate_reports}\n\n&quot;
+            f&quot;Synthesize these partial inputs into a coherent, executive-level technical brief. &quot;
+            f&quot;Resolve contradictions across documents, highlight dependencies, and structure using &quot;
+            f&quot;Markdown headings.&quot;
+        )
+
+        executive_response = await self.llm.acomplete(reduce_prompt)
+
+        return StopEvent(
+            result={
+                &quot;executive_summary&quot;: executive_response.text,
+                &quot;sources_aggregated&quot;: len(ev.all_summaries),
+            }
+        )
+</code></pre>
+<hr />
+<h2>5. Enterprise Durability: State Persistence Across Service Restarts</h2>
+<p>Running agent workflows on modern cloud infrastructure (AWS ECS, Kubernetes, EKS) requires surviving pod preemption, container eviction, and rolling deployments. An in-memory workflow loses state upon restart; durable persistence requires:</p>
+<ol>
+<li><strong>State Snapshotting</strong>: Serializing the <code>Context</code> data and pending step payloads to disk or Redis after every successful step.</li>
+<li><strong>Deterministic Session Keys</strong>: Namespacing checkpoints with a stable execution key (e.g., <code>tenant:tenant_id:wf:wf_uuid</code>).</li>
+<li><strong>Hydration Engine</strong>: Reloading state when recovering a halted or interrupted workflow.</li>
+</ol>
+<h3>Durable Redis State Store Implementation</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+File: infrastructure/durable_redis_store.py
+Description: Production Redis snapshotting backend for LlamaIndex Workflow Contexts.
+&quot;&quot;&quot;
+
+import json
+from typing import Any, Dict, Optional
+import redis.asyncio as redis
+
+
+class RedisWorkflowSerializer:
+    &quot;&quot;&quot;
+    Serializes and persists workflow context state dictionaries to Redis.
+    Handles nested Pydantic structures and JSON strings.
+    &quot;&quot;&quot;
+    def __init__(
+        self,
+        redis_url: str = &quot;redis://localhost:6379/0&quot;,
+        ttl_seconds: int = 86400  # 24-hour expiration
+    ) -&gt; None:
+        self.redis_client = redis.from_url(redis_url, decode_responses=True)
+        self.ttl = ttl_seconds
+
+    def _build_key(self, workflow_id: str) -&gt; str:
+        return f&quot;wf_state:{workflow_id}&quot;
+
+    async def save_checkpoint(self, workflow_id: str, context_state: Dict[str, Any]) -&gt; None:
+        &quot;&quot;&quot;Saves current workflow state snapshot.&quot;&quot;&quot;
+        serialized = json.dumps(context_state, default=str)
+        key = self._build_key(workflow_id)
+
+        async with self.redis_client.pipeline(transaction=True) as pipe:
+            pipe.set(key, serialized)
+            pipe.expire(key, self.ttl)
+            await pipe.execute()
+
+    async def load_checkpoint(self, workflow_id: str) -&gt; Optional[Dict[str, Any]]:
+        &quot;&quot;&quot;Loads state snapshot to resume execution.&quot;&quot;&quot;
+        key = self._build_key(workflow_id)
+        raw_data = await self.redis_client.get(key)
+        if not raw_data:
+            return None
+        return json.loads(raw_data)
+
+    async def clear_checkpoint(self, workflow_id: str) -&gt; None:
+        &quot;&quot;&quot;Deletes checkpoint after terminal StopEvent execution.&quot;&quot;&quot;
+        key = self._build_key(workflow_id)
+        await self.redis_client.delete(key)
+</code></pre>
+<h3>Checkpointed Workflow Pattern</h3>
+<p>The following wrapper ensures the workflow writes to Redis after every step and restores context on restart:</p>
+<p>```python
+"""
+File: workflows/persistent_base_workflow.py
+Description: Extensible workflow engine featuring transparent state checkpointing.
+"""</p>
+<p>from typing import Any, Dict
+from llama_index.core.workflow import Workflow, Context, StartEvent, StopEvent
+from infrastructure.durable_redis_store import RedisWorkflowSerializer</p>
+<p>class DurableWorkflowEngine:
+    def <strong>init</strong>(
+        self,
+        workflow_instance: Workflow,
+        serializer: RedisWorkflowSerializer
+    ) -&gt; None:
+        self.wf = workflow_instance
+        self.serializer = serializer</p>
+<pre><code>async def run_with_recovery(
+    self, workflow_id: str, start_inputs: Dict[str, Any]
+) -&gt; Any:
+    """
+    Executes the workflow, re-hydrating context if a prior failure or pause occurred.
+    """
+    persisted_state = await self.serializer.load
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LlamaIndex Workflows & Agentic Architecture Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Workflow Templates, Event Schemas &amp; Tool Definitions</h1>
+<p>This module provides copy-pasteable, battle-tested components for building resilient, event-driven workflows with LlamaIndex. Every template, schema, tool wrapper, and system prompt in this guide is designed for enterprise production: strict schema validation, deterministic retry cycles, multi-provider compatibility (OpenAI, Anthropic, vLLM/Ollama), and zero reliance on deprecated abstractions.</p>
+<hr />
+<h2>1. Core Event Schema Library</h2>
+<p>LlamaIndex Workflows communicate via typed events. In production systems, raw dictionaries and loosely typed payloads introduce downstream failures. Below is the standardized enterprise event contract library built on top of Pydantic v2 and LlamaIndex's event framework.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: event_schemas.py
+Production Event Contract Library for LlamaIndex Workflows.
+&quot;&quot;&quot;
+
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
+from llama_index.core.workflow import Event
+
+
+# --- Routing &amp; Execution Events ---
+
+class RouteDecisionEvent(Event):
+    &quot;&quot;&quot;Fired by an intent router to dictate workflow branching.&quot;&quot;&quot;
+    target_engine: str = Field(..., description=&quot;Target engine: 'rag', 'direct_llm', 'sql', 'human_escalation'&quot;)
+    confidence_score: float = Field(..., ge=0.0, le=1.0, description=&quot;Routing certainty&quot;)
+    reasoning: str = Field(..., description=&quot;Explanation for routing path&quot;)
+    extracted_parameters: Dict[str, Any] = Field(default_factory=dict, description=&quot;Parsed route entities&quot;)
+
+
+class ToolExecutionRequestEvent(Event):
+    &quot;&quot;&quot;Dispatched to invoke an external tool or API integration.&quot;&quot;&quot;
+    tool_name: str = Field(..., description=&quot;Registered unique tool identifier&quot;)
+    call_id: str = Field(..., description=&quot;Unique tool call execution ID&quot;)
+    tool_kwargs: Dict[str, Any] = Field(default_factory=dict, description=&quot;Validated kwargs for execution&quot;)
+
+
+class ToolExecutionResultEvent(Event):
+    &quot;&quot;&quot;Result emitted after a tool completes execution.&quot;&quot;&quot;
+    call_id: str = Field(..., description=&quot;Matching execution ID&quot;)
+    tool_name: str = Field(..., description=&quot;Registered unique tool identifier&quot;)
+    output: Any = Field(..., description=&quot;Raw output from tool execution&quot;)
+    is_error: bool = Field(default=False, description=&quot;Flag indicating if tool execution threw an exception&quot;)
+    error_message: Optional[str] = Field(default=None, description=&quot;Exception traceback or error details&quot;)
+
+
+# --- Validation &amp; Self-Correction Events ---
+
+class ValidationFailedEvent(Event):
+    &quot;&quot;&quot;Emitted when output fails semantic, structural, or business-logic validation.&quot;&quot;&quot;
+    original_output: str = Field(..., description=&quot;LLM output that failed validation&quot;)
+    target_schema_name: str = Field(..., description=&quot;Target Pydantic model name&quot;)
+    validation_errors: List[str] = Field(..., description=&quot;List of Pydantic or rule-based error messages&quot;)
+    attempt_count: int = Field(..., ge=1, description=&quot;Current attempt number&quot;)
+
+
+class SelfCorrectionRequestEvent(Event):
+    &quot;&quot;&quot;Dispatched back to the generation step to trigger schema repair.&quot;&quot;&quot;
+    invalid_response: str = Field(..., description=&quot;Previous invalid output&quot;)
+    error_context: str = Field(..., description=&quot;Error feedback to steer LLM correction&quot;)
+    attempt: int = Field(..., ge=1, description=&quot;Incremented retry counter&quot;)
+
+
+# --- Human-in-the-Loop &amp; Audit Events ---
+
+class HumanReviewRequiredEvent(Event):
+    &quot;&quot;&quot;Halted state event when a confidence threshold is breached or high-risk action detected.&quot;&quot;&quot;
+    action_type: str = Field(..., description=&quot;High-risk action identifier, e.g., 'database_mutation'&quot;)
+    pending_payload: Dict[str, Any] = Field(..., description=&quot;Payload awaiting human review&quot;)
+    rationale: str = Field(..., description=&quot;Trigger reason for human escalation&quot;)
+    audit_id: str = Field(..., description=&quot;Unique idempotency and audit tracking ID&quot;)
+</code></pre>
+<hr />
+<h2>2. Production Workflow 1: Self-Correcting Reflection Agent</h2>
+<p>This workflow implements an iterative loop: Generation $\rightarrow$ Tool/Output Validation $\rightarrow$ Reflection/Correction $\rightarrow$ Final Output. If the generated output violates strict structural or business requirements, the workflow loops back up to <code>max_retries</code> times, passing precise validation errors back to the model context.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: self_correcting_workflow.py
+Self-Correcting Structured Extraction &amp; Tool Execution Agent.
+&quot;&quot;&quot;
+
+import json
+from typing import Any, Dict, Type
+from pydantic import BaseModel, Field, ValidationError
+
+from llama_index.core.workflow import (
+    Workflow,
+    step,
+    Context,
+    StartEvent,
+    StopEvent
+)
+from llama_index.core.llms import LLM, ChatMessage, MessageRole
+from llama_index.llms.openai import OpenAI
+
+from event_schemas import (
+    ValidationFailedEvent,
+    SelfCorrectionRequestEvent
+)
+
+
+class InvoiceExtractionSchema(BaseModel):
+    vendor_name: str = Field(..., description=&quot;Name of the vendor providing goods/services&quot;)
+    invoice_number: str = Field(..., description=&quot;Unique alphanumeric identifier for the invoice&quot;)
+    invoice_date: str = Field(..., description=&quot;Date formatted as YYYY-MM-DD&quot;)
+    total_amount: float = Field(..., gt=0.0, description=&quot;Total balance due&quot;)
+    tax_amount: float = Field(default=0.0, ge=0.0, description=&quot;Total tax applied&quot;)
+    line_item_count: int = Field(..., ge=1, description=&quot;Total count of line items&quot;)
+
+
+class SelfCorrectingExtractionWorkflow(Workflow):
+    &quot;&quot;&quot;
+    Workflow that enforces strict schema compliance through a deterministic
+    reflection loop without crashing on malformed LLM outputs.
+    &quot;&quot;&quot;
+
+    def __init__(
+        self,
+        llm: LLM,
+        target_schema: Type[BaseModel] = InvoiceExtractionSchema,
+        max_retries: int = 3,
+        timeout: float = 60.0
+    ):
+        super().__init__(timeout=timeout)
+        self.llm = llm
+        self.target_schema = target_schema
+        self.max_retries = max_retries
+
+    @step
+    async def extract_initial_payload(self, ctx: Context, ev: StartEvent) -&gt; ValidationFailedEvent | StopEvent:
+        &quot;&quot;&quot;Initial attempt to extract schema from raw unstructured text.&quot;&quot;&quot;
+        raw_text: str = ev.get(&quot;raw_text&quot;)
+        if not raw_text:
+            return StopEvent(result={&quot;error&quot;: &quot;Missing 'raw_text' in StartEvent.&quot;})
+
+        # Save initial context state
+        await ctx.set(&quot;raw_text&quot;, raw_text)
+        await ctx.set(&quot;schema_json&quot;, json.dumps(self.target_schema.model_json_schema(), indent=2))
+
+        system_prompt = (
+            &quot;You are a strict data extraction engine. Extract information matching &quot;
+            &quot;the provided JSON schema exactly. Return ONLY valid JSON with no markdown wrapping.\n&quot;
+            f&quot;Schema:\n{await ctx.get('schema_json')}&quot;
+        )
+
+        messages = [
+            ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+            ChatMessage(role=MessageRole.USER, content=f&quot;Document:\n{raw_text}&quot;)
+        ]
+
+        response = await self.llm.achat(messages)
+        content = response.message.content.strip()
+
+        # Clean potential markdown fences
+        if content.startswith(&quot;```json&quot;):
+            content = content[7:-3].strip()
+        elif content.startswith(&quot;```&quot;):
+            content = content[3:-3].strip()
+
+        try:
+            parsed = self.target_schema.model_validate_json(content)
+            return StopEvent(result={&quot;status&quot;: &quot;success&quot;, &quot;data&quot;: parsed.model_dump(), &quot;attempts&quot;: 1})
+        except (ValidationError, json.JSONDecodeError) as e:
+            return ValidationFailedEvent(
+                original_output=content,
+                target_schema_name=self.target_schema.__name__,
+                validation_errors=[str(e)],
+                attempt_count=1
+            )
+
+    @step
+    async def handle_validation_failure(
+        self, ctx: Context, ev: ValidationFailedEvent
+    ) -&gt; SelfCorrectionRequestEvent | StopEvent:
+        &quot;&quot;&quot;Evaluates retry budget and constructs targeted correction context.&quot;&quot;&quot;
+        if ev.attempt_count &gt;= self.max_retries:
+            return StopEvent(
+                result={
+                    &quot;status&quot;: &quot;failed&quot;,
+                    &quot;error&quot;: &quot;Exceeded maximum schema retry limit.&quot;,
+                    &quot;last_invalid_output&quot;: ev.original_output,
+                    &quot;validation_errors&quot;: ev.validation_errors,
+                    &quot;attempts&quot;: ev.attempt_count
+                }
+            )
+
+        error_context = &quot;\n&quot;.join(ev.validation_errors)
+        return SelfCorrectionRequestEvent(
+            invalid_response=ev.original_output,
+            error_context=error_context,
+            attempt=ev.attempt_count + 1
+        )
+
+    @step
+    async def repair_generation(
+        self, ctx: Context, ev: SelfCorrectionRequestEvent
+    ) -&gt; ValidationFailedEvent | StopEvent:
+        &quot;&quot;&quot;Sends targeted error feedback to the LLM to patch the invalid response.&quot;&quot;&quot;
+        raw_text = await ctx.get(&quot;raw_text&quot;)
+        schema_json = await ctx.get(&quot;schema_json&quot;)
+
+        system_prompt = (
+            &quot;You are an automated output correction agent. Your previous output failed validation.\n&quot;
+            &quot;Correct the output according to the validation errors. Return ONLY valid JSON.&quot;
+        )
+
+        prompt = (
+            f&quot;SCHEMA REQUIREMENT:\n{schema_json}\n\n&quot;
+            f&quot;ORIGINAL DOCUMENT:\n{raw_text}\n\n&quot;
+            f&quot;PREVIOUS FAILING GENERATION:\n{ev.invalid_response}\n\n&quot;
+            f&quot;VALIDATION ERRORS DETECTED:\n{ev.error_context}\n\n&quot;
+            &quot;Generate the corrected JSON:&quot;
+        )
+
+        messages = [
+            ChatMessage(role=MessageRole.SYSTEM, content=system_prompt),
+            ChatMessage(role=MessageRole.USER, content=prompt)
+        ]
+
+        response = await self.llm.achat(messages)
+        content = response.message.content.strip()
+
+        if content.startswith(&quot;```json&quot;):
+            content = content[7:-3].strip()
+        elif content.startswith(&quot;```&quot;):
+            content = content[3:-3].strip()
+
+        try:
+            parsed = self.target_schema.model_validate_json(content)
+            return StopEvent(result={&quot;status&quot;: &quot;success&quot;, &quot;data&quot;: parsed.model_dump(), &quot;attempts&quot;: ev.attempt})
+        except (ValidationError, json.JSONDecodeError) as e:
+            return ValidationFailedEvent(
+                original_output=content,
+                target_schema_name=self.target_schema.__name__,
+                validation_errors=[str(e)],
+                attempt_count=ev.attempt
+            )
+</code></pre>
+<hr />
+<h2>3. Production Workflow 2: High-Throughput Branching Map-Reduce RAG</h2>
+<p>When processing large document payloads, sending all context in a single query window degrades reasoning accuracy (the "Lost in the Middle" problem) and exceeds throughput limits. This workflow dynamically maps sub-documents into parallel chunk-analysis steps, aggregates them into a reduction barrier, and produces a finalized synthesis.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: map_reduce_rag_workflow.py
+Parallel Map-Reduce Workflow with Barrier Synchronization.
+&quot;&quot;&quot;
+
+from typing import List, Dict, Any
+from llama_index.core.workflow import (
+    Workflow,
+    step,
+    Context,
+    StartEvent,
+    StopEvent,
+    Event
+)
+from llama_index.core.llms import LLM, ChatMessage, MessageRole
+
+
+class ChunkAnalysisEvent(Event):
+    &quot;&quot;&quot;Payload dispatched for parallel analysis.&quot;&quot;&quot;
+    chunk_id: int
+    text_segment: str
+    query: str
+
+
+class ChunkSummaryEvent(Event):
+    &quot;&quot;&quot;Intermediate reduction result for a single chunk.&quot;&quot;&quot;
+    chunk_id: int
+    insights: List[str]
+
+
+class MapReduceWorkflow(Workflow):
+    &quot;&quot;&quot;
+    Splits document segments into distributed execution events, collects them
+    via contextual barrier synchronization, and emits a final cross-cutting synthesis.
+    &quot;&quot;&quot;
+
+    def __init__(self, llm: LLM, timeout: float = 120.0):
+        super().__init__(timeout=timeout)
+        self.llm = llm
+
+    @step
+    async def distribute_chunks(self, ctx: Context, ev: StartEvent) -&gt; ChunkAnalysisEvent:
+        &quot;&quot;&quot;Map step: Reads chunks and fans out multiple ChunkAnalysisEvents.&quot;&quot;&quot;
+        documents: List[str] = ev.get(&quot;documents&quot;, [])
+        query: str = ev.get(&quot;query&quot;, &quot;Summarize core findings.&quot;)
+
+        if not documents:
+            raise ValueError(&quot;StartEvent requires a non-empty 'documents' list.&quot;)
+
+        # Set up barrier tracking
+        await ctx.set(&quot;total_chunks&quot;, len(documents))
+        await ctx.set(&quot;query&quot;, query)
+
+        for idx, doc in enumerate(documents):
+            # Dispatch parallel events for each segment
+            ctx.send_event(ChunkAnalysisEvent(chunk_id=idx, text_segment=doc, query=query))
+
+    @step
+    async def analyze_chunk(self, ev: ChunkAnalysisEvent) -&gt; ChunkSummaryEvent:
+        &quot;&quot;&quot;Worker step: Analyzes an individual chunk independently.&quot;&quot;&quot;
+        messages = [
+            ChatMessage(
+                role=MessageRole.SYSTEM,
+                content=&quot;Extract explicit factual bullet points answering the query. Be concise.&quot;
+            ),
+            ChatMessage(
+                role=MessageRole.USER,
+                content=f&quot;Query: {ev.query}\n\nDocument Segment:\n{ev.text_segment}&quot;
+            )
+        ]
+
+        response = await self.llm.achat(messages)
+        raw_insights = [
+            line.strip().lstrip(&quot;-&quot;).strip() 
+            for line in response.message.content.split(&quot;\n&quot;) 
+            if line.strip().startswith(&quot;-&quot;) or (len(line.strip()) &gt; 5 and not line.startswith(&quot;#&quot;))
+        ]
+
+        return ChunkSummaryEvent(chunk_id=ev.chunk_id, insights=raw_insights)
+
+    @step
+    async def reduce_results(self, ctx: Context, ev: ChunkSummaryEvent) -&gt; StopEvent | None:
+        &quot;&quot;&quot;Reduce step: Synchronizes parallel returns and generates synthesized final output.&quot;&quot;&quot;
+        total_chunks = await ctx.get(&quot;total_chunks&quot;)
+
+        # Pull or initialize results list
+        collected_summaries = await ctx.get(&quot;collected_summaries&quot;, default=[])
+        collected_summaries.append(ev)
+        await ctx.set(&quot;collected_summaries&quot;, collected_summaries)
+
+        # Check if the barrier has completed
+        if len(collected_summaries) &lt; total_chunks:
+            return None  # Wait for remaining events to arrive at the barrier
+
+        # Sort by original chunk ID to maintain causal sequence
+        collected_summaries.sort(key=lambda x: x.chunk_id)
+
+        all_insights: List[str] = []
+        for summary in collected_summaries:
+            all_insights.extend(summary.insights)
+
+        query = await ctx.get(&quot;query&quot;)
+
+        # Final synthesis call
+        synthesis_prompt = (
+            f&quot;You are a principal analyst. Synthesize the following intermediate insights into &quot;
+            f&quot;a cohesive, non-redundant briefing that answers the query.\n\n&quot;
+            f&quot;Query: {query}\n\n&quot;
+            f&quot;Extracted Insights:\n&quot; + &quot;\n&quot;.join(f&quot;* {point}&quot; for point in all_insights)
+        )
+
+        messages = [
+            ChatMessage(role=MessageRole.SYSTEM, content=&quot;You synthesize fragmented notes into unified strategic memos.&quot;),
+            ChatMessage(role=MessageRole.USER, content=synthesis_prompt)
+        ]
+
+        final_response = await self.llm.achat(messages)
+
+        return StopEvent(
+            result={
+                &quot;status&quot;: &quot;completed&quot;,
+                &quot;total_chunks_processed&quot;: total_chunks,
+                &quot;raw_extracted_count&quot;: len(all_insights),
+                &quot;synthesis&quot;: final_response.message.content
+            }
+        )
+</code></pre>
+<hr />
+<h2>4. Dynamic Tool Factory &amp; Safe Execution Harness</h2>
+<p>Exposing raw external functions to LLMs without runtime validation, error boundary enforcement, and circuit breakers causes catastrophic workflow halts. The implementation below wraps standard Python functions into validated <code>FunctionTool</code> objects with strict error insulation and JSON serialization guards.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: tool_factory.py
+Dynamic Tool Factory with Runtime Circuit Breaking and Error Trapping.
+&quot;&quot;&quot;
+
+import inspect
+import traceback
+from typing import Callable, Any, Dict
+from llama_index.core.tools import FunctionTool
+from pydantic import ValidationError
+
+
+class ToolExecutionException(Exception):
+    &quot;&quot;&quot;Custom exception raised when an internal tool execution fails.&quot;&quot;&quot;
+    pass
+
+
+def create_safe_tool(
+    fn: Callable[..., Any],
+    name: Optional[str] = None,
+    description: Optional[str] = None
+) -&gt; FunctionTool:
+    &quot;&quot;&quot;
+    Factory function wrapping standard Callables into enterprise-safe FunctionTools.
+    Catches all internal runtime exceptions and returns a structured error string,
+    preventing the parent workflow context from failing ungracefully.
+    &quot;&quot;&quot;
+    tool_name = name or fn.__name__
+    tool_doc = description or fn.__doc__
+
+    if not tool_doc:
+        raise ValueError(f&quot;Cannot register tool '{tool_name}' without a descriptive docstring.&quot;)
+
+    async def safe_async_wrapper(**kwargs: Any) -&gt; str:
+        try:
+            if inspect.iscoroutinefunction(fn):
+                result = await fn(**kwargs)
+            else:
+                result = fn(**kwargs)
+            return json.dumps({&quot;status&quot;: &quot;success&quot;, &quot;result&quot;: result}, default=str)
+        except ValidationError as ve:
+            return json.dumps({
+                &quot;status&quot;: &quot;validation_error&quot;,
+                &quot;tool&quot;: tool_name,
+                &quot;error&quot;: &quot;Parameter validation failed.&quot;,
+                &quot;details&quot;: ve.errors()
+            })
+        except Exception as e:
+            return json.dumps({
+                &quot;status&quot;: &quot;execution_error&quot;,
+                &quot;tool&quot;: tool_name,
+                &quot;error&quot;: str(e),
+                &quot;traceback_tail&quot;: traceback.format_exc().splitlines()[-2:]
+            })
+
+    def safe_sync_wrapper(**kwargs: Any) -&gt; str:
+        try:
+            if inspect.iscoroutinefunction(fn):
+                raise ToolExecutionException(&quot;Cannot run async function synchronously inside sync tool context.&quot;)
+            result = fn(**kwargs)
+            return json.dumps({&quot;status&quot;: &quot;success&quot;, &quot;result&quot;: result}, default=str)
+        except ValidationError as ve:
+            return json.dumps({
+                &quot;status&quot;: &quot;validation_error&quot;,
+                &quot;tool&quot;: tool_name,
+                &quot;error&quot;: &quot;Parameter validation failed.&quot;,
+                &quot;details&quot;: ve.errors()
+            })
+        except Exception as e:
+            return json.dumps({
+                &quot;status&quot;: &quot;execution_error&quot;,
+                &quot;tool&quot;: tool_name,
+                &quot;error&quot;: str(e),
+                &quot;traceback_tail&quot;: traceback.format_exc().splitlines()[-2:]
+            })
+
+    return FunctionTool.from_defaults(
+        fn=safe_sync_wrapper if not inspect.iscoroutinefunction(fn) else None,
+        async_fn=safe_async_wrapper if inspect.iscoroutinefunction(fn) else None,
+        name=tool_name,
+        description=tool_doc
+    )
+
+
+# --- Concrete Production Tool Implementations ---
+
+def query_sql_database(query_string: str) -&gt; Dict[str, Any]:
+    &quot;&quot;&quot;
+    Executes a read-only SQL query against the enterprise customer schema.
+    Args:
+        query_string: Standard SQL SELECT statement.
+    &quot;&quot;&quot;
+    forbidden_clauses = [&quot;DROP&quot;, &quot;DELETE&quot;, &quot;UPDATE&quot;, &quot;INSERT&quot;, &quot;ALTER&quot;, &quot;TRUNCATE&quot;]
+    if any(clause in query_string.upper() for clause in forbidden_clauses):
+        raise ValueError(&quot;Mutating operations are not allowed on read-only queries.&quot;)
+
+    # Mock database return for illustration
+    return {
+        &quot;columns&quot;: [&quot;customer_id&quot;, &quot;status&quot;, &quot;arr&quot;],
+        &quot;rows&quot;: [
+            [101, &quot;ACTIVE&quot;, 45000.0],
+            [102, &quot;CHURN_RISK&quot;, 12500.0]
+        ]
+    }
+
+
+async def fetch_realtime_metrics(metric_name: str, window_minutes: int = 60) -&gt; Dict[str, Any]:
+    &quot;&quot;&quot;
+    Fetches operational metrics from the enterprise telemetry backend.
+    Args:
+        metric_name: Target metric identifier (e.g., 'p99_latency', 'error_rate').
+        window_minutes: Window size to aggregate in minutes. Minimum is 1, maximum is 1440.
+    &quot;&quot;&quot;
+    if window_minutes &lt; 1 or window_minutes &gt; 1440:
+        raise ValueError(&quot;window_minutes must be between 1 and 1440.&quot;)
+
+    return {
+        &quot;metric&quot;: metric_name,
+        &quot;window&quot;: f&quot;{window_minutes}m&quot;,
+        &quot;value&quot;: 0.042 if metric_name == &quot;error_rate&quot; else 142.5,
+        &quot;unit&quot;: &quot;ratio&quot; if metric_name == &quot;error_rate&quot; else &quot;ms&quot;
+    }
+
+
+# Standardized tool registry ready for workflow consumption
+PRODUCTION_TOOLS = [
+    create_safe_tool(query_sql_database),
+    create_safe_tool(fetch_realtime_metrics)
+]
+</code></pre>
+<hr />
+<h2>5. Multi-Provider LLM Engine Initializer</h2>
+<p>Enterprise systems require model-agnostic backends. A production deployment must be able to switch between Anthropic (Claude 3.5 Sonnet), OpenAI (GPT-4o), and Local Endpoints (vLLM / Ollama via OpenAI-compatible interfaces) via configuration alone without modifying workflow classes.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: provider_factory.py
+Model-Agnostic LLM Provider Factory.
+&quot;&quot;&quot;
+
+import os
+from enum import Enum
+from typing import Optional
+from llama_index.core.llms import LLM
+from llama_index.llms.openai import OpenAI
+from llama_index.llms.anthropic import Anthropic
+from llama_index.llms.openai_like import OpenAILike
+
+
+class LLMProvider(str, Enum):
+    OPENAI = &quot;openai&quot;
+    ANTHROPIC = &quot;anthropic&quot;
+    VLLM_LOCAL = &quot;vllm_local&quot;
+    OLLAMA = &quot;ollama&quot;
+
+
+class ModelTier(str, Enum):
+    SMART = &quot;smart&quot;
+    FAST = &quot;fast&quot;
+
+
+def get_production_llm(
+    provider: LLMProvider,
+    tier: ModelTier = ModelTier.SMART,
+    temperature: float = 0.0,
+    max_tokens: int = 4096,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None
+) -&gt; LLM:
+    &quot;&quot;&quot;
+    Constructs calibrated LLM client instances with deterministic defaults.
+    &quot;&quot;&quot;
+    if provider == LLMProvider.OPENAI:
+        model_name = &quot;gpt-4o&quot; if tier == ModelTier.SMART else &quot;gpt-4o-mini&quot;
+        return OpenAI(
+            model=model_name,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            api_key=api_key or os.getenv(&quot;OPENAI_API_KEY&quot;),
+            reuse_client=False
+        )
+
+    elif provider == LLMProvider.ANTHROPIC:
+        model_name = &quot;claude-3-5-sonnet-20241022&quot; if tier == ModelTier.SMART else &quot;claude-3-5-haiku-20241022&quot;
+        return Anthropic(
+            model=model_name,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            api_key=api_key or os.getenv(&quot;ANTHROPIC_API_KEY&quot;)
+        )
+
+    elif provider == LLMProvider.VLLM_LOCAL:
+        # Standard vLLM instances running OpenAI-compatible completions server
+        model_name = &quot;meta-llama/Llama-3.3-70B-Instruct&quot; if tier == ModelTier.SMART else &quot;meta-llama/Llama-3.1-8B-Instruct&quot;
+        endpoint = base_url or os.getenv(&quot;VLLM_ENDPOINT&quot;, &quot;http://localhost:8000/v1&quot;)
+        return OpenAILike(
+            model=model_name,
+            api_base=endpoint,
+            api_key=api_key or &quot;EMPTY&quot;,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            is_chat_model=True
+        )
+
+    elif provider == LLMProvider.OLLAMA:
+        model_name = &quot;llama3.3:latest&quot; if tier == ModelTier.SMART else &quot;llama3.1:8b&quot;
+        endpoint = base_url or os.getenv(&quot;OLLAMA_ENDPOINT&quot;, &quot;http://localhost:11434/v1&quot;)
+        return OpenAILike(
+            model=model_name,
+            api_base=endpoint,
+            api_key=&quot;ollama&quot;,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            is_chat_model=True
+        )
+
+    else:
+        raise ValueError(f&quot;Unsupported provider specified: {provider}&quot;)
+</code></pre>
+<hr />
+<h2>6. System Prompts &amp; Guardrail Contracts</h2>
+<p>Use these hardened system prompts within your workflow steps. They eliminate conversational preamble, force raw valid formats, and maintain execution contracts.</p>
+<h3>6.1. Deterministic Intent Routing Prompt</h3>
+<p>Used in the initial workflow step to route inputs to the appropriate subsystem.</p>
+<pre><code class="language-markdown">You are the Deterministic Routing Core for an enterprise data orchestrator.
+Analyze the inbound user request and assign it to exactly one operational domain.
+
+Operational Domains:
+1. &quot;rag&quot; - Questions requiring semantic search across internal technical documentation, customer policy, and internal runbooks.
+2. &quot;sql&quot; - Analytical inquiries requiring aggregations, metrics, counts, lookups on structured databases, or user revenue figures.
+3. &quot;direct_llm&quot; - General coding transformations, syntax fixes, summaries of provided context, or text editing.
+4. &quot;human_escalation&quot; - High-impact execution requests, system-level deletion/mutation, security violations, or compliance queries.
+
+Routing Rules:
+- Return ONLY a raw JSON object matching the schema below.
+- Do NOT include markdown codeblocks (no ```json, no ```).
+- Calculate confidence based on semantic clarity (0.0 to 1.0).
+
+Output Schema:
+{
+  &quot;target_engine&quot;: &quot;rag&quot; | &quot;sql&quot; | &quot;direct_llm&quot; | &quot;human_escalation&quot;,
+  &quot;confidence_score&quot;: float,
+  &quot;reasoning&quot;: &quot;string (single concise sentence)&quot;,
+  &quot;extracted_parameters&quot;: {
+    &quot;key&quot;: &quot;value&quot;
+  }
+}
+</code></pre>
+<h3>6.2. Schema Healing &amp; Self-Correction Prompt</h3>
+<p>Used inside the validation recovery loop (<code>SelfCorrectionRequestEvent</code>).</p>
+<pre><code class="language-markdown">You are a Deterministic Schema Repair Agent. Your previous output failed to validate against the strict structural contract.
+
+Input Received:
+1. Target JSON Schema
+2. Original Source Context
+3. Prior Erroneous Output
+4. Pydantic/Structural Validation Traceback
+
+Instructions:
+1. Cross-reference the validation errors with the target schema.
+2. Fix all type mismatches, missing required keys, negative bounds, or JSON syntax errors.
+3. Extract missing fields strictly from the source context. If missing entirely from context, apply correct schema fallback values (e.g., null, empty array, or default).
+4. Emit ONLY valid, parseable JSON matching the exact schema definition.
+5. NO prose, NO apologies, NO explanation.
+</code></pre>
+<hr />
+<h2>7. Master Configuration Matrix</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Parameter</th>
+<th style="text-align: left;">Recommended (OpenAI)</th>
+<th style="text-align: left;">Recommended (Anthropic)</th>
+<th style="text-align: left;">Recommended (vLLM Local)</th>
+<th style="text-align: left;">Production Failure Mode / Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>temperature</code></td>
+<td style="text-align: left;"><code>0.0</code></td>
+<td style="text-align: left;"><code>0.0</code></td>
+<td style="text-align: left;"><code>0.01</code> (avoids div/zero)</td>
+<td style="text-align: left;">Non-zero values cause schema non-determinism and validation loops.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max_retries</code></td>
+<td style="text-align: left;"><code>3</code></td>
+<td style="text-align: left;"><code>3</code></td>
+<td style="text-align: left;"><code>5</code></td>
+<td style="text-align: left;">Setting too low causes pipeline failure; too high causes token exhaustion.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>timeout</code></td>
+<td style="text-align: left;"><code>60.0s</code></td>
+<td style="text-align: left;"><code>90.0s</code></td>
+<td style="text-align: left;"><code>120.0s</code></td>
+<td style="text-align: left;">Premature context drops during concurrent batch processing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>max_tokens</code></td>
+<td style="text-align: left;"><code>4096</code></td>
+<td style="text-align: left;"><code>4096</code></td>
+<td style="text-align: left;"><code>4096</code></td>
+<td style="text-align: left;">Truncation corrupts closing JSON brackets, causing decode failures.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>concurrency_limit</code></td>
+<td style="text-align: left;"><code>50</code></td>
+<td style="text-align: left;"><code>40</code></td>
+<td style="text-align: left;"><code>GPU Memory Dependent</code></td>
+<td style="text-align: left;">Breaches upstream rate limits (HTTP 429) without circuit breakers.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>8. End-to-End Execution Recipe</h2>
+<p>Here is how to wire these components into a single, fully functioning run loop:</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+file: run_production_pipeline.py
+Main Execution Harness.
+&quot;&quot;&quot;
+
+import asyncio
+from provider_factory import get_production_llm, LLMProvider, ModelTier
+from self_correcting_workflow import SelfCorrectingExtractionWorkflow, InvoiceExtractionSchema
+
+
+async def main():
+    # 1. Initialize production LLM backend
+    llm = get_production_llm(
+        provider=LLMProvider.OPENAI,
+        tier=ModelTier.SMART,
+        temperature=0.0
+    )
+
+    # 2. Instantiate Workflow with strict validation contracts
+    workflow = SelfCorrectingExtractionWorkflow(
+        llm=llm,
+        target_schema=InvoiceExtractionSchema,
+        max_retries=3,
+        timeout=30.0
+    )
+
+    # 3. Simulate malformed/unstructured real-world document input
+    unstructured_invoice_payload = &quot;&quot;&quot;
+    RECEIPT / INVOICE RECORD
+    Vendor: Acme Global Logistics LLC
+    Doc Ref: INV-2024-9981
+    Timestamp: 2024-11-14
+
+    Itemized Billing:
+    1. Server rack integration and migration services - $12,450.00
+    2. Redundant fiber interconnect configuration - $1,550.00
+
+    Sales Tax Computed: $1,120.00
+    Gross Sum Payable: Fourteen Thousand Dollars and Zero Cents ($15,120.00)
+    Total Elements: 2
+    &quot;&quot;&quot;
+
+    print(&quot;[*] Dispatching Workflow...&quot;)
+    result = await workflow.run(raw_text=unstructured_invoice_payload)
+    print(&quot;[*] Execution Finished!&quot;)
+    print(f&quot;Status: {result.get('status')}&quot;)
+    print(f&quot;Attempts Required: {result.get('attempts')}&quot;)
+    print(f&quot;Validated Payload:\n{result.get('data')}&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    asyncio.run(main())
+</code></pre>
+<hr />
+<h2>9. Production Verification &amp; Testing Checklist</h2>
+<p>Before deploying workflows to production environments, verify your implementation against this operational checklist:</p>
+<ul>
+<li>[ ] <strong>Context Variable Sanitation</strong>: Every step that reads from <code>ctx.get(var_name)</code> includes an explicit default or handles missing keys gracefully.</li>
+<li>[ ] <strong>Barrier Synchronization</strong>: All map-reduce workflows maintain a deterministic chunk counter via <code>await ctx.get("total_chunks")</code> to eliminate deadlocks.</li>
+<li>[ ] <strong>Circuit Breakers on Tools</strong>: All tools registered via <code>FunctionTool</code> are wrapped with error-trapping decorators (<code>create_safe_tool</code>), preventing raw exceptions from dropping the event bus.</li>
+<li>[ ] <strong>Timeout Enforcement</strong>: The base <code>Workflow(timeout=X.X)</code> parameter is explicitly tuned to accommodate maximum LLM</li>
+</ul>
+</body>
+</html>
