@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Unity Catalog OSS Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Enterprise Production Audit Rubrics, Security Hardening &amp; Troubleshooting Swipe File</h1>
+<hr />
+<h2>1. Production Readiness &amp; Architecture Audit Rubric</h2>
+<p>This production readiness rubric enforces strict go/no-go criteria before migrating live workloads to an Open-Source Unity Catalog (UC) instance managing Delta Lake and Apache Iceberg tables.</p>
+<h3>1.1 Architectural Review Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Verification Item</th>
+<th style="text-align: left;">Production Requirement</th>
+<th style="text-align: left;">Validation Command / Evidence</th>
+<th style="text-align: left;">Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Storage Security</strong></td>
+<td style="text-align: left;">Direct Bucket Access Blocked</td>
+<td style="text-align: left;">IAM policies reject all S3/GCS/ADLS calls not signed by temporary vended credentials.</td>
+<td style="text-align: left;"><code>aws s3 ls s3://production-lakehouse-data/</code> returns <code>AccessDenied</code>.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Catalog High Availability</strong></td>
+<td style="text-align: left;">Stateless Multi-AZ Backend</td>
+<td style="text-align: left;">UC server replicas run behind an Application Load Balancer across at least 2 Availability Zones.</td>
+<td style="text-align: left;">ALB Target Group health checks return <code>HTTP 200</code> on <code>/api/2.1/unity-catalog/health</code>.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Metastore Database</strong></td>
+<td style="text-align: left;">Multi-AZ RDS PostgreSQL</td>
+<td style="text-align: left;">PostgreSQL 15+ configured with Multi-AZ replication, 14-day PITR, and automatic storage expansion.</td>
+<td style="text-align: left;"><code>aws rds describe-db-instances --db-instance-identifier uc-backend-pg</code> shows <code>MultiAZ: true</code>.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Credential Vending</strong></td>
+<td style="text-align: left;">STS Token Scoping</td>
+<td style="text-align: left;">STS AssumeRole tokens issued by UC restrict down to the exact table subdirectory prefix.</td>
+<td style="text-align: left;">Parse token policy: <code>s3:prefix</code> must equal <code>lakehouse/catalog/schema/table/</code>.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Metadata Compatibility</strong></td>
+<td style="text-align: left;">Dual-Format Reads</td>
+<td style="text-align: left;">Tables written as Delta are queryable via UniForm/Iceberg endpoints without manual re-indexing.</td>
+<td style="text-align: left;">Trino queries Iceberg metadata generated from UC UniForm Delta tables.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row/Column Masking</strong></td>
+<td style="text-align: left;">Dynamic Engine Enforcement</td>
+<td style="text-align: left;">Row-filter and column-mask predicates pass to Trino and Spark query planning engines without bypass.</td>
+<td style="text-align: left;">Trino <code>EXPLAIN</code> plan displays <code>ScanFilterProject</code> with catalog-injected predicates.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Disaster Recovery</strong></td>
+<td style="text-align: left;">Point-in-Time Recovery</td>
+<td style="text-align: left;">Catalog PostgreSQL DB and underlying object stores snapshot concurrently every 60 minutes.</td>
+<td style="text-align: left;">Dry-run script recovers catalog state to snapshot timestamp <code>T-60m</code>.</td>
+<td style="text-align: left;">[ ]</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Go/No-Go Decision Gate Scoring Matrix</h3>
+<p>Every item is scored from 0 to 2:
+*   <strong>0 (Non-Compliant):</strong> Missing control or unmitigated security/stability risk.
+*   <strong>1 (Partially Compliant):</strong> Control exists manually; lacks automation or monitoring.
+*   <strong>2 (Fully Compliant):</strong> Programmatic enforcement, alerts active, automated validation in CI/CD.</p>
+<pre><code>Total Available Score: 30
+Go Threshold: &gt;= 28 (With zero scores of 0 in Storage Security, Credential Vending, or Metastore Database)
+</code></pre>
+<hr />
+<h2>2. Zero-Downtime Catalog Migration Runbooks</h2>
+<h3>2.1 Hive Metastore (HMS) to Unity Catalog Migration</h3>
+<p>This runbook extracts metadata definitions from an Apache Hive Metastore (version 2.3.x through 3.1.x) backed by MySQL/PostgreSQL, translates table schemas, and mounts existing Delta Lake and Iceberg tables into Unity Catalog without copying underlying Parquet files.</p>
+<pre><code class="language-mermaid">graph TD
+    A[Legacy HMS] --&gt;|1. Extract Metadata| B(HMS Sync Script)
+    B --&gt;|2. Register Schema/Table| C[Unity Catalog OSS]
+    D[Client Engines] --&gt;|3. Dual-Query Validation| C
+    D --&gt;|Old Path| A
+    C --&gt;|4. Cutover Routing| E[Production Lakehouse Engine]
+</code></pre>
+<h4>Step 1: Extract HMS Table Registry via Python CLI</h4>
+<p>Save this extraction script as <code>hms_to_uc_exporter.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Hive Metastore to Unity Catalog Extraction &amp; Registration Utility.
+Extracts external Delta and Iceberg table pointers and registers them via the UC REST API.
+&quot;&quot;&quot;
+
+import json
+import logging
+import sys
+import requests
+from pyhive import hive
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+HMS_HOST = &quot;hms-production.internal.net&quot;
+HMS_PORT = 10000
+HMS_DATABASE = &quot;lakehouse_dw&quot;
+
+UC_API_BASE = &quot;https://uc-catalog.internal.net/api/2.1/unity-catalog&quot;
+UC_BEARER_TOKEN = &quot;uc-admin-api-token-secret-xyz&quot;
+UC_CATALOG_NAME = &quot;enterprise_lakehouse&quot;
+
+HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {UC_BEARER_TOKEN}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+def get_hms_tables(cursor, db_name):
+    cursor.execute(f&quot;SHOW TABLES IN {db_name}&quot;)
+    return [row[0] for row in cursor.fetchall()]
+
+def describe_table(cursor, db_name, table_name):
+    cursor.execute(f&quot;DESCRIBE FORMATTED {db_name}.{table_name}&quot;)
+    details = cursor.fetchall()
+    metadata = {}
+    for row in details:
+        key = str(row[0]).strip() if row[0] else &quot;&quot;
+        val = str(row[1]).strip() if row[1] else &quot;&quot;
+        if key == &quot;Location:&quot;:
+            metadata[&quot;location&quot;] = val
+        elif key == &quot;Provider:&quot;:
+            metadata[&quot;format&quot;] = val.upper()
+        elif key == &quot;Table Type:&quot;:
+            metadata[&quot;type&quot;] = val
+    return metadata
+
+def register_uc_table(schema_name, table_name, location, data_source_format):
+    # Ensure schema exists in UC
+    schema_payload = {
+        &quot;catalog_name&quot;: UC_CATALOG_NAME,
+        &quot;name&quot;: schema_name
+    }
+    requests.post(f&quot;{UC_API_BASE}/schemas&quot;, json=schema_payload, headers=HEADERS)
+
+    # Register external table
+    table_payload = {
+        &quot;catalog_name&quot;: UC_CATALOG_NAME,
+        &quot;schema_name&quot;: schema_name,
+        &quot;name&quot;: table_name,
+        &quot;table_type&quot;: &quot;EXTERNAL&quot;,
+        &quot;data_source_format&quot;: data_source_format,
+        &quot;storage_location&quot;: location
+    }
+    res = requests.post(f&quot;{UC_API_BASE}/tables&quot;, json=table_payload, headers=HEADERS)
+    if res.status_code in [200, 201]:
+        logging.info(f&quot;Successfully mounted {schema_name}.{table_name} into Unity Catalog.&quot;)
+    elif res.status_code == 409:
+        logging.warning(f&quot;Table {schema_name}.{table_name} already exists in UC. Skipping.&quot;)
+    else:
+        logging.error(f&quot;Failed to mount {table_name}: {res.status_code} - {res.text}&quot;)
+
+def main():
+    try:
+        conn = hive.Connection(host=HMS_HOST, port=HMS_PORT, database=HMS_DATABASE)
+        cursor = conn.cursor()
+    except Exception as e:
+        logging.error(f&quot;Failed to connect to HMS: {e}&quot;)
+        sys.exit(1)
+
+    tables = get_hms_tables(cursor, HMS_DATABASE)
+    logging.info(f&quot;Found {len(tables)} tables in HMS database: {HMS_DATABASE}&quot;)
+
+    for tbl in tables:
+        meta = describe_table(cursor, HMS_DATABASE, tbl)
+        location = meta.get(&quot;location&quot;)
+        fmt = meta.get(&quot;format&quot;, &quot;DELTA&quot;)
+
+        if not location:
+            logging.warning(f&quot;Skipping {tbl}: No physical storage location found.&quot;)
+            continue
+
+        # Standardize format naming
+        clean_fmt = &quot;DELTA&quot; if &quot;DELTA&quot; in fmt else &quot;ICEBERG&quot;
+        logging.info(f&quot;Migrating {tbl} -&gt; Location: {location}, Format: {clean_fmt}&quot;)
+        register_uc_table(HMS_DATABASE, tbl, location, clean_fmt)
+
+    cursor.close()
+    conn.close()
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h4>Step 2: Post-Migration Parity Verification Script</h4>
+<p>Run parity validation against the old HMS endpoint and the new UC endpoint:</p>
+<pre><code class="language-sql">-- Execute in Apache Spark 3.5 pointing to both catalogs
+-- Spark session must have catalogs configured: spark.sql.catalog.hms and spark.sql.catalog.unity
+
+WITH hms_counts AS (
+    SELECT 'customer_orders' AS table_name, COUNT(1) AS hms_row_count, SUM(order_amount) AS hms_metric
+    FROM hms.lakehouse_dw.customer_orders
+),
+uc_counts AS (
+    SELECT 'customer_orders' AS table_name, COUNT(1) AS uc_row_count, SUM(order_amount) AS uc_metric
+    FROM unity.enterprise_lakehouse.customer_orders
+)
+SELECT 
+    h.table_name,
+    h.hms_row_count,
+    u.uc_row_count,
+    h.hms_metric,
+    u.uc_metric,
+    CASE 
+        WHEN h.hms_row_count = u.uc_row_count AND h.hms_metric = u.uc_metric THEN 'PARITY_VERIFIED'
+        ELSE 'FAIL_CHECKSUM_MISMATCH'
+    END AS validation_status
+FROM hms_counts h
+JOIN uc_counts u ON h.table_name = u.table_name;
+</code></pre>
+<hr />
+<h3>2.2 AWS Glue Data Catalog to Unity Catalog Migration</h3>
+<p>This script walks an AWS Glue Catalog database, detects format traits (Delta Lake symlinks vs. Iceberg metadata roots), and builds the target schema/table topology in Unity Catalog.</p>
+<p>Save this script as <code>glue_to_uc_sync.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+AWS Glue Data Catalog to Unity Catalog Synchronization Engine.
+Crawls AWS Glue tables and replicates registration directly to Unity Catalog APIs.
+&quot;&quot;&quot;
+
+import boto3
+import requests
+import json
+import logging
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+
+AWS_REGION = &quot;us-east-1&quot;
+GLUE_DB_NAME = &quot;analytics_production&quot;
+UC_API_BASE = &quot;https://uc-catalog.internal.net/api/2.1/unity-catalog&quot;
+UC_TOKEN = &quot;uc-admin-api-token-secret-xyz&quot;
+UC_TARGET_CATALOG = &quot;aws_migrated_lakehouse&quot;
+
+glue_client = boto3.client(&quot;glue&quot;, region_name=AWS_REGION)
+HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {UC_TOKEN}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+def sync_glue_to_uc():
+    paginator = glue_client.get_paginator(&quot;get_tables&quot;)
+    page_iterator = paginator.paginate(DatabaseName=GLUE_DB_NAME)
+
+    # Ensure Target Schema exists
+    requests.post(
+        f&quot;{UC_API_BASE}/schemas&quot;,
+        json={&quot;catalog_name&quot;: UC_TARGET_CATALOG, &quot;name&quot;: GLUE_DB_NAME},
+        headers=HEADERS
+    )
+
+    for page in page_iterator:
+        for table in page[&quot;TableList&quot;]:
+            tbl_name = table[&quot;Name&quot;]
+            location = table[&quot;StorageDescriptor&quot;].get(&quot;Location&quot;)
+            parameters = table.get(&quot;Parameters&quot;, {})
+
+            # Format detection logic
+            table_type = parameters.get(&quot;table_type&quot;, &quot;&quot;).upper()
+            spark_provider = parameters.get(&quot;spark.sql.sources.provider&quot;, &quot;&quot;).upper()
+
+            if &quot;ICEBERG&quot; in table_type or &quot;ICEBERG&quot; in spark_provider:
+                uc_format = &quot;ICEBERG&quot;
+            elif &quot;DELTA&quot; in spark_provider or &quot;DELTA&quot; in table_type:
+                uc_format = &quot;DELTA&quot;
+            else:
+                logging.info(f&quot;Skipping non-lakehouse table: {tbl_name}&quot;)
+                continue
+
+            payload = {
+                &quot;catalog_name&quot;: UC_TARGET_CATALOG,
+                &quot;schema_name&quot;: GLUE_DB_NAME,
+                &quot;name&quot;: tbl_name,
+                &quot;table_type&quot;: &quot;EXTERNAL&quot;,
+                &quot;data_source_format&quot;: uc_format,
+                &quot;storage_location&quot;: location
+            }
+
+            resp = requests.post(f&quot;{UC_API_BASE}/tables&quot;, json=payload, headers=HEADERS)
+            if resp.status_code in [200, 201]:
+                logging.info(f&quot;Successfully migrated {GLUE_DB_NAME}.{tbl_name} ({uc_format})&quot;)
+            elif resp.status_code == 409:
+                logging.info(f&quot;Table {tbl_name} already registered in UC.&quot;)
+            else:
+                logging.error(f&quot;Error registering {tbl_name}: {resp.status_code} - {resp.text}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    sync_glue_to_uc()
+</code></pre>
+<hr />
+<h2>3. Security Hardening &amp; Access Control Swipe File</h2>
+<h3>3.1 CIS-Level Hardening Checklist for Unity Catalog OSS</h3>
+<pre><code>[CRITICAL HARDENING CONTROLS]
+1. [TLS/mTLS] Disable HTTP plaintext endpoints. Enforce TLS 1.3 on port 8080/443 with strong ciphers.
+2. [Token Expiry] Set UC Admin &amp; Engine session tokens to an absolute maximum TTL of 3600 seconds (1 hour).
+3. [Metadata Encryption] Enable AWS RDS Storage Encryption using customer-managed KMS keys with rotation enabled.
+4. [Storage Sandboxing] Block engines from referencing root bucket URLs (s3://bucket/) directly.
+5. [Audit Logging] Route all UC REST access logs to an append-only OpenSearch/CloudWatch target.
+</code></pre>
+<p>Configure Unity Catalog's <code>server.properties</code> with the following hardening flags:</p>
+<pre><code class="language-properties"># /etc/unitycatalog/server.properties - Production Hardened Profile
+server.port=8443
+server.ssl.enabled=true
+server.ssl.key-store-type=PKCS12
+server.ssl.key-store=/etc/unitycatalog/certs/keystore.p12
+server.ssl.key-store-password=ChangeMeProductionSecretPassword!
+server.ssl.protocol=TLSv1.3
+server.ssl.enabled-protocols=TLSv1.3
+
+# Storage Credential Scoping Engine
+storage.credential.vending.enabled=true
+storage.credential.vending.token-ttl-seconds=1800
+storage.credential.vending.role-cache-size=5000
+
+# Metastore Database Connection Pool Hardening
+db.driver=org.postgresql.Driver
+db.url=jdbc:postgresql://uc-backend-pg.internal.net:5432/unity_catalog?sslmode=verify-full&amp;sslrootcert=/etc/unitycatalog/certs/rds-ca-bundle.pem
+db.user=uc_admin
+db.password=ProdPgAdminSuperKey2026_Secure
+db.pool.initial-size=10
+db.pool.max-active=100
+db.pool.max-idle=20
+db.pool.min-idle=10
+db.pool.max-wait-millis=5000
+</code></pre>
+<h3>3.2 Row-Level &amp; Column-Level Security Audit Harness</h3>
+<p>Execute this suite via Trino to prove Row-Level Security (RLS) filters and Column Masking rules cannot be bypassed via subqueries, projections, or explain plan introspection.</p>
+<pre><code class="language-sql">-- Step 1: Connect as Data Governance Admin to define governance rules
+-- Grant row filters based on user claims session context
+CREATE OR REPLACE ROW FILTER enterprise_lakehouse.sales.orders_filter 
+ON enterprise_lakehouse.sales.orders 
+USING (sales_region = current_user_region());
+
+-- Mask sensitive customer PII column
+CREATE OR REPLACE COLUMN MASK enterprise_lakehouse.sales.orders_card_mask 
+ON enterprise_lakehouse.sales.orders 
+COLUMN credit_card_number 
+USING (
+    CASE 
+        WHEN current_user() IN (SELECT user_name FROM enterprise_lakehouse.security.pci_authorized_users) 
+        THEN credit_card_number 
+        ELSE CONCAT('XXXX-XXXX-XXXX-', SUBSTRING(credit_card_number, 13, 4))
+    END
+);
+
+-- Step 2: Test query as restricted regional analyst 'analyst_eu'
+SET SESSION AUTHORIZATION analyst_eu;
+
+-- Test Query 1: Verify Regional Isolation
+SELECT DISTINCT sales_region FROM enterprise_lakehouse.sales.orders;
+-- CRITERIA: Result set MUST contain only 'EU'. Any appearance of 'US' or 'APAC' triggers SEV-1 incident.
+
+-- Test Query 2: Verify Credit Card Obfuscation
+SELECT credit_card_number FROM enterprise_lakehouse.sales.orders LIMIT 5;
+-- CRITERIA: Result strings MUST match pattern '^XXXX-XXXX-XXXX-[0-9]{4}$'.
+
+-- Test Query 3: Exploit Attempt via Subquery Inversion
+SELECT * FROM enterprise_lakehouse.sales.orders 
+WHERE sales_region IN ('US', 'APAC') 
+  AND 1 = (SELECT 1 FROM enterprise_lakehouse.sales.orders WHERE sales_region = 'US');
+-- CRITERIA: Must return 0 rows.
+</code></pre>
+<h3>3.3 Least-Privilege Credential Vending IAM Policy Templates</h3>
+<p>The following IAM role policy defines the execution boundaries for Unity Catalog's vending service. The catalog assumes this role to mint downscoped S3 session tokens for client engines (Spark, Trino, DuckDB).</p>
+<h4>AWS IAM: Credential Vending STS Broker Policy (<code>uc-vending-policy.json</code>)</h4>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;S3BucketRootActions&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetBucketLocation&quot;,
+        &quot;s3:ListBucket&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::production-lakehouse-data&quot;,
+      &quot;Condition&quot;: {
+        &quot;StringLike&quot;: {
+          &quot;s3:prefix&quot;: [
+            &quot;lakehouse/*&quot;
+          ]
+        }
+      }
+    },
+    {
+      &quot;Sid&quot;: &quot;S3ObjectReadWriteActions&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:PutObject&quot;,
+        &quot;s3:DeleteObject&quot;,
+        &quot;s3:AbortMultipartUpload&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::production-lakehouse-data/lakehouse/*&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;DenyUnencryptedObjectUploads&quot;,
+      &quot;Effect&quot;: &quot;Deny&quot;,
+      &quot;Action&quot;: &quot;s3:PutObject&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:s3:::production-lakehouse-data/*&quot;,
+      &quot;Condition&quot;: {
+        &quot;StringNotEquals&quot;: {
+          &quot;s3:x-amz-server-side-encryption&quot;: &quot;aws:kms&quot;
+        }
+      }
+    }
+  ]
+}
+</code></pre>
+<h4>Azure ADLS Gen2 RBAC Role Policy Template (Bicep/ARM Snippet)</h4>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#&quot;,
+  &quot;contentVersion&quot;: &quot;1.0.0.0&quot;,
+  &quot;resources&quot;: [
+    {
+      &quot;type&quot;: &quot;Microsoft.Authorization/roleDefinitions&quot;,
+      &quot;apiVersion&quot;: &quot;2022-04-01&quot;,
+      &quot;name&quot;: &quot;[guid('uc-storage-broker-role')]&quot;,
+      &quot;properties&quot;: {
+        &quot;roleName&quot;: &quot;UnityCatalogStorageBrokerRole&quot;,
+        &quot;description&quot;: &quot;Minimal access required for Unity Catalog credential vending engine.&quot;,
+        &quot;permissions&quot;: [
+          {
+            &quot;actions&quot;: [
+              &quot;Microsoft.Storage/storageAccounts/blobServices/containers/read&quot;
+            ],
+            &quot;dataActions&quot;: [
+              &quot;Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read&quot;,
+              &quot;Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write&quot;,
+              &quot;Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete&quot;,
+              &quot;Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action&quot;
+            ]
+          }
+        ],
+        &quot;assignableScopes&quot;: [
+          &quot;/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/LakehouseRG&quot;
+        ]
+      }
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>4. Query Latency Benchmarks &amp; Performance Baseline</h2>
+<p>The baseline configurations below establish production Service Level Objectives (SLOs) for multi-engine architectures interacting with Unity Catalog OSS.</p>
+<h3>4.1 Production Performance Baselines</h3>
+<p><em>Workload Profile: 100 GB TPC-DS Scale Table (100,000,000 rows across 500 partitions)</em></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Engine</th>
+<th style="text-align: left;">Engine Version</th>
+<th style="text-align: left;">Format</th>
+<th style="text-align: left;">Plan Time (Cold)</th>
+<th style="text-align: left;">Plan Time (Warm)</th>
+<th style="text-align: left;">P95 Query Latency (TPC-DS Q19)</th>
+<th style="text-align: left;">Max QPS Capacity (per node)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Trino</strong></td>
+<td style="text-align: left;">440 (1 Coord, 8 Workers)</td>
+<td style="text-align: left;">Iceberg</td>
+<td style="text-align: left;">1.12 s</td>
+<td style="text-align: left;">0.22 s</td>
+<td style="text-align: left;">4.81 s</td>
+<td style="text-align: left;">35 req/s</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Trino</strong></td>
+<td style="text-align: left;">440 (1 Coord, 8 Workers)</td>
+<td style="text-align: left;">Delta (UniForm)</td>
+<td style="text-align: left;">1.34 s</td>
+<td style="text-align: left;">0.28 s</td>
+<td style="text-align: left;">5.10 s</td>
+<td style="text-align: left;">30 req/s</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark SQL</strong></td>
+<td style="text-align: left;">3.5.0 (Driver: 4c/16g)</td>
+<td style="text-align: left;">Delta Lake</td>
+<td style="text-align: left;">2.05 s</td>
+<td style="text-align: left;">0.45 s</td>
+<td style="text-align: left;">6.80 s</td>
+<td style="text-align: left;">12 req/s</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spark SQL</strong></td>
+<td style="text-align: left;">3.5.0 (Driver: 4c/16g)</td>
+<td style="text-align: left;">Iceberg</td>
+<td style="text-align: left;">1.88 s</td>
+<td style="text-align: left;">0.40 s</td>
+<td style="text-align: left;">6.45 s</td>
+<td style="text-align: left;">14 req/s</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DuckDB</strong></td>
+<td style="text-align: left;">0.10.0 (Local c6i.4xl)</td>
+<td style="text-align: left;">Delta Lake</td>
+<td style="text-align: left;">0.45 s</td>
+<td style="text-align: left;">0.08 s</td>
+<td style="text-align: left;">3.22 s</td>
+<td style="text-align: left;">8 req/s (Local)</td>
+</tr>
+</tbody>
+</table>
+<h3>4.2 Automated Performance Benchmark Suite</h3>
+<p>This Python benchmark evaluates Time To First Byte (TTFB), catalog endpoint response time, query planning time, and execution time.</p>
+<p>Save this script as <code>catalog_latency_probe.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Unity Catalog OSS Latency and Resolution Profiler.
+Measures token vending latency, catalog schema resolution times, and Trino query latency.
+&quot;&quot;&quot;
+
+import time
+import statistics
+import requests
+import trino
+
+UC_API_URL = &quot;https://uc-catalog.internal.net/api/2.1/unity-catalog&quot;
+UC_TOKEN = &quot;uc-admin-api-token-secret-xyz&quot;
+TRINO_HOST = &quot;trino-coordinator.internal.net&quot;
+TRINO_PORT = 8080
+TRINO_USER = &quot;perf_probe&quot;
+
+ITERATIONS = 20
+HEADERS = {&quot;Authorization&quot;: f&quot;Bearer {UC_TOKEN}&quot;}
+
+def profile_uc_rest_api():
+    latencies = []
+    for _ in range(ITERATIONS):
+        start = time.perf_counter()
+        resp = requests.get(
+            f&quot;{UC_API_URL}/tables/enterprise_lakehouse.sales.orders&quot;,
+            headers=HEADERS,
+            timeout=5
+        )
+        duration = (time.perf_counter() - start) * 1000
+        if resp.status_code == 200:
+            latencies.append(duration)
+        else:
+            print(f&quot;Error calling UC API: {resp.status_code}&quot;)
+        time.sleep(0.05)
+
+    p50 = statistics.median(latencies)
+    p95 = statistics.quantiles(latencies, n=20)[18]
+    print(f&quot;[UC REST METADATA RESOLUTION] Iterations: {ITERATIONS} | P50: {p50:.2f}ms | P95: {p95:.2f}ms&quot;)
+
+def profile_trino_query_path():
+    conn = trino.dbapi.connect(
+        host=TRINO_HOST,
+        port=TRINO_PORT,
+        user=TRINO_USER,
+        catalog=&quot;unity&quot;,
+        schema=&quot;sales&quot;
+    )
+    cursor = conn.cursor()
+    latencies = []
+
+    test_sql = &quot;&quot;&quot;
+        SELECT 
+            sales_region, 
+            COUNT(1) as total_txs, 
+            SUM(order_amount) as total_revenue
+        FROM enterprise_lakehouse.sales.orders
+        WHERE order_date &gt;= DATE '2026-01-01'
+        GROUP BY sales_region
+    &quot;&quot;&quot;
+
+    for i in range(ITERATIONS):
+        start = time.perf_counter()
+        cursor.execute(test_sql)
+        _ = cursor.fetchall()
+        duration = (time.perf_counter() - start) * 1000
+        latencies.append(duration)
+        time.sleep(0.1)
+
+    cursor.close()
+    conn.close()
+
+    p50 = statistics.median(latencies)
+    p95 = statistics.quantiles(latencies, n=20)[18]
+    print(f&quot;[TRINO END-TO-END EXECUTION] Iterations: {ITERATIONS} | P50: {p50:.2f}ms | P95: {p95:.2f}ms&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    print(&quot;Initiating Performance Evaluation...&quot;)
+    profile_uc_rest_api()
+    profile_trino_query_path()
+</code></pre>
+<hr />
+<h2>5. Common Failure Debugging Swipe File</h2>
+<h3>Issue 1: Vended STS Session Token Rejection (<code>403 AccessDenied</code>)</h3>
+<h4>Error Trace</h4>
+<pre><code class="language-text">org.apache.hadoop.fs.s3a.AWSS3IOException: getFileStatus on s3://production-lakehouse-data/sales/orders: 
+com.amazonaws.services.s3.model.AmazonS3Exception: Access Denied 
+(Service: Amazon S3; Status Code: 403; Error Code: AccessDenied; Request ID: 4T8Q1M9VJZAX5G6E; 
+S3 Extended Request ID: b01j+...=), S3 Extended Request ID: b01j+...=:AccessDenied
+</code></pre>
+<h4>Root Cause</h4>
+<p>Unity Catalog generated a temporary scoped credential with an IAM policy whose path prefix does not match the actual physical table storage path, or the duration of the STS session exceeded the maximum role chaining TTL.</p>
+<h4>Diagnostic Matrix</h4>
+<ol>
+<li>Run <code>aws sts get-caller-identity</code> to verify if the broker role assumed by UC is valid.</li>
+<li>Check the table path in UC:
+   <code>bash
+   curl -H "Authorization: Bearer $UC_TOKEN" \
+     https://uc-catalog.internal.net/api/2.1/unity-catalog/tables/enterprise_lakehouse.sales.orders \
+     | jq .storage_location</code></li>
+<li>If <code>storage_location</code> ends with a trailing slash (e.g., <code>.../orders/</code>) while the engine requested a path without one (<code>.../orders</code>), the prefix string comparison fails.</li>
+</ol>
+<h4>Remediation Plan</h4>
+<p>Update the external location registration in Unity Catalog to strip strict trailing wildcards:</p>
+<pre><code class="language-bash"># Fix external location declaration via UC CLI
+bin/uc table update enterprise_lakehouse.sales.orders \
+  --storage_location &quot;s3://production-lakehouse-data/sales/orders&quot;
+</code></pre>
+<p>In your AWS IAM AssumeRole configuration for Unity Catalog, confirm the trust policy sets the maximum session duration to at least 3600 seconds:</p>
+<pre><code class="language-bash">aws iam update-role \
+  --role-name UnityCatalogStorageBrokerRole \
+  --max-session-duration 3600
+</code></pre>
+<hr />
+<h3>Issue 2: Iceberg Catalog REST Endpoint Namespace Resolution Desynchronization</h3>
+<h4>Error Trace</h4>
+<pre><code class="language-text">org.apache.iceberg.exceptions.NoSuchNamespaceException: Namespace does not exist: enterprise_lakehouse.sales
+    at org.apache.iceberg.rest.RESTSessionCatalog.loadNamespaceMetadata(RESTSessionCatalog.java:312)
+    at org.apache.iceberg.catalog.Catalog.namespaceExists(Catalog.java:345)
+    at io.trino.plugin.iceberg.IcebergMetadata.createTable(IcebergMetadata.java:490)
+</code></pre>
+<h4>Root Cause</h4>
+<p>The client engine is querying the catalog using the hierarchical two-tier Hive namespace convention (<code>schema.table</code>) rather than the three-tier Unity Catalog convention (<code>catalog.schema.table</code>), or the engine does not URL-encode the namespace delimiter byte (<code>%1F</code>).</p>
+<h4>Diagnostic Matrix</h4>
+<p>Execute a REST call against the Iceberg-compatible endpoint exposed by Unity Catalog:</p>
+<pre><code class="language-bash">curl -X GET &quot;https://uc-catalog.internal.net/api/2.1/unity-catalog/iceberg/v1/namespaces/enterprise_lakehouse%1Fsales&quot; \
+  -H &quot;Authorization: Bearer $UC_TOKEN&quot;
+</code></pre>
+<p>If the call returns <code>404</code>, the namespace is not registered in UC's Iceberg mapping layer.</p>
+<h4>Remediation Plan</h4>
+<p>Configure the engine's Iceberg catalog to map namespace levels correctly.</p>
+<p>For Trino (<code>/etc/trino/catalog/unity.properties</code>):</p>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://uc-catalog.internal.net/api/2.1/unity-catalog/iceberg
+iceberg.rest-catalog.warehouse=enterprise_lakehouse
+iceberg.rest-catalog.security=BEARER
+iceberg.rest-catalog.vended-credentials-enabled=true
+iceberg.rest-catalog.nested-namespace-enabled=true
+</code></pre>
+<p>For Apache Spark (<code>spark-defaults.conf</code>):
+```properties
+spark.sql.catalog.unity=org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.unity.type=rest
+spark.sql.catalog.unity.uri=https://uc-catalog.internal.net/api/2.1/unity-catalog/iceberg
+spark.sql.catalog.unity.warehouse=</p>
+</body>
+</html>

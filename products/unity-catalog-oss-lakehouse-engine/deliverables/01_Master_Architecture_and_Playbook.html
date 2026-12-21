@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Unity Catalog OSS Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: OSS Unity Catalog Architecture &amp; Multi-Engine Federation Playbook</h1>
+<h2>1. System Architecture Blueprint</h2>
+<p>Open-Source Unity Catalog (UC) provides a unified, zero-trust governance layer across diverse compute engines operating on Delta Lake and Apache Iceberg open formats. By decoupling metadata management, access control enforcement, and physical storage credential issuance from compute runtimes, UC eliminates engine-specific governance silos.</p>
+<pre><code>+-----------------------------------------------------------------------------------+
+|                                  Compute Engines                                  |
+|                                                                                   |
+|  +--------------------+   +-----------------------+   +------------------------+  |
+|  |    Apache Spark    |   |         Trino         |   |         DuckDB         |  |
+|  | (Delta/Iceberg UC) |   |  (Iceberg UC Catalog) |   | (Delta Extension/REST) |  |
+|  +---------+----------+   +-----------+-----------+   +-----------+------------+  |
++------------|--------------------------|---------------------------|---------------+
+             |                          |                           |
+             | REST API / Auth Bearer   | REST API / Auth Bearer    | REST API / Auth Bearer
+             v                          v                           v
++-----------------------------------------------------------------------------------+
+|                        Unity Catalog OSS Control Plane                            |
+|                                                                                   |
+|  +-----------------------------------------------------------------------------+  |
+|  |                       REST API Routing Layer (JAX-RS)                       |  |
+|  +---------------------------------------+-------------------------------------+  |
+|                                          |                                        |
+|  +---------------------------------------v-------------------------------------+  |
+|  |                    Authorizer &amp; RBAC Evaluation Engine                      |  |
+|  +---------------------------------------+-------------------------------------+  |
+|                                          |                                        |
+|  +---------------------------------------v-------------------------------------+  |
+|  |                   Credential Vending &amp; Security Token Service               |  |
+|  |       (AWS STS AssumeRole / Azure User-Assigned MSI / GCP Workload Id)      |  |
+|  +---------------------------------------+-------------------------------------+  |
+|                                          |                                        |
+|  +---------------------------------------v-------------------------------------+  |
+|  |              Backend Metadata Store (Relational Database / RDBMS)           |  |
+|  |                PostgreSQL 14+ via Hibernate ORM / Flyway Schema             |  |
+|  +-----------------------------------------------------------------------------+  |
++------------------------------------------+----------------------------------------+
+                                           |
+                                           | Temporary Scoped Credentials
+                                           | (Read/Write Tokens, Short-Lived)
+                                           v
++-----------------------------------------------------------------------------------+
+|                               Physical Object Storage                             |
+|                                                                                   |
+|        +-------------------+  +--------------------+  +--------------------+      |
+|        |    Amazon S3      |  | Azure Data Lake G2 |  | MinIO Enterprise   |      |
+|        |   (s3://bucket)   |  |   (abfss://fs@sa)  |  |   (s3://minio)     |      |
+|        +-------------------+  +--------------------+  +--------------------+      |
++-----------------------------------------------------------------------------------+
+</code></pre>
+<h3>Component Breakdown &amp; Security Perimeter</h3>
+<ol>
+<li><strong>Control Plane (<code>unitycatalog-server</code>)</strong>: A lightweight Java-based microservice that exposes OpenAPI-compliant REST endpoints. It manages catalogs, schemas, tables, volumes, registered models, and shares.</li>
+<li><strong>Persistence Store (PostgreSQL)</strong>: Holds the structural metadata, namespace hierarchies, role-based access control (RBAC) grants, and storage location mappings. It <strong>never</strong> receives direct queries from downstream query engines; all state mutations pass through the UC server.</li>
+<li><strong>Credential Vending Module</strong>: The core zero-trust element. Compute engines request access to a resource (<code>catalog.schema.table</code>). UC validates engine identity against identity tokens, checks RBAC tables, and queries the underlying Cloud STS (AWS STS, Azure Managed Identity, or MinIO Admin STS) to vend short-lived (15–60 minute) pre-signed credentials or read/write tokens restricted down to the specific object prefix of the targeted table.</li>
+<li><strong>Data Plane Compute</strong>: Compute engines (Spark, Trino, DuckDB) execute queries locally. They do not hold root cloud storage credentials. They negotiate metadata and credential tokens over TLS from UC, then read Parquet files directly from object storage via native connectors.</li>
+</ol>
+<hr />
+<h2>2. Infrastructure Deployment Topology: High-Availability &amp; Production Grade</h2>
+<p>The deployment uses a production-hardened <code>docker-compose.yml</code> topology running Unity Catalog with an external PostgreSQL backend, an Nginx reverse proxy managing mTLS/TLS termination, and an S3-compatible MinIO object store for local/on-prem validation.</p>
+<h3>Production <code>docker-compose.yml</code></h3>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  uc-postgres:
+    image: postgres:16-alpine
+    container_name: uc-postgres
+    restart: always
+    environment:
+      POSTGRES_DB: unity_catalog
+      POSTGRES_USER: uc_admin
+      POSTGRES_PASSWORD: EncryptedSecretPassword123!
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - uc-network
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U uc_admin -d unity_catalog&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  unity-catalog:
+    image: unitycatalog/unitycatalog:0.2.0
+    container_name: unity-catalog
+    restart: always
+    depends_on:
+      uc-postgres:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://uc-postgres:5432/unity_catalog
+      SPRING_DATASOURCE_USERNAME: uc_admin
+      SPRING_DATASOURCE_PASSWORD: EncryptedSecretPassword123!
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+    volumes:
+      - ./etc/server.properties:/etc/unitycatalog/server.properties:ro
+      - ./etc/hibernate.properties:/etc/unitycatalog/hibernate.properties:ro
+    networks:
+      - uc-network
+    expose:
+      - &quot;8080&quot;
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;curl -f http://localhost:8080/api/2.1/unity-catalog/catalogs || exit 1&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  nginx-proxy:
+    image: nginx:1.25-alpine
+    container_name: uc-proxy
+    restart: always
+    depends_on:
+      - unity-catalog
+    ports:
+      - &quot;443:443&quot;
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - uc-network
+
+  minio-storage:
+    image: minio/minio:RELEASE.2024-05-10T01-41-38Z
+    container_name: uc-minio
+    restart: always
+    command: server /data --console-address &quot;:9001&quot;
+    environment:
+      MINIO_ROOT_USER: minio_root_access_key
+      MINIO_ROOT_PASSWORD: minio_root_secret_key
+    volumes:
+      - minio_data:/data
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    networks:
+      - uc-network
+
+networks:
+  uc-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  minio_data:
+</code></pre>
+<h3>Server Configuration File: <code>etc/server.properties</code></h3>
+<pre><code class="language-properties">###############################################################################
+# Unity Catalog Core Configuration
+###############################################################################
+server.env=prod
+server.version=0.2.0
+
+# Base Storage Root
+storage.root=s3://lakehouse-data-bucket/unity-catalog-root
+
+# Authorizer Implementation
+# Native Authorizer enables internal SQL-standard grant enforcement
+unitycatalog.authorizer.class=io.unitycatalog.server.security.AuthorizerImpl
+
+# Storage Credentials Provider (Native / AWS / Azure / GCP)
+# Handles STS token exchange when client invokes /credentials
+unitycatalog.storage.credential.provider=io.unitycatalog.server.security.vending.AwsStsCredentialVendor
+
+# Security &amp; Secret Config
+# Base64-encoded 256-bit AES key for database-at-rest token encryption
+security.encryption.key=dGhpcy1pcy1hLXNlY3VyZS0zMmJ5dGUtcGFzc3dvcmQtMTI=
+
+# S3 Client Endpoints (If running against pure AWS, omit s3.endpoint)
+aws.s3.endpoint=http://minio-storage:9000
+aws.s3.region=us-east-1
+aws.s3.pathStyleAccess=true
+
+# Token Lifespan in seconds (credential vending)
+security.vended.token.ttl.seconds=3600
+</code></pre>
+<h3>PostgreSQL Engine Connection Configuration: <code>etc/hibernate.properties</code></h3>
+<pre><code class="language-properties">hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect
+hibernate.connection.driver_class=org.postgresql.Driver
+hibernate.connection.url=jdbc:postgresql://uc-postgres:5432/unity_catalog
+hibernate.connection.username=uc_admin
+hibernate.connection.password=EncryptedSecretPassword123!
+
+# Connection Pool Management (HikariCP)
+hibernate.hikari.minimumIdle=10
+hibernate.hikari.maximumPoolSize=50
+hibernate.hikari.idleTimeout=30000
+hibernate.hikari.maxLifetime=1800000
+hibernate.hikari.connectionTimeout=20000
+
+# Automated Schema Evolution
+hibernate.hbm2ddl.auto=update
+hibernate.show_sql=false
+hibernate.format_sql=false
+</code></pre>
+<hr />
+<h2>3. Storage Credential Vending &amp; Zero-Trust Protocol</h2>
+<p>The primary attack vector in standard lakehouses is identity leakage: compute instances are granted full cloud IAM read/write privileges over an entire object storage bucket. UC solves this with downscoped credential vending.</p>
+<h3>Sequence Diagram: Credential Vending Lifecycle</h3>
+<pre><code>Client (Spark/Trino)         UC Catalog Proxy          Cloud IAM / STS          Object Storage (S3/ADLS)
+      |                             |                         |                           |
+      | 1. Query: Table Metadata    |                         |                           |
+      |----------------------------&gt;|                         |                           |
+      |    (Catalog, Schema, Table) |                         |                           |
+      |                             | 2. Auth Check: Validate |                           |
+      |                             |    Caller Bearer Token  |                           |
+      |                             |    against UC RBAC      |                           |
+      |                             |-----------------------+ |                           |
+      |                             |                       | |                           |
+      |                             |&lt;----------------------+ |                           |
+      |                             |                         |                           |
+      |                             | 3. Request Scoped Token |                           |
+      |                             |    (Role + Subpath)     |                           |
+      |                             |------------------------&gt;|                           |
+      |                             |                         |                           |
+      |                             | 4. Return Session Token |                           |
+      |                             |    (1-hour TTL)         |                           |
+      |                             |&lt;------------------------|                           |
+      |                             |                                                     |
+      | 5. Return Metadata +        |                                                     |
+      |    Downscoped IAM Token     |                                                     |
+      |&lt;----------------------------|                                                     |
+      |                                                                                   |
+      | 6. Read / Write Data Direct to Prefixes using Scoped Token                        |
+      |----------------------------------------------------------------------------------&gt;|
+      |                                                                                   |
+</code></pre>
+<h3>AWS IAM Policy for Unity Catalog STS Assumed Role</h3>
+<p>Unity Catalog requires an execution IAM Role (<code>UnityCatalogServiceRole</code>) capable of generating dynamic STS tokens. This role must have an inline policy allowing restricted <code>sts:AssumeRole</code> permissions.</p>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;AllowBucketPrefixInspection&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:ListBucket&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::lakehouse-data-bucket&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;ScopedDataAccess&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:PutObject&quot;,
+        &quot;s3:DeleteObject&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::lakehouse-data-bucket/*&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;AllowSelfAssumeToScopeDown&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;sts:AssumeRole&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:iam::123456789012:role/UnityCatalogVendableDataRole&quot;
+    }
+  ]
+}
+</code></pre>
+<p>The <code>UnityCatalogVendableDataRole</code> contains a Trust Policy allowing the <code>UnityCatalogServiceRole</code> to assume it, dynamically applying this downscoped session policy at request time:</p>
+<pre><code class="language-json">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:PutObject&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::lakehouse-data-bucket/finance_catalog/accounting/invoices/*&quot;
+    }
+  ]
+}
+</code></pre>
+<h3>Production Bootstrap Script: Storage Credentials &amp; External Locations</h3>
+<p>Run this script to configure credentials, root locations, catalogs, schemas, and grant structures via the UC REST API:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+UC_ENDPOINT=&quot;https://uc-internal.enterprise.org&quot;
+AUTH_TOKEN=&quot;Bearer dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=&quot;
+
+echo &quot;=== 1. Creating Storage Credential ===&quot;
+curl -s -X POST &quot;${UC_ENDPOINT}/api/2.1/unity-catalog/storage-credentials&quot; \
+  -H &quot;Authorization: ${AUTH_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;name&quot;: &quot;aws_production_cred&quot;,
+    &quot;aws_iam_role&quot;: {
+      &quot;role_arn&quot;: &quot;arn:aws:iam::123456789012:role/UnityCatalogVendableDataRole&quot;
+    },
+    &quot;comment&quot;: &quot;Core STS vendor credential for AWS production lakehouse.&quot;
+  }' | jq .
+
+echo &quot;=== 2. Creating External Location ===&quot;
+curl -s -X POST &quot;${UC_ENDPOINT}/api/2.1/unity-catalog/external-locations&quot; \
+  -H &quot;Authorization: ${AUTH_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;name&quot;: &quot;finance_data_lake&quot;,
+    &quot;url&quot;: &quot;s3://lakehouse-data-bucket/finance_catalog&quot;,
+    &quot;credential_name&quot;: &quot;aws_production_cred&quot;,
+    &quot;comment&quot;: &quot;Root S3 external location for financial data lake assets.&quot;
+  }' | jq .
+
+echo &quot;=== 3. Creating Finance Catalog ===&quot;
+curl -s -X POST &quot;${UC_ENDPOINT}/api/2.1/unity-catalog/catalogs&quot; \
+  -H &quot;Authorization: ${AUTH_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;name&quot;: &quot;finance_catalog&quot;,
+    &quot;comment&quot;: &quot;Production ledger and analytics catalog.&quot;
+  }' | jq .
+
+echo &quot;=== 4. Creating Schema Under Finance Catalog ===&quot;
+curl -s -X POST &quot;${UC_ENDPOINT}/api/2.1/unity-catalog/schemas&quot; \
+  -H &quot;Authorization: ${AUTH_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;name&quot;: &quot;accounting&quot;,
+    &quot;catalog_name&quot;: &quot;finance_catalog&quot;,
+    &quot;comment&quot;: &quot;Internal accounting and accounts payable transactional data.&quot;
+  }' | jq .
+
+echo &quot;=== 5. Granting Permissions to Data Engineering Group ===&quot;
+curl -s -X PATCH &quot;${UC_ENDPOINT}/api/2.1/unity-catalog/permissions/catalog/finance_catalog&quot; \
+  -H &quot;Authorization: ${AUTH_TOKEN}&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;changes&quot;: [
+      {
+        &quot;principal&quot;: &quot;engineering_team@enterprise.org&quot;,
+        &quot;add&quot;: [&quot;USE_CATALOG&quot;, &quot;USE_SCHEMA&quot;, &quot;CREATE_TABLE&quot;, &quot;SELECT&quot;, &quot;MODIFY&quot;]
+      },
+      {
+        &quot;principal&quot;: &quot;bi_analysts@enterprise.org&quot;,
+        &quot;add&quot;: [&quot;USE_CATALOG&quot;, &quot;USE_SCHEMA&quot;, &quot;SELECT&quot;]
+      }
+    ]
+  }' | jq .
+
+echo &quot;Bootstrap executed successfully.&quot;
+</code></pre>
+<hr />
+<h2>4. Multi-Engine Query Federation Configuration</h2>
+<pre><code>                  +-----------------------------------+
+                  |   Universal Namespace Identity    |
+                  | finance_catalog.accounting.orders |
+                  +-----------------+-----------------+
+                                    |
+          +-------------------------+-------------------------+
+          |                                                   |
+          v                                                   v
++-----------------------+                           +-------------------+
+|     Apache Spark      |                           |       Trino       |
+| Direct Delta Protocol |                           | Universal Iceberg |
+|  Metadata Exchange    |                           | Metadata Exchange |
++-----------+-----------+                           +---------+---------+
+            |                                                 |
+            +-----------------------+-------------------------+
+                                    |
+                                    v
+                  +-----------------------------------+
+                  |  OSS Unity Catalog Control Plane  |
+                  +-----------------------------------+
+</code></pre>
+<h3>Engine 1: Apache Spark 3.5.x Integration</h3>
+<p>Apache Spark natively talks to the OSS Unity Catalog via the official Delta Spark and Unity Catalog connectors.</p>
+<h4>Spark Configuration Template: <code>spark-defaults.conf</code></h4>
+<pre><code class="language-properties"># Add required jars for Delta, Unity Catalog, and AWS S3 SDK
+spark.jars.packages                 io.delta:delta-spark_2.12:3.2.0,io.unitycatalog:unitycatalog-spark:0.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262
+
+# Register Delta SQL Extensions &amp; Catalog Plugins
+spark.sql.extensions                io.delta.sql.DeltaSparkSessionExtension
+spark.sql.catalog.finance_catalog   io.unitycatalog.spark.UCSingleCatalog
+spark.sql.catalog.finance_catalog.uri https://uc-internal.enterprise.org
+spark.sql.catalog.finance_catalog.token dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=
+
+# Storage Interop &amp; Credentials Configuration
+spark.hadoop.fs.s3a.impl            org.apache.hadoop.fs.s3a.S3AFileSystem
+spark.hadoop.fs.s3a.path.style.access true
+spark.hadoop.fs.s3a.aws.credentials.provider io.unitycatalog.spark.auth.UCS3AValueProvider
+</code></pre>
+<h4>Verification Session Script: <code>pyspark_verification.py</code></h4>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+import os
+
+spark = SparkSession.builder \
+    .appName(&quot;UnityCatalogProductionValidation&quot;) \
+    .config(&quot;spark.sql.extensions&quot;, &quot;io.delta.sql.DeltaSparkSessionExtension&quot;) \
+    .config(&quot;spark.sql.catalog.finance_catalog&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.finance_catalog.uri&quot;, &quot;https://uc-internal.enterprise.org&quot;) \
+    .config(&quot;spark.sql.catalog.finance_catalog.token&quot;, &quot;dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.impl&quot;, &quot;org.apache.hadoop.fs.s3a.S3AFileSystem&quot;) \
+    .getOrCreate()
+
+# Create managed Delta table inside Unity Catalog
+spark.sql(&quot;&quot;&quot;
+CREATE TABLE IF NOT EXISTS finance_catalog.accounting.invoices (
+    invoice_id STRING,
+    vendor_id STRING,
+    amount_usd DECIMAL(18, 2),
+    transaction_date DATE
+) USING DELTA
+&quot;&quot;&quot;)
+
+# Insert deterministic validation records
+spark.sql(&quot;&quot;&quot;
+INSERT INTO finance_catalog.accounting.invoices VALUES 
+('INV-2024-001', 'VEND-8991', 14500.50, DATE '2024-01-15'),
+('INV-2024-002', 'VEND-4421', 8920.00, DATE '2024-01-16')
+&quot;&quot;&quot;)
+
+# Read back and collect
+df = spark.sql(&quot;SELECT * FROM finance_catalog.accounting.invoices&quot;)
+df.show()
+
+spark.stop()
+</code></pre>
+<hr />
+<h3>Engine 2: Trino (440+) Federation Setup</h3>
+<p>Trino interfaces with Unity Catalog primarily by treating UC as an Iceberg REST Catalog, or via Delta Lake connector extensions that communicate with the UC endpoint.</p>
+<h4>Trino Catalog Configuration: <code>/etc/trino/catalog/finance.properties</code></h4>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=https://uc-internal.enterprise.org/api/2.1/unity-catalog/iceberg
+iceberg.rest-catalog.security=BEARER
+iceberg.rest-catalog.auth.bearer-token=dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=
+
+# Credential Vending enablement
+iceberg.rest-catalog.vended-credentials-enabled=true
+
+# Object Store Access configuration
+hive.s3.path-style-access=true
+hive.s3.ssl.enabled=true
+</code></pre>
+<h4>Production Verification Validation Queries: <code>trino_queries.sql</code></h4>
+<pre><code class="language-sql">-- Enumerate available schemas exposed by Unity Catalog
+SHOW SCHEMAS FROM finance;
+
+-- Validate table metadata extraction
+DESCRIBE finance.accounting.invoices;
+
+-- Query Delta/Iceberg tables directly via federated catalog
+SELECT 
+    vendor_id, 
+    SUM(amount_usd) AS total_spend_usd
+FROM 
+    finance.accounting.invoices
+WHERE 
+    transaction_date &gt;= DATE '2024-01-01'
+GROUP BY 
+    vendor_id
+ORDER BY 
+    total_spend_usd DESC;
+</code></pre>
+<hr />
+<h3>Engine 3: DuckDB Zero-Trust Pipeline Setup</h3>
+<p>DuckDB connects via its internal HTTP/HTTPS, AWS, and Delta extensions. The target is zero long-lived credentials in the local shell.</p>
+<h4>DuckDB Automation Script: <code>duckdb_federated_access.py</code></h4>
+<pre><code class="language-python">import duckdb
+import requests
+
+UC_ENDPOINT = &quot;https://uc-internal.enterprise.org&quot;
+AUTH_TOKEN = &quot;dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=&quot;
+TABLE_IDENTIFIER = &quot;finance_catalog.accounting.invoices&quot;
+
+headers = {
+    &quot;Authorization&quot;: f&quot;Bearer {AUTH_TOKEN}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+# 1. Retrieve Table Metadata &amp; Storage Location from Unity Catalog
+table_meta_resp = requests.get(
+    f&quot;{UC_ENDPOINT}/api/2.1/unity-catalog/tables/{TABLE_IDENTIFIER}&quot;, 
+    headers=headers
+)
+table_meta_resp.raise_for_status()
+table_data = table_meta_resp.json()
+storage_location = table_data[&quot;storage_location&quot;]
+
+# 2. Retrieve Vended Temporary Storage Credentials from Unity Catalog
+cred_resp = requests.post(
+    f&quot;{UC_ENDPOINT}/api/2.1/unity-catalog/credentials/generate-temporary&quot;,
+    headers=headers,
+    json={&quot;table_name&quot;: TABLE_IDENTIFIER, &quot;operation&quot;: &quot;READ&quot;}
+)
+cred_resp.raise_for_status()
+vended_token = cred_resp.json()
+
+# Extract scoped AWS temporary credentials
+aws_access_key = vended_token[&quot;aws_temp_credentials&quot;][&quot;access_key_id&quot;]
+aws_secret_key = vended_token[&quot;aws_temp_credentials&quot;][&quot;secret_access_key&quot;]
+aws_session_token = vended_token[&quot;aws_temp_credentials&quot;][&quot;session_token&quot;]
+
+# 3. Instantiate DuckDB, inject extensions, mount scoped access, execute query
+con = duckdb.connect(database=&quot;:memory:&quot;)
+con.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+con.execute(&quot;INSTALL delta; LOAD delta;&quot;)
+
+con.execute(f&quot;SET s3_access_key_id='{aws_access_key}';&quot;)
+con.execute(f&quot;SET s3_secret_access_key='{aws_secret_key}';&quot;)
+con.execute(f&quot;SET s3_session_token='{aws_session_token}';&quot;)
+con.execute(&quot;SET s3_region='us-east-1';&quot;)
+con.execute(&quot;SET s3_url_style='path';&quot;)
+
+# Read natively from Delta Lake without broad S3 authorization
+query = f&quot;&quot;&quot;
+SELECT 
+    vendor_id, 
+    CAST(amount_usd AS DOUBLE) as amount 
+FROM delta_scan('{storage_location}')
+WHERE amount_usd &gt; 10000.00;
+&quot;&quot;&quot;
+
+cursor = con.execute(query)
+results = cursor.fetchall()
+
+print(f&quot;Results retrieved from [{storage_location}]:&quot;)
+for row in results:
+    print(f&quot;Vendor: {row[0]}, High-Value Invoice: ${row[1]:,.2f}&quot;)
+</code></pre>
+<hr />
+<h2>5. Security &amp; Multi-Engine Compatibility Matrix</h2>
+<p>The following matrix documents cross-engine governance parity, supported underlying transactional table layouts, credential mechanisms, and zero-trust limitations.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operational Feature</th>
+<th style="text-align: left;">Apache Spark (Delta UC)</th>
+<th style="text-align: left;">Trino (Iceberg REST / Delta)</th>
+<th style="text-align: left;">DuckDB (HTTPFS / Delta Plugin)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Catalog Interface</strong></td>
+<td style="text-align: left;">Native Spark Plugin (<code>UCSingleCatalog</code>)</td>
+<td style="text-align: left;">Iceberg REST Catalog Provider</td>
+<td style="text-align: left;">REST API Discovery + HTTPFS Injection</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Format Support</strong></td>
+<td style="text-align: left;">Delta Lake (Native), Iceberg (via UniForm)</td>
+<td style="text-align: left;">Delta Lake, Iceberg (Full Read/Write)</td>
+<td style="text-align: left;">Delta Lake (Read), Parquet (Read/Write)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Credential Vending Flow</strong></td>
+<td style="text-align: left;">Automatic via Token Provider</td>
+<td style="text-align: left;">Supported natively on REST connector</td>
+<td style="text-align: left;">Application-level STS dynamic injection</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Row/Column Masking</strong></td>
+<td style="text-align: left;">Evaluated at compilation/runtime</td>
+<td style="text-align: left;">In development (engine dependent)</td>
+<td style="text-align: left;">Engine-agnostic via upstream View definitions</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>ACID Writes Support</strong></td>
+<td style="text-align: left;">Full Multi-Cluster Concurrent ACID</td>
+<td style="text-align: left;">Complete via Iceberg REST Commit</td>
+<td style="text-align: left;">Append-only / External driver restricted</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Identity Propagation</strong></td>
+<td style="text-align: left;">OAuth2 / Bearer Token passthrough</td>
+<td style="text-align: left;">LDAP / Trino Principal -&gt; Bearer Token</td>
+<td style="text-align: left;">Client Machine Environment Context</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Transport Encryption</strong></td>
+<td style="text-align: left;">TLS 1.3 End-to-End enforced</td>
+<td style="text-align: left;">TLS 1.3 End-to-End enforced</td>
+<td style="text-align: left;">HTTPS Engine Calls to REST + S3</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>6. Enterprise Health Check &amp; Troubleshooting Playbook</h2>
+<h3>Diagnostic Triage Procedures</h3>
+<pre><code>                       Failure Detected
+                              |
+              +---------------+---------------+
+              |                               |
+       HTTP 401 / 403                  HTTP 500 / 502
+              |                               |
+              v                               v
+    Check RBAC &amp; STS Paths          Check Network &amp; Storage
+              |                               |
+    +---------+---------+           +---------+---------+
+    |                   |           |                   |
+Expired Token?     Missing S3?   Postgres Dead?     mTLS Broken?
+Run Step 1         Run Step 2    Run Step 3         Run Step 4
+</code></pre>
+<h4>Step 1: Authentication &amp; Grant Invalidation (HTTP 401 / 403)</h4>
+<ul>
+<li><strong>Symptom</strong>: Engine query halts with <code>io.unitycatalog.client.ApiException: Forbidden</code> or <code>UnauthorizedAccessException</code>.</li>
+<li><strong>Resolution</strong>: <ol>
+<li>Validate that the token has not expired:
+   <code>bash
+   curl -i -H "Authorization: Bearer &lt;TOKEN&gt;" https://uc-internal.enterprise.org/api/2.1/unity-catalog/catalogs</code></li>
+<li>Verify user effective privileges on target entities:
+   <code>bash
+   curl -X GET "https://uc-internal.enterprise.org/api/2.1/unity-catalog/permissions/table/finance_catalog.accounting.invoices" \
+        -H "Authorization: Bearer &lt;ADMIN_TOKEN&gt;"</code></li>
+<li>Ensure both <code>USE_CATALOG</code> and <code>USE_SCHEMA</code> are granted along with <code>SELECT</code> privileges.</li>
+</ol>
+</li>
+</ul>
+<h4>Step 2: Credential Vending &amp; STS AssumeRole Execution Failures</h4>
+<ul>
+<li><strong>Symptom</strong>: REST table metadata loads, but engine throws <code>AmazonS3Exception: Access Denied (Service: Amazon S3; Status Code: 403)</code>.</li>
+<li><strong>Root Cause</strong>: The client cannot read the underlying Parquet binaries. This occurs when the Unity Catalog execution role cannot assume <code>UnityCatalogVendableDataRole</code>, or the vended policy subpath does not match table location.</li>
+<li><strong>Resolution</strong>: Run an STS AssumeRole trace directly inside the UC container to verify AssumeRole capabilities:
+    <code>bash
+    docker exec -it unity-catalog aws sts assume-role \
+      --role-arn "arn:aws:iam::123456789012:role/UnityCatalogVendableDataRole" \
+      --role-session-name "DebugValidationSession" \
+      --duration-seconds 900</code>
+    If this call fails, inspect the AWS IAM Trust Policy of the target vendable role.</li>
+</ul>
+<h4>Step 3: Upstream Database Exhaustion &amp; Flyway Lock</h4>
+<ul>
+<li><strong>Symptom</strong>: UC container is stuck in <code>Restarting (1)</code> or logs report <code>org.postgresql.util.PSQLException: FATAL: remaining connection slots are reserved for non-replication superuser connections</code>.</li>
+<li><strong>Resolution</strong>: Modify PostgreSQL connection limits and verify active pooled connections from the catalog:
+    <code>sql
+    -- Connect to postgres backend
+    SELECT count(*), client_addr FROM pg_stat_activity GROUP BY client_addr;
+    -- Alter pool threshold inside PostgreSQL
+    ALTER SYSTEM SET max_connections = 300;
+    -- Reload configuration
+    SELECT pg_reload_conf();</code></li>
+</ul>
+<h4>Step 4: Network Isolation &amp; Certificate Verification Failure</h4>
+<ul>
+<li><strong>Symptom</strong>: <code>javax.net.ssl.SSLHandshakeException: PKIX path building failed</code>.</li>
+<li><strong>Resolution</strong>: Ensure internal corporate root CAs are imported directly into the engine's Java TrustStore:
+    <code>bash
+    keytool -importcert -trustcacerts -alias InternalEnterpriseRootCA \
+      -file /etc/nginx/certs/internal_root_ca.crt \
+      -keystore $JAVA_HOME/lib/security/cacerts \
+      -storepass changeit -noprompt</code></li>
+</ul>
+<hr />
+<h2>7. Production Operations Runbook: Day-2 Automation</h2>
+<p>Save this script as <code>uc_ops_monitor.sh</code> to monitor catalog health, token lifecycle, and end-to-end multi-engine query status:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ==============================================================================
+# UC OPS MONITOR: Automated Health Check &amp; Synthetic Transaction Monitoring
+# ==============================================================================
+set -euo pipefail
+
+UC_HOST=&quot;https://uc-internal.enterprise.org&quot;
+ADMIN_TOKEN=&quot;Bearer dW5pdHktY2F0YWxvZy1wcm9kdWN0aW9uLWFkbWluLXRva2VuLTIwMjQ=&quot;
+TARGET_CATALOG=&quot;finance_catalog&quot;
+
+LOG_DIR=&quot;/var/log/uc_monitor&quot;
+mkdir -p &quot;${LOG_DIR}&quot;
+TIMESTAMP=$(date -u +&quot;%Y-%m-%dT%H:%M:%SZ&quot;)
+
+log_message() {
+    echo &quot;[${TIMESTAMP}] $1&quot; | tee -a &quot;${LOG_DIR}/uc_monitor.log&quot;
+}
+
+# 1. Heartbeat check on control plane
+HTTP_STATUS=$(curl -k -s -o /dev/null -w &quot;%{http_code}&quot; -H &quot;Authorization: ${ADMIN_TOKEN}&quot; &quot;${UC_HOST}/api/2.1/unity-catalog/catalogs&quot;)
+if [ &quot;${HTTP_STATUS}&quot; -ne 200 ]; then
+    log_message &quot;CRITICAL: Control plane health check failed with HTTP status ${HTTP_STATUS}&quot;
+    exit 2
+fi
+log_message &quot;OK: Control plane responsive. HTTP status 200.&quot;
+
+# 2. Schema resolution verification
+CATALOG_METADATA=$(curl -k -s -H &quot;Authorization: ${ADMIN_TOKEN}&quot; &quot;${UC_HOST}/api/2.1/unity-catalog/catalogs/${TARGET_CATALOG}&quot;)
+CATALOG_NAME=$(echo &quot;${CATALOG_METADATA}&quot; | jq -r '.name // empty')
+
+if [ &quot;${CATALOG_NAME}&quot; != &quot;${TARGET_CATALOG}&quot; ]; then
+    log_message &quot;CRITICAL: Unable to resolve catalog ${TARGET_CATALOG}.&quot;
+    exit 2
+fi
+log_message &quot;OK: Namespace resolution verified for ${TARGET_CATALOG}.&quot;
+
+# 3. Synthetic Credential Vending Execution
+VEND_TEST_PAYLOAD=$(cat &lt;&lt;EOF
+{
+  &quot;table_name&quot;: &quot;${TARGET_CATALOG}.accounting.invoices&quot;,
+  &quot;operation&quot;: &quot;READ&quot;
+}
+EOF
+)
+
+CRED_HTTP_STATUS=$(curl -k -s -o /tmp/vend_resp.json -w &quot;%{http_code}&quot; \
+    -X POST &quot;${UC_HOST}/api/2.1/unity-catalog/credentials/generate-temporary&quot; \
+    -H &quot;Authorization: ${ADMIN_TOKEN}&quot; \
+    -H &quot;Content-Type: application/json&quot; \
+    -d &quot;${VEND_TEST_PAYLOAD}&quot;)
+
+if [ &quot;${CRED_HTTP_STATUS}&quot; -ne 200 ]; then
+    log_message &quot;WARNING: Credential vending endpoint failed with status ${CRED_HTTP_STATUS}. Response: $(cat /tmp/vend_resp.json)&quot;
+    exit 1
+fi
+
+TOKEN_EXTRACT=$(jq -r '.aws_temp_credentials.access_key_id // empty' /tmp/vend_resp.json)
+if [ -z &quot;${TOKEN_EXTRACT}&quot; ]; then
+    log_message &quot;CRITICAL: Dynamic credential vending payload missing valid token parameters.&quot;
+    exit 2
+fi
+
+log_message &quot;SUCCESS: Production control plane, metadata routing, and credential vending operational.&quot;
+rm -f /tmp/vend_resp.json
+exit 0
+</code></pre>
+<hr />
+<h2>8. Master Architectural Implementation Checklist</h2>
+<p>Use this operational checklist before promoting open-source Unity Catalog environments to mission-critical production status.</p>
+<ul>
+<li>[ ] <strong>Infrastructure &amp; Control Plane</strong></li>
+<li>[ ]</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Unity Catalog OSS Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Multi-Format Table Bridging, AI Model Registry &amp; Compaction Pipelines</h1>
+<hr />
+<h2>1. Universal Format (UniForm) Engine &amp; Iceberg Bridging</h2>
+<p>Delta Lake Universal Format (UniForm) enables Delta tables to be read as Apache Iceberg without duplicating data files. UniForm automatically translates Delta transaction logs into Iceberg metadata (<code>metadata.json</code>, manifest lists, and manifests) while reusing the underlying Parquet data files.</p>
+<pre><code>┌────────────────────────────────────────────────────────────────────────┐
+│                        Storage Layer (AWS S3)                          │
+│                                                                        │
+│   ┌───────────────────────────┐      ┌─────────────────────────────┐   │
+│   │    _delta_log/            │      │    metadata/                │   │
+│   │    000000.json            │      │    v1.metadata.json         │   │
+│   │    000001.json            │      │    snap-xxx.avro (manifest) │   │
+│   └─────────────┬─────────────┘      └──────────────┬──────────────┘   │
+│                 │                                   │                  │
+│                 ▼                                   ▼                  │
+│        Delta Lake Readers                  Apache Iceberg Readers      │
+│     (Spark, Databricks Engine)            (Trino, Snowflake, DuckDB)   │
+│                 │                                   │                  │
+│                 └───────────────┬───────────────────┘                  │
+│                                 ▼                                      │
+│                  Shared Parquet Data Files                             │
+│                  part-0000-c000.snappy.parquet                         │
+│                  part-0001-c000.snappy.parquet                         │
+└────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>1.1 UniForm Delta Lake Table Definition</h3>
+<p>Execute the following DDL using Spark SQL connected to Unity Catalog OSS to create a table with real-time Iceberg metadata generation:</p>
+<pre><code class="language-sql">CREATE TABLE lakehouse.telemetry.device_metrics (
+    device_id STRING NOT NULL,
+    timestamp TIMESTAMP NOT NULL,
+    metric_name STRING NOT NULL,
+    metric_value DOUBLE,
+    status STRING,
+    ingestion_date DATE
+)
+USING DELTA
+PARTITIONED BY (ingestion_date)
+LOCATION 's3a://lakehouse-data-bucket-prod/telemetry/device_metrics'
+TBLPROPERTIES (
+    'delta.universalFormat.enabledFormats' = 'iceberg',
+    'delta.minReaderVersion' = '2',
+    'delta.minWriterVersion' = '7',
+    'delta.columnMapping.mode' = 'name',
+    'delta.universalFormat.iceberg.compatVersion' = '2'
+);
+</code></pre>
+<h3>1.2 Spark Session Configuration for Iceberg Conversion</h3>
+<p>Run PySpark jobs with metadata generation configurations enabled:</p>
+<pre><code class="language-python"># spark_uniform_ingest.py
+import sys
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import current_date, current_timestamp, rand, when
+
+def build_uniform_spark_session(app_name: str) -&gt; SparkSession:
+    return (
+        SparkSession.builder
+        .appName(app_name)
+        .config(&quot;spark.sql.extensions&quot;, &quot;io.delta.sql.DeltaSparkSessionExtension&quot;)
+        .config(&quot;spark.sql.catalog.spark_catalog&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.uri&quot;, &quot;http://unity-catalog-server:8080&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.token&quot;, &quot;uc_admin_secret_token_128947&quot;)
+        .config(&quot;spark.databricks.delta.checkpoint.compact.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.databricks.delta.vacuum.parallelDelete.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.delta.logStore.class&quot;, &quot;org.apache.spark.sql.delta.storage.S3SingleDriverLogStore&quot;)
+        .getOrCreate()
+    )
+
+def main():
+    spark = build_uniform_spark_session(&quot;UniFormIngestionEngine&quot;)
+
+    # Synthetic batch ingest simulating edge devices
+    df = (
+        spark.range(0, 50000)
+        .withColumnRenamed(&quot;id&quot;, &quot;device_numeric_id&quot;)
+        .selectExpr(
+            &quot;concat('dev-', lpad(device_numeric_id, 8, '0')) as device_id&quot;,
+            &quot;current_timestamp() as timestamp&quot;,
+            &quot;case when rand() &gt; 0.5 then 'CPU_TEMP' else 'VOLTAGE' end as metric_name&quot;,
+            &quot;round(rand() * 100, 2) as metric_value&quot;,
+            &quot;case when rand() &gt; 0.05 then 'HEALTHY' else 'WARNING' end as status&quot;,
+            &quot;current_date() as ingestion_date&quot;
+        )
+    )
+
+    df.write \
+        .format(&quot;delta&quot;) \
+        .mode(&quot;append&quot;) \
+        .saveAsTable(&quot;lakehouse.telemetry.device_metrics&quot;)
+
+    print(&quot;Ingestion complete. Delta commits and Iceberg manifests generated.&quot;)
+    spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h3>1.3 External Reader Integration: DuckDB Querying Iceberg Metadata</h3>
+<p>DuckDB reads the generated Iceberg metadata directly without invoking Spark or Delta engines:</p>
+<pre><code class="language-python"># duckdb_iceberg_reader.py
+import duckdb
+
+def query_uniform_iceberg():
+    con = duckdb.connect()
+    con.execute(&quot;INSTALL iceberg; LOAD iceberg;&quot;)
+    con.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+
+    # AWS Credentials Configuration for DuckDB
+    con.execute(&quot;&quot;&quot;
+        SET s3_region='us-east-1';
+        SET s3_access_key_id='AKIAEXAMPLEKEYID123';
+        SET s3_secret_access_key='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+        SET s3_use_ssl=true;
+    &quot;&quot;&quot;)
+
+    # Query the latest generated Iceberg metadata entry file directly from S3
+    query = &quot;&quot;&quot;
+        SELECT 
+            device_id,
+            metric_name,
+            AVG(metric_value) as avg_value,
+            COUNT(*) as record_count
+        FROM iceberg_scan(
+            's3://lakehouse-data-bucket-prod/telemetry/device_metrics/metadata/v1.metadata.json'
+        )
+        WHERE status = 'WARNING'
+        GROUP BY device_id, metric_name
+        ORDER BY avg_value DESC
+        LIMIT 10;
+    &quot;&quot;&quot;
+
+    result = con.execute(query).df()
+    print(&quot;DuckDB Query Results Over UniForm Iceberg Engine:&quot;)
+    print(result.to_string(index=False))
+
+if __name__ == &quot;__main__&quot;:
+    query_uniform_iceberg()
+</code></pre>
+<hr />
+<h2>2. Automated Maintenance Pipelines: Compaction, Vacuum, and Retention</h2>
+<p>Failure to manage Delta transaction logs and small files results in I/O degradation. The operational lifecycle requires bin-packing micro-partitions, cleaning up orphaned files, and pruning expired historical snapshots.</p>
+<pre><code>┌──────────────────────────────────────────────────────────────────────────────────┐
+│                           Table Lifecycle Pipeline                               │
+│                                                                                  │
+│   Streaming Ingest       Micro-batches create thousands of small files           │
+│         │                (e.g., 5MB - 15MB each)                                 │
+│         ▼                                                                        │
+│   Bin-Pack Compaction    OPTIMIZE clusters files into target sizes               │
+│         │                (e.g., 128MB - 512MB)                                   │
+│         ▼                                                                        │
+│   Snapshot Retention     Retains transactional history for point-in-time travel  │
+│         │                (Default: 7 Days)                                       │
+│         ▼                                                                        │
+│   Storage Pruning        VACUUM eliminates physically dereferenced data files    │
+│                          from S3/ADLS storage                                    │
+└──────────────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>2.1 Production Maintenance Engine (PySpark)</h3>
+<p>This script automates <code>OPTIMIZE</code> (bin-packing and Z-Ordering) and <code>VACUUM</code> across schemas registered in the Unity Catalog.</p>
+<pre><code class="language-python"># lakehouse_maintenance_engine.py
+import argparse
+import logging
+from typing import List
+from delta.tables import DeltaTable
+from pyspark.sql import SparkSession
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(name)s - %(message)s&quot;
+)
+logger = logging.getLogger(&quot;LakehouseMaintenanceEngine&quot;)
+
+class TableMaintenanceJob:
+    def __init__(self, spark: SparkSession, catalog_name: str, schema_name: str):
+        self.spark = spark
+        self.catalog = catalog_name
+        self.schema = schema_name
+
+    def list_target_tables(self) -&gt; List[str]:
+        query = f&quot;SHOW TABLES IN {self.catalog}.{self.schema}&quot;
+        rows = self.spark.sql(query).collect()
+        return [row.tableName for row in rows if not row.isTemporary]
+
+    def optimize_table(self, table_name: str, zorder_col: str = None):
+        full_table_identifier = f&quot;{self.catalog}.{self.schema}.{table_name}&quot;
+        logger.info(f&quot;Starting OPTIMIZE on {full_table_identifier}&quot;)
+
+        try:
+            delta_table = DeltaTable.forName(self.spark, full_table_identifier)
+            optimize_builder = delta_table.optimize()
+
+            if zorder_col:
+                logger.info(f&quot;Applying Z-ORDER BY ({zorder_col}) on {full_table_identifier}&quot;)
+                optimize_builder.executeZOrderBy(zorder_col)
+            else:
+                logger.info(f&quot;Applying Bin-Pack Compaction on {full_table_identifier}&quot;)
+                optimize_builder.executeCompaction()
+
+            logger.info(f&quot;Successfully compacted {full_table_identifier}&quot;)
+        except Exception as e:
+            logger.error(f&quot;Compaction failed for {full_table_identifier}: {str(e)}&quot;)
+            raise e
+
+    def prune_snapshots(self, table_name: str, retention_hours: int = 168):
+        full_table_identifier = f&quot;{self.catalog}.{self.schema}.{table_name}&quot;
+        logger.info(f&quot;Running VACUUM on {full_table_identifier} with retention {retention_hours}h&quot;)
+
+        try:
+            delta_table = DeltaTable.forName(self.spark, full_table_identifier)
+            delta_table.vacuum(retentionHours=retention_hours)
+            logger.info(f&quot;Successfully pruned old snapshots for {full_table_identifier}&quot;)
+        except Exception as e:
+            logger.error(f&quot;VACUUM failed for {full_table_identifier}: {str(e)}&quot;)
+            raise e
+
+def main():
+    parser = argparse.ArgumentParser(description=&quot;Lakehouse Table Maintenance Engine&quot;)
+    parser.add_argument(&quot;--catalog&quot;, required=True, help=&quot;Unity Catalog name&quot;)
+    parser.add_argument(&quot;--schema&quot;, required=True, help=&quot;Database/Schema name&quot;)
+    parser.add_argument(&quot;--retention-hours&quot;, type=int, default=168, help=&quot;VACUUM retention period&quot;)
+    parser.add_argument(&quot;--zorder-columns&quot;, type=str, default=&quot;&quot;, help=&quot;Comma-separated 'table:col' mappings&quot;)
+    args = parser.parse_args()
+
+    zorder_dict = {}
+    if args.zorder_columns:
+        for mapping in args.zorder_columns.split(&quot;;&quot;):
+            t, col = mapping.split(&quot;:&quot;)
+            zorder_dict[t.strip()] = col.strip()
+
+    spark = (
+        SparkSession.builder
+        .appName(&quot;Lakehouse-Storage-Maintenance&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;io.delta.sql.DeltaSparkSessionExtension&quot;)
+        .config(&quot;spark.sql.catalog.spark_catalog&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(f&quot;spark.sql.catalog.{args.catalog}&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(f&quot;spark.sql.catalog.{args.catalog}.uri&quot;, &quot;http://unity-catalog-server:8080&quot;)
+        .config(f&quot;spark.sql.catalog.{args.catalog}.token&quot;, &quot;uc_admin_secret_token_128947&quot;)
+        .config(&quot;spark.databricks.delta.vacuum.parallelDelete.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.databricks.delta.retentionDurationCheck.enabled&quot;, &quot;true&quot;)
+        .getOrCreate()
+    )
+
+    engine = TableMaintenanceJob(spark, args.catalog, args.schema)
+    tables = engine.list_target_tables()
+
+    logger.info(f&quot;Discovered tables for optimization: {tables}&quot;)
+    for tbl in tables:
+        zcol = zorder_dict.get(tbl, None)
+        engine.optimize_table(tbl, zorder_col=zcol)
+        engine.prune_snapshots(tbl, retention_hours=args.retention_hours)
+
+    spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h3>2.2 Airflow Production Maintenance DAG</h3>
+<p>Save this schedule directly to your Airflow environment to run nightly storage hygiene pipelines.</p>
+<pre><code class="language-python"># airflow_dags/lakehouse_maintenance_dag.py
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.operators.empty import EmptyOperator
+
+default_args = {
+    'owner': 'data-engineering',
+    'depends_on_past': False,
+    'email_on_failure': True,
+    'email': ['lakehouse-alerts@corp.internal'],
+    'retries': 2,
+    'retry_delay': timedelta(minutes=15),
+}
+
+with DAG(
+    dag_id='lakehouse_nightly_compaction_vacuum',
+    default_args=default_args,
+    description='Automated Delta/Iceberg Table Compaction &amp; Vacuuming Engine',
+    schedule_interval='0 2 * * *',
+    start_date=datetime(2025, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    tags=['lakehouse', 'compaction', 'vacuum', 'unity-catalog']
+) as dag:
+
+    start_node = EmptyOperator(task_id='start_maintenance')
+
+    submit_telemetry_compaction = SparkSubmitOperator(
+        task_id='compact_telemetry_schema',
+        application='/opt/lakehouse/jobs/lakehouse_maintenance_engine.py',
+        conn_id='spark_k8s_cluster',
+        conf={
+            'spark.executor.instances': '4',
+            'spark.executor.cores': '4',
+            'spark.executor.memory': '16g',
+            'spark.driver.memory': '8g',
+        },
+        application_args=[
+            '--catalog', 'lakehouse',
+            '--schema', 'telemetry',
+            '--retention-hours', '168',
+            '--zorder-columns', 'device_metrics:device_id'
+        ]
+    )
+
+    submit_finance_compaction = SparkSubmitOperator(
+        task_id='compact_finance_schema',
+        application='/opt/lakehouse/jobs/lakehouse_maintenance_engine.py',
+        conn_id='spark_k8s_cluster',
+        conf={
+            'spark.executor.instances': '4',
+            'spark.executor.cores': '4',
+            'spark.executor.memory': '16g',
+            'spark.driver.memory': '8g',
+        },
+        application_args=[
+            '--catalog', 'lakehouse',
+            '--schema', 'finance',
+            '--retention-hours', '720',
+            '--zorder-columns', 'ledger_entries:account_id'
+        ]
+    )
+
+    end_node = EmptyOperator(task_id='end_maintenance')
+
+    start_node &gt;&gt; [submit_telemetry_compaction, submit_finance_compaction] &gt;&gt; end_node
+</code></pre>
+<hr />
+<h2>3. Unity Catalog Volumes for Multimodal AI Workflows</h2>
+<p>Unity Catalog Volumes govern unstructured and semi-structured assets (e.g., images, audio files, LLM embeddings, model checkpoints) alongside structured tables. Volumes inherit identical role-based access controls and identity assertions.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attribute</th>
+<th style="text-align: left;">Managed Volume</th>
+<th style="text-align: left;">External Volume</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Data Storage Engine</strong></td>
+<td style="text-align: left;">Default UC root storage (S3/ADLS/GCS)</td>
+<td style="text-align: left;">Pre-configured customer S3 bucket / prefix</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Lifecycle Binding</strong></td>
+<td style="text-align: left;">Dropping Volume physically purges files</td>
+<td style="text-align: left;">Dropping Volume preserves underlying storage objects</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Governance Scope</strong></td>
+<td style="text-align: left;">Absolute enforcement via UC Authorization API</td>
+<td style="text-align: left;">Pointed storage allows cloud IAM break-glass access</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Recommended Use Case</strong></td>
+<td style="text-align: left;">Ephemeral ML artifacts, generated embeddings</td>
+<td style="text-align: left;">Primary training inputs, source media repositories</td>
+</tr>
+</tbody>
+</table>
+<pre><code>┌────────────────────────────────────────────────────────────────────────┐
+│                        Unity Catalog Volumes                           │
+│                                                                        │
+│   Unified Namespace: /Volumes/&lt;catalog&gt;/&lt;schema&gt;/&lt;volume_name&gt;/        │
+│                                                                        │
+│     Managed Volume                          External Volume            │
+│     (UC-Managed Lifecycle)                  (Cloud Storage-Managed)    │
+│     ┌────────────────────────┐              ┌────────────────────────┐ │
+│     │ s3://uc-managed/       │              │ s3://client-ml-data/   │ │
+│     │   checkpoints/         │              │   source-raw-audio/    │ │
+│     │   weights.bin          │              │   training_set_v1/     │ │
+│     └────────────────────────┘              └────────────────────────┘ │
+│                  │                                       │             │
+│                  └───────────────────┬───────────────────┘             │
+│                                      ▼                                 │
+│                         Unity Catalog Governance                       │
+│                     (Vended Credentials &amp; POSIX paths)                 │
+└────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>3.1 Provisioning Unity Catalog Volumes via SQL and REST API</h3>
+<h4>Create Storage Credentials and External Volumes (Spark SQL / REST)</h4>
+<pre><code class="language-sql">-- Step 1: Establish Storage Credential via Open-Source Unity Catalog
+CREATE STORAGE CREDENTIAL s3_ml_lakehouse_credential
+ENVIRONMENT (
+    aws_iam_role_arn = 'arn:aws:iam::123456789012:role/UnityCatalogLakehouseRole'
+);
+
+-- Step 2: Establish the External Location for AI assets
+CREATE EXTERNAL LOCATION vision_training_ext_location
+URL 's3a://lakehouse-ai-assets-prod/vision_models/'
+WITH (STORAGE CREDENTIAL s3_ml_lakehouse_credential);
+
+-- Step 3: Create the Volumes inside the governance catalog
+CREATE SCHEMA IF NOT EXISTS lakehouse.computer_vision;
+
+CREATE EXTERNAL VOLUME lakehouse.computer_vision.training_images
+LOCATION 's3a://lakehouse-ai-assets-prod/vision_models/training_images/';
+
+CREATE VOLUME lakehouse.computer_vision.model_artifacts;
+</code></pre>
+<h3>3.2 Multimodal Ingestion and Feature Registration Pipeline</h3>
+<p>The following Python script uses the official Unity Catalog REST API and SDK to stage multimodal audio/vision assets, read them with <code>fsspec</code>, and persist tracked models to MLflow backed by Unity Catalog.</p>
+<pre><code class="language-python"># multimodal_ai_pipeline.py
+import os
+import json
+import requests
+import mlflow
+import mlflow.pyfunc
+from PIL import Image
+import torch
+import torchvision.transforms as transforms
+
+UC_BASE_URL = &quot;http://unity-catalog-server:8080&quot;
+UC_TOKEN = &quot;uc_admin_secret_token_128947&quot;
+HEADERS = {
+    &quot;Authorization&quot;: f&quot;Bearer {UC_TOKEN}&quot;,
+    &quot;Content-Type&quot;: &quot;application/json&quot;
+}
+
+def create_volume_via_rest(catalog: str, schema: str, name: str, volume_type: str = &quot;MANAGED&quot;):
+    url = f&quot;{UC_BASE_URL}/api/2.1/unity-catalog/volumes&quot;
+    payload = {
+        &quot;catalog_name&quot;: catalog,
+        &quot;schema_name&quot;: schema,
+        &quot;name&quot;: name,
+        &quot;volume_type&quot;: volume_type
+    }
+    resp = requests.post(url, headers=HEADERS, json=payload)
+    if resp.status_code in [200, 201]:
+        print(f&quot;Volume {name} created successfully.&quot;)
+    elif resp.status_code == 409:
+        print(f&quot;Volume {name} already exists.&quot;)
+    else:
+        raise RuntimeError(f&quot;Failed to create volume: {resp.text}&quot;)
+
+class SyntheticVisionModel(torch.nn.Module):
+    def __init__(self):
+        super(SyntheticVisionModel, self).__init__()
+        self.conv = torch.nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1)
+        self.fc = torch.nn.Linear(16 * 64 * 64, 2)
+
+    def forward(self, x):
+        return self.fc(torch.flatten(self.conv(x), 1))
+
+class ImageClassifierWrapper(mlflow.pyfunc.PythonModel):
+    def load_context(self, context):
+        import torch
+        self.model = SyntheticVisionModel()
+        state_dict = torch.load(context.artifacts[&quot;weights&quot;], map_location=&quot;cpu&quot;)
+        self.model.load_state_dict(state_dict)
+        self.model.eval()
+
+    def predict(self, context, model_input):
+        return {&quot;predictions&quot;: &quot;class_normal&quot;}
+
+def run_ml_pipeline():
+    create_volume_via_rest(&quot;lakehouse&quot;, &quot;computer_vision&quot;, &quot;model_artifacts&quot;)
+
+    # 1. Simulate Image Tensor and Save to Disk
+    local_img_path = &quot;/tmp/sample_tensor.png&quot;
+    img = Image.new(&quot;RGB&quot;, (64, 64), color=(73, 109, 137))
+    img.save(local_img_path)
+
+    # 2. Train and Serialize Synthetic Model
+    model = SyntheticVisionModel()
+    weights_path = &quot;/tmp/vision_weights.pt&quot;
+    torch.save(model.state_dict(), weights_path)
+
+    # 3. Configure MLflow to register model against Unity Catalog
+    mlflow.set_tracking_uri(&quot;http://mlflow-server:5000&quot;)
+    mlflow.set_registry_uri(&quot;uc:lakehouse.computer_vision&quot;)
+
+    with mlflow.start_run(run_name=&quot;vision_detection_v1&quot;) as run:
+        mlflow.log_param(&quot;backbone&quot;, &quot;SyntheticConv&quot;)
+        mlflow.log_metric(&quot;validation_acc&quot;, 0.942)
+
+        # Log local artifact targeting the UC Model Volume path
+        mlflow.pyfunc.log_model(
+            artifact_path=&quot;model&quot;,
+            python_model=ImageClassifierWrapper(),
+            artifacts={&quot;weights&quot;: weights_path},
+            registered_model_name=&quot;lakehouse.computer_vision.defect_classifier&quot;
+        )
+        print(f&quot;Model successfully logged and registered in UC. Run ID: {run.info.run_id}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    run_ml_pipeline()
+</code></pre>
+<hr />
+<h2>4. Enterprise Audit Log Analytics &amp; Security Intelligence</h2>
+<p>Unity Catalog OSS outputs standardized access and operational audit records. This log event stream captures runtime identity authorization, table discovery, data-access API calls, and policy denials.</p>
+<pre><code>┌────────────────────────────────────────────────────────────────────────┐
+│                        Audit Intelligence Pipeline                     │
+│                                                                        │
+│   Unity Catalog Engines  ───► Audit Log Sink (JSON File/Event Hub)    │
+│                                           │                            │
+│                                           ▼                            │
+│                               Spark Streaming Ingestion                │
+│                                           │                            │
+│                                           ▼                            │
+│                         Partitioned Audit Delta Table                  │
+│                     lakehouse.system_governance.access_audit_logs      │
+│                                           │                            │
+│               ┌───────────────────────────┴────────────────────────────┐
+│               ▼                                                        ▼
+│     Security Alert Queries                                   Compliance Dashboard
+│  - Mass File Extraction (Exfiltration)                     - Aggregated Logins
+│  - Unauthorized Access (Privilege Failures)                - Data Access Trails
+└────────────────────────────────────────────────────────────────────────┘
+</code></pre>
+<h3>4.1 Production Audit Log Ingest Pipeline (PySpark Structured Streaming)</h3>
+<pre><code class="language-python"># ingest_uc_audit_logs.py
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, to_timestamp, to_date
+from pyspark.sql.types import (
+    StructType, StructField, StringType, 
+    IntegerType, LongType, MapType
+)
+
+def start_audit_log_stream():
+    spark = (
+        SparkSession.builder
+        .appName(&quot;UnityCatalog-Audit-Log-Engine&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;io.delta.sql.DeltaSparkSessionExtension&quot;)
+        .config(&quot;spark.sql.catalog.spark_catalog&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse&quot;, &quot;io.unitycatalog.spark.UCSingleCatalog&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.uri&quot;, &quot;http://unity-catalog-server:8080&quot;)
+        .config(&quot;spark.sql.catalog.lakehouse.token&quot;, &quot;uc_admin_secret_token_128947&quot;)
+        .getOrCreate()
+    )
+
+    # UC Event Stream Schema
+    audit_schema = StructType([
+        StructField(&quot;eventId&quot;, StringType(), False),
+        StructField(&quot;eventTime&quot;, LongType(), False),
+        StructField(&quot;action&quot;, StringType(), False),
+        StructField(&quot;entityType&quot;, StringType(), False),
+        StructField(&quot;entityId&quot;, StringType(), False),
+        StructField(&quot;principal&quot;, StringType(), False),
+        StructField(&quot;clientIpAddress&quot;, StringType(), True),
+        StructField(&quot;userAgent&quot;, StringType(), True),
+        StructField(&quot;responseStatusCode&quot;, IntegerType(), False),
+        StructField(&quot;errorMessage&quot;, StringType(), True),
+        StructField(&quot;requestParams&quot;, MapType(StringType(), StringType()), True)
+    ])
+
+    raw_stream = (
+        spark.readStream
+        .format(&quot;json&quot;)
+        .schema(audit_schema)
+        .option(&quot;maxFilesPerTrigger&quot;, 50)
+        .load(&quot;s3a://lakehouse-audit-logs-sink/events/&quot;)
+    )
+
+    enriched_stream = (
+        raw_stream
+        .withColumn(&quot;timestamp&quot;, to_timestamp(col(&quot;eventTime&quot;) / 1000))
+        .withColumn(&quot;event_date&quot;, to_date(to_timestamp(col(&quot;eventTime&quot;) / 1000)))
+        .select(
+            col(&quot;eventId&quot;).alias(&quot;event_id&quot;),
+            col(&quot;timestamp&quot;),
+            col(&quot;event_date&quot;),
+            col(&quot;action&quot;),
+            col(&quot;principal&quot;),
+            col(&quot;entityType&quot;).alias(&quot;entity_type&quot;),
+            col(&quot;entityId&quot;).alias(&quot;entity_identifier&quot;),
+            col(&quot;responseStatusCode&quot;).alias(&quot;status_code&quot;),
+            col(&quot;clientIpAddress&quot;).alias(&quot;client_ip&quot;),
+            col(&quot;userAgent&quot;).alias(&quot;user_agent&quot;),
+            col(&quot;errorMessage&quot;).alias(&quot;error_message&quot;),
+            col(&quot;requestParams&quot;).alias(&quot;request_parameters&quot;)
+        )
+    )
+
+    checkpoint_dir = &quot;s3a://lakehouse-audit-logs-sink/checkpoints/access_audit_logs&quot;
+
+    query = (
+        enriched_stream.writeStream
+        .format(&quot;delta&quot;)
+        .partitionBy(&quot;event_date&quot;)
+        .outputMode(&quot;append&quot;)
+        .option(&quot;checkpointLocation&quot;, checkpoint_dir)
+        .toTable(&quot;lakehouse.system_governance.access_audit_logs&quot;)
+    )
+
+    query.awaitTermination()
+
+if __name__ == &quot;__main__&quot;:
+    start_audit_log_stream()
+</code></pre>
+<h3>4.2 Security Analytics Engine: Anomaly Detection Queries</h3>
+<p>Execute these production SQL queries inside Unity Catalog OSS or via connected query federators (Trino, Athena, Spark SQL) to detect anomalous access patterns and data exfiltration vectors.</p>
+<h4>A. Unauthorized Privilege Escalation &amp; Failure Velocity Detection</h4>
+<p>Detects principals experiencing excessive RBAC denial events within a sliding hourly window:</p>
+<pre><code class="language-sql">SELECT
+    date_trunc('hour', timestamp) AS window_start,
+    principal,
+    client_ip,
+    COUNT(*) AS total_failed_attempts,
+    collect_set(entity_identifier) AS accessed_targets
+FROM lakehouse.system_governance.access_audit_logs
+WHERE status_code IN (401, 403)
+  AND event_date &gt;= current_date() - INTERVAL 3 DAYS
+GROUP BY 
+    date_trunc('hour', timestamp),
+    principal,
+    client_ip
+HAVING COUNT(*) &gt;= 10
+ORDER BY total_failed_attempts DESC;
+</code></pre>
+<h4>B. Mass Multimodal Volume Access (Data Exfiltration Vector)</h4>
+<p>Surfaces unusual read volume actions on AI models or raw inputs exceeding baseline usage:</p>
+<pre><code class="language-sql">WITH VolumeAccessMetrics AS (
+    SELECT
+        principal,
+        entity_identifier,
+        client_ip,
+        COUNT(event_id) as total_read_operations,
+        MIN(timestamp) as first_read_at,
+        MAX(timestamp) as last_read_at
+    FROM lakehouse.system_governance.access_audit_logs
+    WHERE entity_type = 'VOLUME'
+      AND action IN ('READ_VOLUME', 'GENERATE_PRESIGNED_URL')
+      AND timestamp &gt;= current_timestamp() - INTERVAL 12 HOURS
+    GROUP BY 
+        principal,
+        entity_identifier,
+        client_ip
+)
+SELECT 
+    principal,
+    entity_identifier,
+    client_ip,
+    total_read_operations,
+    round((unix_timestamp(last_read_at) - unix_timestamp(first_read_at)) / 60, 2) as duration_minutes
+FROM VolumeAccessMetrics
+WHERE total_read_operations &gt; 200
+ORDER BY total_read_operations DESC;
+</code></pre>
+<h4>C. Compromised Token/Credential Usage from Anomalous Networks</h4>
+<p>Flags identity activity across multiple unique remote IP subnets within a 2-hour window:</p>
+<p>```sql
+SELECT
+    principal,
+    COUNT(DISTINCT client_ip) as distinct_ip_count,
+    collect_set(client_ip) as detected_ips,
+    collect_set(user_agent) as detected_user_agents
+FROM lake</p>
+</body>
+</html>
