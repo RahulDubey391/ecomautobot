@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Project Nessie & Iceberg Git-for-Data Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Nessie Lakehouse Runbooks, Concurrency Audits &amp; Swipe Files</h1>
+<p>This production deliverable provides operational runbooks, automated maintenance scripts, disaster recovery configurations, and swipe files for operating Apache Iceberg on Project Nessie at scale.</p>
+<hr />
+<h2>1. Merge Conflict Resolution Matrix &amp; Runbook</h2>
+<p>Nessie tracks Iceberg tables as <code>ICEBERG_TABLE</code> content keys containing an absolute metadata pointer (<code>s3://.../metadata/0000X-uuid.metadata.json</code>). When two independent branches commit against the same table or namespace concurrently, fast-forward merges fail with a <code>ReferenceConflictException</code>.</p>
+<h3>Merge Conflict Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Conflict Scenario</th>
+<th style="text-align: left;">Underlying Cause</th>
+<th style="text-align: left;">Automatic Resolution Strategy</th>
+<th style="text-align: left;">Manual Intervention Required</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Clean Schema Divergence</strong></td>
+<td style="text-align: left;">Branch A added a nullable column; Branch B added an independent nullable column.</td>
+<td style="text-align: left;"><strong>Rebase &amp; Transcribe</strong>: Rebase feature branch onto <code>main</code>. Nessie cannot auto-reconcile distinct Iceberg schema tree nodes.</td>
+<td style="text-align: left;">Yes. Re-run schema migration on a fresh branch cut from target head.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Concurrent Append-Only</strong></td>
+<td style="text-align: left;">Branch A appended partition <code>P1</code>; Branch B appended partition <code>P2</code>.</td>
+<td style="text-align: left;"><strong>Cherry-Pick / Fast-Forward Append</strong>: Iceberg snapshot merge via Spark metadata rewrite or commit cherry-pick.</td>
+<td style="text-align: left;">Yes. Read Branch A delta; replay commits directly onto Branch B (or target <code>main</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Overlapping Partition Overwrite</strong></td>
+<td style="text-align: left;">Branch A overwrote <code>dt=2024-01-01</code>; Branch B overwrote <code>dt=2024-01-01</code>.</td>
+<td style="text-align: left;"><strong>Hard Rejection</strong>: Violates serializability. Last-write-wins is prohibited in audited financial datasets.</td>
+<td style="text-align: left;">Yes. Reject the second merge. Audit delta, determine canonical source, and re-write.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Target Moved Ahead (Linear Divergence)</strong></td>
+<td style="text-align: left;">Branch A modified Table 1; target branch <code>main</code> accepted unrelated commit on Table 2.</td>
+<td style="text-align: left;"><strong>Nessie Merge with Squashing</strong>: If Table 1 was untouched on <code>main</code>, Nessie resolves commits transparently.</td>
+<td style="text-align: left;">No. Automatic via <code>nessie.merge(mergeMode=NORMAL)</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Metadata File Deletion / Stale Root</strong></td>
+<td style="text-align: left;">Metadata JSON on target branch was purged or pointer was modified by manual vacuum.</td>
+<td style="text-align: left;"><strong>Abort</strong>: Catalog state points to non-existent storage URI.</td>
+<td style="text-align: left;">Yes. Verify object store retention; reconstruct table state via Nessie commit history.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Step-by-Step Conflict Resolution Script</h3>
+<p>When Nessie throws a <code>ReferenceConflictException</code> during a merge into <code>main</code>, execute the following automated rebase script:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+NESSIE_URI=&quot;http://nessie.lakehouse.internal:19120/api/v2&quot;
+NESSIE_CLI=&quot;/usr/local/bin/nessie&quot;
+SOURCE_BRANCH=&quot;$1&quot;
+TARGET_BRANCH=&quot;${2:-main}&quot;
+REBASE_BRANCH=&quot;rebase/${SOURCE_BRANCH}-$(date +%s)&quot;
+
+echo &quot;[*] Initializing automated rebase for: ${SOURCE_BRANCH} -&gt; ${TARGET_BRANCH}&quot;
+
+# 1. Fetch current hash coordinates
+TARGET_HASH=$(${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch &quot;${TARGET_BRANCH}&quot; | awk '{print $2}')
+SOURCE_HASH=$(${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch &quot;${SOURCE_BRANCH}&quot; | awk '{print $2}')
+
+echo &quot;[+] Target Head (${TARGET_BRANCH}): ${TARGET_HASH}&quot;
+echo &quot;[+] Source Head (${SOURCE_BRANCH}): ${SOURCE_HASH}&quot;
+
+# 2. Determine merge base
+MERGE_BASE=$(${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; diff &quot;${TARGET_BRANCH}&quot; &quot;${SOURCE_BRANCH}&quot; | grep &quot;Common Ancestor&quot; | awk '{print $3}' || true)
+
+if [ -z &quot;${MERGE_BASE}&quot; ]; then
+  # Fallback: Query REST API directly for common ancestor
+  MERGE_BASE=$(curl -s &quot;${NESSIE_URI}/trees/diff/${TARGET_BRANCH}...${SOURCE_BRANCH}&quot; | jq -r '.commonAncestorHash')
+fi
+
+echo &quot;[+] Merge Base identified: ${MERGE_BASE}&quot;
+
+# 3. Create fresh rebase candidate branch rooted at target branch head
+echo &quot;[*] Forking rebase staging branch: ${REBASE_BRANCH}&quot;
+${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch create &quot;${REBASE_BRANCH}&quot; &quot;${TARGET_BRANCH}&quot;
+
+# 4. Extract commit list from source branch since merge-base
+COMMITS=$(curl -s &quot;${NESSIE_URI}/trees/tree/${SOURCE_BRANCH}/log?startHash=${SOURCE_HASH}&amp;endHash=${MERGE_BASE}&quot; | jq -r '.logEntries[].commitMeta.hash' | tac)
+
+# 5. Attempt Sequential Transposition
+for COMMIT in ${COMMITS}; do
+  if [ &quot;${COMMIT}&quot; == &quot;${MERGE_BASE}&quot; ]; then
+    continue
+  fi
+
+  echo &quot;[*] Evaluating commit ${COMMIT} for replay...&quot;
+
+  # Inspect content keys modified in this commit
+  KEYS_MODIFIED=$(curl -s &quot;${NESSIE_URI}/trees/tree/${COMMIT}/commit&quot; | jq -r '.commitOperations[].key.elements | join(&quot;.&quot;)')
+
+  for KEY in ${KEYS_MODIFIED}; do
+    # Check if target branch touched this key since common ancestor
+    CONFLICTS=$(curl -s &quot;${NESSIE_URI}/trees/diff/${TARGET_BRANCH}@${TARGET_HASH}...${TARGET_BRANCH}@${MERGE_BASE}&quot; | jq --arg KEY &quot;${KEY}&quot; '.diffs[] | select(.key.elements | join(&quot;.&quot;) == $KEY)')
+
+    if [ -n &quot;${CONFLICTS}&quot; ]; then
+      echo &quot;[ERROR] Hard Structural Collision on key: ${KEY}&quot;
+      echo &quot;[ERROR] Conflicting change found on ${TARGET_BRANCH} between ${MERGE_BASE} and ${TARGET_HASH}&quot;
+      echo &quot;[!] Cleaning up temporary branch: ${REBASE_BRANCH}&quot;
+      ${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch delete &quot;${REBASE_BRANCH}&quot;
+      exit 2
+    fi
+  done
+
+  # Safe to Cherry-Pick commit to staging branch
+  echo &quot;[+] Transposing commit ${COMMIT} to ${REBASE_BRANCH}&quot;
+  ${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; cherry-pick &quot;${COMMIT}&quot; --onto &quot;${REBASE_BRANCH}&quot;
+done
+
+echo &quot;[SUCCESS] Source commits cleanly ported. Performing Fast-Forward Merge...&quot;
+${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; merge &quot;${REBASE_BRANCH}&quot; &quot;${TARGET_BRANCH}&quot; --force
+
+echo &quot;[*] Cleaning up temporary branches&quot;
+${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch delete &quot;${REBASE_BRANCH}&quot;
+echo &quot;[*] Complete. Target branch '${TARGET_BRANCH}' advanced successfully.&quot;
+</code></pre>
+<hr />
+<h2>2. Nessie-Iceberg Garbage Collection &amp; Dangling Snapshot Purge</h2>
+<p>Running standard Apache Iceberg <code>expire_snapshots</code> procedures against an individual branch can corrupt snapshot dependencies required by other live branches or tags in Nessie.</p>
+<p>Project Nessie mandates a two-stage garbage collection architecture:
+1. <strong>Catalog Cut-Off Resolution (Nessie-GC):</strong> Evaluates all branches, tags, and commits to identify active vs. unreferenced metadata trees.
+2. <strong>Object Store Sweeping:</strong> Physically walks dead manifest lists, manifests, and data files on S3/GCS to purge unreferenced objects without causing data loss across concurrent branches.</p>
+<pre><code>Nessie Commit Log (All Branches &amp; Tags)
+         │
+         ▼
+[Step 1: nessie-gc Mark Phase] ──► Produces Hashed Bloom Filter / Identification Log
+         │
+         ▼
+[Step 2: Table Metadata Walk]  ──► Reconciles Live Snapshots with S3 Storage Layout
+         │
+         ▼
+[Step 3: Sweep Execution Engine] ──► S3 Object Deletions (Batch Delete Mode)
+</code></pre>
+<h3>Complete Nessie GC Configuration (<code>nessie-gc-config.yaml</code>)</h3>
+<pre><code class="language-yaml">version: 2
+gc:
+  defaultCutoff: &quot;P14D&quot; # Retain 14 days of history globally
+  branchCutoffs:
+    - branch: &quot;main&quot;
+      cutoff: &quot;P30D&quot; # Retain 30 days of commits for production main
+    - branch: &quot;staging&quot;
+      cutoff: &quot;P7D&quot;
+    - branch: &quot;etl-temp-.*&quot;
+      cutoff: &quot;PT1H&quot; # Purge scratch/ephemeral branches older than 1 hour
+  tableCutoffs:
+    - table: &quot;finance.gl_transactions&quot;
+      cutoff: &quot;P90D&quot; # Override for strict financial compliance
+  deadBranchCutoff: &quot;PT24H&quot; # Purge dropped references after 24 hours
+</code></pre>
+<h3>Automated Nessie GC Mark-and-Sweep Engine</h3>
+<p>The following Spark-based Python script integrates the Nessie GC identification module with PyIceberg/PySpark file sweeping.</p>
+<pre><code class="language-python">import sys
+import logging
+from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import NoSuchTableError
+from pyspark.sql import SparkSession
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;)
+logger = logging.getLogger(&quot;NessieGCEngine&quot;)
+
+def run_nessie_gc(spark: SparkSession, nessie_uri: str, warehouse_path: str):
+    logger.info(&quot;Initializing Nessie GC Pipeline&quot;)
+
+    # Step 1: Run Nessie Mark Phase via Spark-Extension or Command Line Tool
+    # Generates the transient live manifest list containing all active snapshot IDs across all references
+    spark.sql(&quot;CREATE NAMESPACE IF NOT EXISTS nessie_gc_internal&quot;)
+
+    logger.info(&quot;Identifying Live Commits across all branches and tags...&quot;)
+    spark.sql(f&quot;&quot;&quot;
+        CALL nessie.system.identify_gc_candidates(
+            branch_cutoff_policy =&gt; 'main=P30D;staging=P7D;default=P14D',
+            dead_reference_cutoff_policy =&gt; 'PT24H',
+            output_table =&gt; 'nessie_gc_internal.live_candidates'
+        )
+    &quot;&quot;&quot;).show(truncate=False)
+
+    # Step 2: Fetch table keys managed by Nessie
+    tables_to_sweep = spark.sql(&quot;&quot;&quot;
+        SELECT DISTINCT table_name 
+        FROM nessie_gc_internal.live_candidates 
+        WHERE action = 'SWEEP'
+    &quot;&quot;&quot;).collect()
+
+    logger.info(f&quot;Identified {len(tables_to_sweep)} candidate tables requiring physical file sweep.&quot;)
+
+    catalog = load_catalog(
+        &quot;nessie&quot;,
+        **{
+            &quot;uri&quot;: nessie_uri,
+            &quot;warehouse&quot;: warehouse_path,
+            &quot;py-catalog-impl&quot;: &quot;pyiceberg.nessie.NessieCatalog&quot;
+        }
+    )
+
+    # Step 3: Sweep Expired Snapshots for each Table
+    for row in tables_to_sweep:
+        full_table_name = row[&quot;table_name&quot;]
+        logger.info(f&quot;Executing deep sweep on: {full_table_name}&quot;)
+
+        try:
+            iceberg_table = catalog.load_table(full_table_name)
+
+            # Fetch globally active snapshots for this specific table from our GC run
+            active_snapshots_df = spark.sql(f&quot;&quot;&quot;
+                SELECT snapshot_id 
+                FROM nessie_gc_internal.live_candidates 
+                WHERE table_name = '{full_table_name}' AND is_live = true
+            &quot;&quot;&quot;)
+            active_snapshot_ids = [r[&quot;snapshot_id&quot;] for r in active_snapshots_df.collect()]
+
+            # Determine expired snapshots
+            all_snapshots = [s.snapshot_id for s in iceberg_table.metadata.snapshots]
+            dead_snapshots = list(set(all_snapshots) - set(active_snapshot_ids))
+
+            logger.info(f&quot;Table {full_table_name}: Total Snapshots = {len(all_snapshots)}, Retained = {len(active_snapshot_ids)}, Expiring = {len(dead_snapshots)}&quot;)
+
+            if dead_snapshots:
+                # Issue programmatic expiration bypassing standard single-branch expiration rules
+                expire_proc = spark.sql(f&quot;&quot;&quot;
+                    CALL nessie.system.expire_table_snapshots(
+                        table =&gt; '{full_table_name}',
+                        retain_snapshots =&gt; array({','.join(map(str, active_snapshot_ids))}),
+                        clean_orphan_files =&gt; true,
+                        orphan_file_retention_period =&gt; '1d'
+                    )
+                &quot;&quot;&quot;)
+                expire_proc.show(truncate=False)
+
+        except NoSuchTableError:
+            logger.warning(f&quot;Table {full_table_name} was dropped while GC was running. Scheduling full path deletion.&quot;)
+            spark.sql(f&quot;CALL nessie.system.purge_dangling_files(path_uri =&gt; '{warehouse_path}/{full_table_name.replace('.', '/')}')&quot;)
+        except Exception as e:
+            logger.error(f&quot;Failed to sweep table {full_table_name}: {str(e)}&quot;, exc_info=True)
+            continue
+
+    logger.info(&quot;Dropping temporary GC identification state...&quot;)
+    spark.sql(&quot;DROP TABLE IF EXISTS nessie_gc_internal.live_candidates&quot;)
+    logger.info(&quot;Nessie Garbage Collection successfully concluded.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    spark_session = (
+        SparkSession.builder
+        .appName(&quot;Nessie-GC-Engine&quot;)
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.projectnessie.spark.extensions.NessieSparkSessionExtensions&quot;)
+        .config(&quot;spark.sql.catalog.nessie&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.catalog-impl&quot;, &quot;org.apache.iceberg.nessie.NessieCatalog&quot;)
+        .config(&quot;spark.sql.catalog.nessie.uri&quot;, &quot;http://nessie.lakehouse.internal:19120/api/v2&quot;)
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, &quot;main&quot;)
+        .config(&quot;spark.sql.catalog.nessie.warehouse&quot;, &quot;s3a://prod-lakehouse-warehouse/&quot;)
+        .getOrCreate()
+    )
+
+    run_nessie_gc(
+        spark=spark_session,
+        nessie_uri=&quot;http://nessie.lakehouse.internal:19120/api/v2&quot;,
+        warehouse_path=&quot;s3a://prod-lakehouse-warehouse/&quot;
+    )
+</code></pre>
+<hr />
+<h2>3. Catalog Performance Benchmark &amp; Concurrency Audit Protocol</h2>
+<p>To ensure high-throughput execution under extreme concurrency (such as hundreds of parallel ingestion pipelines triggering Write-Audit-Publish patterns), deploy this load-testing suite to benchmark reference updates, merge operations, and commit latencies against the Nessie backend.</p>
+<h3>Concurrency Benchmark Harness (<code>nessie_load_audit.py</code>)</h3>
+<pre><code class="language-python">import time
+import uuid
+import statistics
+import concurrent.futures
+import requests
+
+NESSIE_API_BASE = &quot;http://nessie.lakehouse.internal:19120/api/v2&quot;
+NUM_WORKERS = 32
+OPERATIONS_PER_WORKER = 25
+
+session = requests.Session()
+adapter = requests.adapters.HTTPAdapter(pool_connections=100, pool_maxsize=100)
+session.mount(&quot;http://&quot;, adapter)
+
+def get_main_hash():
+    r = session.get(f&quot;{NESSIE_API_BASE}/trees/main&quot;)
+    r.raise_for_status()
+    return r.json()[&quot;reference&quot;][&quot;hash&quot;]
+
+def execute_wap_cycle(worker_id: int, iteration: int):
+    timings = {}
+
+    # 1. Branch Creation Latency
+    branch_name = f&quot;bench-worker-{worker_id}-{iteration}-{uuid.uuid4().hex[:6]}&quot;
+    start = time.perf_counter()
+    main_hash = get_main_hash()
+    r = session.post(
+        f&quot;{NESSIE_API_BASE}/trees/branch&quot;,
+        json={&quot;name&quot;: branch_name, &quot;type&quot;: &quot;BRANCH&quot;, &quot;hash&quot;: main_hash}
+    )
+    if r.status_code != 200:
+        return {&quot;error&quot;: f&quot;Branch create failed: {r.status_code} - {r.text}&quot;}
+    timings[&quot;branch_create_s&quot;] = time.perf_counter() - start
+    branch_hash = r.json()[&quot;hash&quot;]
+
+    # 2. Commit Latency (Simulating Mock Iceberg Table Pointer Transition)
+    target_key = {&quot;elements&quot;: [&quot;benchmarks&quot;, f&quot;table_{worker_id}&quot;]}
+    start = time.perf_counter()
+    commit_payload = {
+        &quot;commitMeta&quot;: {
+            &quot;message&quot;: f&quot;Worker {worker_id} Iteration {iteration} ingest&quot;,
+            &quot;properties&quot;: {&quot;engine&quot;: &quot;audit_engine_v1&quot;}
+        },
+        &quot;operations&quot;: [
+            {
+                &quot;type&quot;: &quot;PUT&quot;,
+                &quot;key&quot;: target_key,
+                &quot;content&quot;: {
+                    &quot;type&quot;: &quot;ICEBERG_TABLE&quot;,
+                    &quot;id&quot;: f&quot;content-{worker_id}-{iteration}&quot;,
+                    &quot;metadataLocation&quot;: f&quot;s3://lakehouse-bench/metadata/{uuid.uuid4()}.metadata.json&quot;,
+                    &quot;schemaId&quot;: 1,
+                    &quot;snapshotId&quot;: int(time.time() * 1000)
+                }
+            }
+        ]
+    }
+    r = session.post(
+        f&quot;{NESSIE_API_BASE}/trees/branch/{branch_name}@{branch_hash}/commit&quot;,
+        json=commit_payload
+    )
+    if r.status_code != 200:
+        # Cleanup before exit
+        session.delete(f&quot;{NESSIE_API_BASE}/trees/branch/{branch_name}@{branch_hash}&quot;)
+        return {&quot;error&quot;: f&quot;Commit failed: {r.status_code} - {r.text}&quot;}
+    timings[&quot;commit_s&quot;] = time.perf_counter() - start
+    committed_hash = r.json()[&quot;targetBranch&quot;][&quot;hash&quot;]
+
+    # 3. Merge Latency
+    start = time.perf_counter()
+    merge_payload = {
+        &quot;fromRefName&quot;: branch_name,
+        &quot;fromHash&quot;: committed_hash
+    }
+    current_main_hash = get_main_hash()
+    r = session.post(
+        f&quot;{NESSIE_API_BASE}/trees/main@{current_main_hash}/merge&quot;,
+        json=merge_payload
+    )
+    merge_status = r.status_code
+    timings[&quot;merge_s&quot;] = time.perf_counter() - start
+
+    # 4. Clean up worker branch
+    session.delete(f&quot;{NESSIE_API_BASE}/trees/branch/{branch_name}@{committed_hash}&quot;)
+
+    if merge_status not in [200, 204]:
+        timings[&quot;conflict&quot;] = True
+    else:
+        timings[&quot;conflict&quot;] = False
+
+    return timings
+
+def main():
+    print(f&quot;[*] Starting Nessie Catalog Benchmark: {NUM_WORKERS} Threads, {OPERATIONS_PER_WORKER} Iterations/Thread&quot;)
+    total_runs = NUM_WORKERS * OPERATIONS_PER_WORKER
+    start_total = time.perf_counter()
+
+    branch_times = []
+    commit_times = []
+    merge_times = []
+    conflicts = 0
+    errors = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        futures = [
+            executor.submit(execute_wap_cycle, w_id, i)
+            for w_id in range(NUM_WORKERS)
+            for i in range(OPERATIONS_PER_WORKER)
+        ]
+
+        for future in concurrent.futures.as_completed(futures):
+            res = future.result()
+            if &quot;error&quot; in res:
+                errors += 1
+            else:
+                branch_times.append(res[&quot;branch_create_s&quot;])
+                commit_times.append(res[&quot;commit_s&quot;])
+                merge_times.append(res[&quot;merge_s&quot;])
+                if res[&quot;conflict&quot;]:
+                    conflicts += 1
+
+    duration = time.perf_counter() - start_total
+
+    print(&quot;\n========== AUDIT BENCHMARK RESULTS ==========&quot;)
+    print(f&quot;Total Requests Processed: {total_runs} WAP Cycles in {duration:.2f}s ({total_runs/duration:.2f} cycles/sec)&quot;)
+    print(f&quot;Failures / Infrastructure Errors: {errors}&quot;)
+    print(f&quot;Optimistic Locking Conflicts Caught: {conflicts} ({(conflicts/total_runs)*100:.2f}%)&quot;)
+
+    def print_metric(name, values):
+        if not values:
+            return
+        values.sort()
+        p50 = statistics.median(values) * 1000
+        p95 = values[int(len(values) * 0.95)] * 1000
+        p99 = values[int(len(values) * 0.99)] * 1000
+        print(f&quot;{name:20}: p50={p50:6.1f}ms | p95={p95:6.1f}ms | p99={p99:6.1f}ms&quot;)
+
+    print_metric(&quot;Branch Create Latency&quot;, branch_times)
+    print_metric(&quot;Commit Latency&quot;, commit_times)
+    print_metric(&quot;Merge Latency&quot;, merge_times)
+    print(&quot;=============================================\n&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<h3>Performance Standards &amp; Production Sizing</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric</th>
+<th style="text-align: left;">Target SLA</th>
+<th style="text-align: left;">Degraded Threshold</th>
+<th style="text-align: left;">Remediation Vector</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Branch Creation (p95)</strong></td>
+<td style="text-align: left;"><code>&lt; 50ms</code></td>
+<td style="text-align: left;"><code>&gt; 250ms</code></td>
+<td style="text-align: left;">Check PostgreSQL IOPS; increase connection pool min-idle sizing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Commit Latency (p95)</strong></td>
+<td style="text-align: left;"><code>&lt; 120ms</code></td>
+<td style="text-align: left;"><code>&gt; 500ms</code></td>
+<td style="text-align: left;">Check backend lock contention; configure PostgreSQL table partitioning for Nessie store.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FF Merge Latency (p95)</strong></td>
+<td style="text-align: left;"><code>&lt; 80ms</code></td>
+<td style="text-align: left;"><code>&gt; 400ms</code></td>
+<td style="text-align: left;">Scale Nessie application pods horizontally; tune HikariCP limits.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Contention Error Rate</strong></td>
+<td style="text-align: left;"><code>&lt; 5.0%</code></td>
+<td style="text-align: left;"><code>&gt; 15.0%</code></td>
+<td style="text-align: left;">Namespace isolation: Ensure distinct ETL processes write to discrete content namespaces.</td>
+</tr>
+</tbody>
+</table>
+<h4>Backend Database Connection Pool Tuning (PostgreSQL Quarkus Configuration)</h4>
+<p>Add these environment variables to the Nessie container definition to optimize under extreme concurrency:</p>
+<pre><code class="language-ini"># Java Virtual Machine GC and Heap Allocation
+JAVA_OPTS=-Xms8g -Xmx8g -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=45
+
+# HikariCP Pool Sizing for High Concurrency Merges
+QUARKUS_DATASOURCE_JDBC_ACQUISITION_TIMEOUT=PT10S
+QUARKUS_DATASOURCE_JDBC_MAX_SIZE=128
+QUARKUS_DATASOURCE_JDBC_MIN_SIZE=32
+QUARKUS_DATASOURCE_JDBC_IDLE_REMOVAL_INTERVAL=PT5M
+
+# Nessie Version Store Caching
+NESSIE_VERSION_STORE_PERSIST_CACHE_CAPACITY_MB=2048
+NESSIE_VERSION_STORE_PERSIST_CACHE_EXPIRATION=PT15M
+</code></pre>
+<hr />
+<h2>4. Enterprise Disaster Recovery &amp; Split-Brain Runbooks</h2>
+<h3>Runbook A: Accidental <code>main</code> Branch Truncation or Erroneous Force Update</h3>
+<p><strong>Trigger:</strong> A rogue batch job force-merged an empty state or advanced the <code>main</code> branch HEAD to an invalid commit hash.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+NESSIE_URI=&quot;http://nessie.lakehouse.internal:19120/api/v2&quot;
+NESSIE_CLI=&quot;/usr/local/bin/nessie&quot;
+BRANCH=&quot;main&quot;
+DISASTER_TIME_UTC=&quot;$1&quot; # e.g. &quot;2024-05-10T14:30:00Z&quot;
+
+echo &quot;[!] EMERGENCY ALERT: Rolling back ${BRANCH} to pre-disaster state prior to: ${DISASTER_TIME_UTC}&quot;
+
+# 1. Identify the last clean commit hash before disaster event
+echo &quot;[*] Querying commit history...&quot;
+LAST_CLEAN_HASH=$(curl -s &quot;${NESSIE_URI}/trees/tree/${BRANCH}/log&quot; | \
+  jq -r --arg TIME &quot;${DISASTER_TIME_UTC}&quot; '
+    .logEntries[] | 
+    select(.commitMeta.commitTime &lt; $TIME) | 
+    .commitMeta.hash' | head -n 1)
+
+if [ -z &quot;${LAST_CLEAN_HASH}&quot; ]; then
+  echo &quot;[CRITICAL] Could not locate a valid commit preceding ${DISASTER_TIME_UTC}&quot;
+  exit 1
+fi
+
+echo &quot;[+] Recovered target commit: ${LAST_CLEAN_HASH}&quot;
+
+# 2. Snapshot current corrupted HEAD for forensic audit
+CURRENT_CORRUPT_HASH=$(${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch &quot;${BRANCH}&quot; | awk '{print $2}')
+FORENSIC_REF=&quot;forensics/corrupt-main-${CURRENT_CORRUPT_HASH:0:8}&quot;
+echo &quot;[*] Preserving current corrupt state as: ${FORENSIC_REF}&quot;
+${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch create &quot;${FORENSIC_REF}&quot; &quot;${BRANCH}&quot;
+
+# 3. Force-reassign main to the last clean hash
+echo &quot;[!] EXECUTING IMMUTABLE REFERENCE RESET: Overwriting ${BRANCH} HEAD...&quot;
+${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch force-assign &quot;${BRANCH}&quot; &quot;${LAST_CLEAN_HASH}&quot;
+
+# 4. Verify integrity
+CONFIRMED_HASH=$(${NESSIE_CLI} --uri &quot;${NESSIE_URI}&quot; branch &quot;${BRANCH}&quot; | awk '{print $2}')
+if [ &quot;${CONFIRMED_HASH}&quot; == &quot;${LAST_CLEAN_HASH}&quot; ]; then
+  echo &quot;[SUCCESS] Recovery complete. ${BRANCH} has been pinned to ${CONFIRMED_HASH}.&quot;
+else
+  echo &quot;[FATAL] Recovery failed. ${BRANCH} is at ${CONFIRMED_HASH}&quot;
+  exit 1
+fi
+</code></pre>
+<hr />
+<h3>Runbook B: Split-Brain / Catalog Metadata Divergence Diagnostics</h3>
+<p><strong>Trigger:</strong> Nessie points to metadata <code>00045-uuid.metadata.json</code>, but object store contains <code>00048-uuid.metadata.json</code>, or the storage file is missing (HTTP 404 / NoSuchKey).</p>
+<pre><code>Divergence Scenario:
+===================
+Nessie Commit Log:  ──► [Commit C42] ──► points to: .../metadata/00045-a1b2.metadata.json
+                                                              │
+                                                        S3 Bucket: [MISSING!] (404 NoSuchKey)
+                                                        Available: .../metadata/00048-c3d4.metadata.json
+</code></pre>
+<p>Execute this forensic reconciliation protocol:</p>
+<p>```python
+import sys
+import json
+import boto3
+import requests
+from urllib.parse import urlparse</p>
+<p>NESSIE_URI = "http://nessie.lakehouse.internal:19120/api/v2"
+TABLE_KEY = sys.argv[1] # e.g. "finance.accounts"
+BRANCH = "main"</p>
+<p>s3 = boto3.client("s3")</p>
+<p>def diagnose_and_repair():
+    print(f"[*] Diagnosing table entry for: {TABLE_KEY} on {BRANCH}")</p>
+<pre><code># 1. Fetch current content entity from Nessie
+r = requests.get(f"{NESSIE_URI}/trees/tree/{BRANCH}/entries?filter=entry.name=='{TABLE_KEY}'")
+r.raise_for_status()
+entries = r.json().get("entries", [])
+
+if not entries:
+    print(f"[!] No content record found for {TABLE_KEY}")
+    return
+
+content_id = entries[0]["contentId"]
+r_val = requests.get(f"{NESSIE_URI}/trees/tree/{BRANCH}/contents/{TABLE_KEY}")
+current_meta_location = r_val.json()["metadataLocation"]
+print(f"[+] Nessie metadata pointer : {current_meta_location}")
+
+# 2. Inspect Object Store
+parsed_s3 = urlparse(current_meta_location)
+bucket = parsed_s3.netloc
+key = parsed_s3.path.lstrip("/")
+
+meta_exists = False
+try:
+    s3.head_object(Bucket=bucket, Key=key)
+    meta_exists = True
+    print("[+] Direct validation passed: S3 metadata pointer is intact.")
+except Exception:
+    print("[ALERT] CRITICAL: S3 Metadata object is unreadable or missing.")
+
+if not meta_exists:
+    print("[*] Performing Storage Discovery to identify most recent valid metadata JSON...")
+    base_prefix = "/".join(key.split("/")[:-1])
+    resp = s3.list_objects_v2(Bucket=bucket, Prefix=base_prefix)
+
+    candidates = [
+        obj["Key"] for obj in resp.get("Contents", []) 
+        if obj["Key"].endswith(".metadata.json")
+    ]
+    candidates.sort(reverse=True)
+
+    if not candidates:
+        print("[FATAL] Zero metadata JSON files located in base directory.")
+        sys.exit(1)
+
+    latest_key = candidates[0]
+    reconstructed_s3_uri = f"s3://{bucket}/{latest_key}"
+    print(f"[+] Discovered latest candidate pointer: {reconstructed_s3_uri}")
+
+    # Validate that the candidate metadata file has valid Iceberg syntax
+    obj = s3.get_object(Bucket=bucket, Key=latest_key)
+    parsed_json = json.loads(obj["Body"].read().decode("utf-8"))
+    snapshot_id = parsed_json.get("current-snapshot-id")
+    schema_id = parsed_json.get("current-schema-id")
+    print(f"[+] Verified valid Iceberg root. Current Snapshot ID: {snapshot_id}")
+
+    # 3. Patch Nessie with the reconstructed pointer
+    print("[*] Submitting commit to update Nessie pointer...")
+    branch_ref = requests.get(f"{NESSIE_URI}/trees/{BRANCH}").json()
+    current_branch_hash = branch_ref["reference"]["hash"]
+
+    patch_payload = {
+        "commitMeta": {
+            "message": f"Disaster Recovery: Pointer sync
+</code></pre>
+</body>
+</html>

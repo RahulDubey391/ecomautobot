@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Project Nessie & Iceberg Git-for-Data Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Enterprise Write-Audit-Publish (WAP) &amp; CI/CD Pipelines</h1>
+<h2>1. Executive Architectural Blueprint</h2>
+<p>The Write-Audit-Publish (WAP) pattern guarantees that data consumers never query unverified, malformed, or partially committed data. By decoupling the physical data ingestion process from the production catalog state, organizations eliminate the window of vulnerability inherent in traditional table-level locking or append-then-fix paradigms.</p>
+<p>Integrating Project Nessie with Apache Iceberg unlocks catalog-level WAP. Unlike table-level WAP implementations—which rely on Iceberg snapshot tagging, branch staging tables, or custom table properties—catalog-level WAP isolates multi-table transactions across an entire namespace or data product. This architecture provides total isolation: downstream consumers on the <code>main</code> branch observe only audited commits, while pipelines write to dedicated ephemeral feature branches.</p>
+<pre><code>                      INCOMING BATCH / STREAMING DATA
+                                     │
+                                     ▼
+                      ┌──────────────────────────────┐
+                      │    Trigger CI/CD Pipeline    │
+                      │   (Airflow / GitHub Actions) │
+                      └──────────────┬───────────────┘
+                                     │
+                     Create Ephemeral Branch from `main`
+                       (e.g., `etl/orders_20250330`)
+                                     │
+                                     ▼
+         ┌────────────────────────────────────────────────────────┐
+         │ WRITE PHASE: Isolated Branch Execution                 │
+         │ - Spark / Flink writes Iceberg data files to S3/GCS/ABS│
+         │ - Nessie isolates metadata commits to the branch       │
+         │ - Production (`main`) is untouched and unblocked       │
+         └───────────────────────────┬────────────────────────────┘
+                                     │
+                                     ▼
+         ┌────────────────────────────────────────────────────────┐
+         │ AUDIT PHASE: Verification Engine Execution             │
+         │ - Point Great Expectations / Soda directly to branch   │
+         │ - Schema evolution checks, volume drift, nullability   │
+         │ - Semantic business rule and referential integrity     │
+         └───────────────────────────┬────────────────────────────┘
+                                     │
+                      ┌──────────────┴──────────────┐
+                 Audit Passed?                 Audit Failed?
+                      │                             │
+                     YES                            NO
+                      │                             │
+                      ▼                             ▼
+       ┌──────────────────────────────┐ ┌──────────────────────────────┐
+       │ PUBLISH PHASE                │ │ ROLLBACK / QUARANTINE        │
+       │ - Atomic Fast-Forward Merge  │ │ - Post Failure Telemetry     │
+       │ - Zero-Copy Metadata Pointer │ │ - Drop Ephemeral Branch      │
+       │ - Downstream SLA preserved   │ │ - Trigger Alert via PagerDuty│
+       │ - Drop Ephemeral Branch      │ │ - Production Zero-Impact     │
+       └──────────────────────────────┘ └──────────────────────────────┘
+</code></pre>
+<h3>The Nessie Catalog-Level Advantage vs. Table-Level Tagging</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Capability</th>
+<th style="text-align: left;">Iceberg Native Table-Level Branching</th>
+<th style="text-align: left;">Nessie Catalog-Level Git-for-Data</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Multi-Table Consistency</strong></td>
+<td style="text-align: left;">Impossible. Audits must pass and commit independently per table, exposing cross-table referential integrity gaps.</td>
+<td style="text-align: left;">Native. A single branch can span hundreds of tables. The publish step is an atomic merge of all modified tables at once.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Engine Decoupling</strong></td>
+<td style="text-align: left;">Engines must natively support Iceberg WAP configurations (<code>spark.wap.branch</code>).</td>
+<td style="text-align: left;">Any engine compatible with Iceberg REST/Nessie catalogs can write to an isolated branch with standard SQL.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Rollback Complexity</strong></td>
+<td style="text-align: left;">Requires manual snapshot rollbacks on individual tables (<code>CALL system.rollback_to_snapshot(...)</code>).</td>
+<td style="text-align: left;">Atomic git-like command: re-point branch reference or revert the specific merge hash. Zero compute/storage overhead.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Blast Radius</strong></td>
+<td style="text-align: left;">Medium to High. Schema collisions or partial pipeline failures require multi-step manual remediation.</td>
+<td style="text-align: left;">Zero. Failed writes are fully contained within an ephemeral branch; dropping the branch eliminates all downstream impact.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Infrastructure Setup: Nessie, Iceberg, and Spark Engine</h2>
+<p>The following Spark configuration establishes a production-grade connection to Project Nessie using the REST catalog standard. This configuration enforces branch-aware isolation, optimal I/O throughput on S3-compatible storage, and strict commit-conflict policies.</p>
+<h3>Production Spark Configuration Template (<code>spark-defaults.conf</code>)</h3>
+<pre><code class="language-properties"># Spark SQL Extensions for Apache Iceberg and Nessie
+spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions,org.projectnessie.spark.extensions.NessieSparkSessionExtensions
+
+# Catalog Configuration: Primary Nessie REST Catalog
+spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.nessie.catalog-impl=org.apache.iceberg.nessie.NessieCatalog
+spark.sql.catalog.nessie.uri=http://nessie.internal.net:19120/api/v2
+spark.sql.catalog.nessie.ref=main
+spark.sql.catalog.nessie.warehouse=s3a://production-lakehouse-warehouse/iceberg/
+spark.sql.catalog.nessie.auth.type=BEARER
+spark.sql.catalog.nessie.auth.token=prod-secure-token-87f98d79a2b6e14c
+
+# Object Storage Configuration (AWS S3 via S3A)
+spark.sql.catalog.nessie.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+spark.hadoop.fs.s3a.endpoint=s3.us-east-1.amazonaws.com
+spark.hadoop.fs.s3a.aws.credentials.provider=com.amazonaws.auth.DefaultAWSCredentialsProviderChain
+spark.hadoop.fs.s3a.fast.upload=true
+spark.hadoop.fs.s3a.fast.upload.buffer=bytebuffer
+spark.hadoop.fs.s3a.connection.maximum=200
+
+# Write Safety and Performance Defaults
+spark.sql.catalog.nessie.cache-enabled=false
+spark.sql.defaultCatalog=nessie
+spark.sql.iceberg.check-nullability=true
+spark.sql.iceberg.planning.preserve-data-grouping=true
+spark.sql.sources.commitProtocolClass=org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
+</code></pre>
+<hr />
+<h2>3. The WRITE Phase: Automated Ephemeral Ingestion</h2>
+<p>The Write phase dynamically provisions an ephemeral Git branch using the Nessie REST API, directs write traffic exclusively to that branch, and leaves <code>main</code> untouched.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+module_3_write_runner.py
+Production-grade orchestration script managing the isolated WRITE phase of WAP.
+&quot;&quot;&quot;
+
+import sys
+import uuid
+from datetime import datetime
+import requests
+from pynessie import init
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, current_timestamp, sha2, concat_ws
+
+NESSIE_URI = &quot;http://nessie.internal.net:19120/api/v2&quot;
+NESSIE_TOKEN = &quot;prod-secure-token-87f98d79a2b6e14c&quot;
+BASE_BRANCH = &quot;main&quot;
+RUN_ID = datetime.utcnow().strftime(&quot;%Y%m%d_%H%M%S&quot;) + &quot;_&quot; + str(uuid.uuid4())[:8]
+FEATURE_BRANCH = f&quot;etl_orders_wap_{RUN_ID}&quot;
+
+def get_nessie_client():
+    headers = {
+        &quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;,
+        &quot;Content-Type&quot;: &quot;application/json&quot;
+    }
+    return requests.Session(), headers
+
+def create_ephemeral_branch(branch_name: str, base_ref: str) -&gt; str:
+    &quot;&quot;&quot;Creates a Nessie branch pointing to the current HEAD of base_ref.&quot;&quot;&quot;
+    client, headers = get_nessie_client()
+
+    # 1. Fetch current commit hash of the base branch
+    res = client.get(f&quot;{NESSIE_URI}/trees/{base_ref}&quot;, headers=headers)
+    if res.status_code != 200:
+        raise RuntimeError(f&quot;Failed to resolve base reference {base_ref}: {res.text}&quot;)
+
+    base_hash = res.json()[&quot;reference&quot;][&quot;hash&quot;]
+
+    # 2. Create the ephemeral branch
+    payload = {
+        &quot;name&quot;: branch_name,
+        &quot;type&quot;: &quot;BRANCH&quot;,
+        &quot;hash&quot;: base_hash
+    }
+    create_res = client.post(f&quot;{NESSIE_URI}/trees&quot;, json=payload, headers=headers)
+    if create_res.status_code not in (200, 201):
+        raise RuntimeError(f&quot;Branch creation failed: {create_res.text}&quot;)
+
+    print(f&quot;[NESSIE] Created branch '{branch_name}' off '{base_ref}' at hash {base_hash}&quot;)
+    return base_hash
+
+def execute_spark_write(target_branch: str):
+    &quot;&quot;&quot;Executes the Spark ingestion directly against the isolated branch.&quot;&quot;&quot;
+    spark = SparkSession.builder \
+        .appName(f&quot;WAP_Write_{target_branch}&quot;) \
+        .config(f&quot;spark.sql.catalog.nessie.ref&quot;, target_branch) \
+        .getOrCreate()
+
+    try:
+        # Define isolated target path via the session catalog
+        print(f&quot;[SPARK] Executing writes targeting branch: {target_branch}&quot;)
+
+        # Raw staging DataFrame generation (Simulating real-world batch landing)
+        raw_source_df = spark.read.json(&quot;s3a://production-lakehouse-landing/raw/orders/&quot;)
+
+        # Transform, clean, enrich
+        processed_df = raw_source_df \
+            .filter(col(&quot;order_id&quot;).isNotNull()) \
+            .withColumn(&quot;order_status&quot;, col(&quot;order_status&quot;).cast(&quot;string&quot;)) \
+            .withColumn(&quot;total_amount&quot;, col(&quot;total_amount&quot;).cast(&quot;double&quot;)) \
+            .withColumn(&quot;ingestion_timestamp&quot;, current_timestamp()) \
+            .withColumn(&quot;row_hash&quot;, sha2(concat_ws(&quot;||&quot;, col(&quot;order_id&quot;), col(&quot;customer_id&quot;)), 256))
+
+        # Merge/Insert directly into the isolated table reference
+        # Note: 'nessie.finance.orders' resolves to target_branch via spark.sql.catalog.nessie.ref
+        processed_df.writeTo(&quot;nessie.finance.orders&quot;) \
+            .append()
+
+        print(&quot;[SPARK] Ingestion into isolated feature branch completed successfully.&quot;)
+
+    finally:
+        spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    try:
+        branch_head = create_ephemeral_branch(FEATURE_BRANCH, BASE_BRANCH)
+        execute_spark_write(FEATURE_BRANCH)
+        # Pass the created branch name to stdout/downstream CI/CD stages
+        with open(&quot;/tmp/wap_branch_context.txt&quot;, &quot;w&quot;) as f:
+            f.write(f&quot;WAP_ACTIVE_BRANCH={FEATURE_BRANCH}\nWAP_BASE_HASH={branch_head}\n&quot;)
+    except Exception as e:
+        print(f&quot;[FATAL WRITE PHASE ERROR] Pipeline failed: {str(e)}&quot;, file=sys.stderr)
+        sys.exit(1)
+</code></pre>
+<hr />
+<h2>4. The AUDIT Phase: Automated Branch Quality Gates</h2>
+<p>Auditing data in an isolated branch provides deterministic guarantees before end-users or downstream dashboards are impacted. We integrate Great Expectations directly against the Nessie branch using dynamic PySpark context binding.</p>
+<pre><code>       ┌────────────────────────────────────────────────────────┐
+       │                AUDIT VERIFICATION GATES                │
+       └───────────────────────────┬────────────────────────────┘
+                                   │
+      ┌────────────────────────────┼───────────────────────────┐
+      │                            │                           │
+      ▼                            ▼                           ▼
+┌──────────────┐             ┌──────────────┐            ┌──────────────┐
+│ Schema Drift │             │ Nullability  │            │ Referential  │
+│  Validation  │             │  &amp; Ranges    │            │  Integrity   │
+└──────────────┘             └──────────────┘            └──────────────┘
+      │                            │                           │
+      └────────────────────────────┼───────────────────────────┘
+                                   │
+                                   ▼
+                      ┌───────────────────────────┐
+                      │ PASS: Proceed to Publish  │
+                      │ FAIL: Terminate &amp; Rollback│
+                      └───────────────────────────┘
+</code></pre>
+<h3>Complete Audit Runner Implementation (<code>module_3_audit_runner.py</code>)</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+module_3_audit_runner.py
+Audit Gate using Great Expectations on top of isolated Nessie branches.
+&quot;&quot;&quot;
+
+import sys
+import os
+import great_expectations as gx
+from great_expectations.core.batch import RuntimeBatchRequest
+from great_expectations.checkpoint import SimpleCheckpoint
+from pyspark.sql import SparkSession
+
+def run_branch_audit(target_branch: str) -&gt; bool:
+    print(f&quot;[AUDIT] Starting quality gates on Nessie branch: {target_branch}&quot;)
+
+    # Initialize Spark pointing to the target branch explicitly
+    spark = SparkSession.builder \
+        .appName(f&quot;WAP_Audit_{target_branch}&quot;) \
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, target_branch) \
+        .getOrCreate()
+
+    try:
+        # Extract target data directly from the branch
+        df = spark.table(&quot;nessie.finance.orders&quot;)
+
+        # Construct Great Expectations Execution Context
+        context = gx.get_context()
+
+        datasource_config = {
+            &quot;name&quot;: &quot;nessie_branch_datasource&quot;,
+            &quot;class_name&quot;: &quot;Datasource&quot;,
+            &quot;execution_engine&quot;: {
+                &quot;class_name&quot;: &quot;SparkDFExecutionEngine&quot;,
+            },
+            &quot;data_connectors&quot;: {
+                &quot;runtime_connector&quot;: {
+                    &quot;class_name&quot;: &quot;RuntimeDataConnector&quot;,
+                    &quot;batch_identifiers&quot;: [&quot;run_id&quot;, &quot;branch_name&quot;],
+                }
+            },
+        }
+
+        context.add_datasource(**datasource_config)
+
+        # Define Strict Production Expectation Suite
+        suite_name = &quot;finance_orders_wap_suite&quot;
+        context.create_expectation_suite(suite_name, overwrite_existing=True)
+
+        batch_request = RuntimeBatchRequest(
+            datasource_name=&quot;nessie_branch_datasource&quot;,
+            data_connector_name=&quot;runtime_connector&quot;,
+            data_asset_name=&quot;finance_orders&quot;,
+            runtime_parameters={&quot;batch_data&quot;: df},
+            batch_identifiers={&quot;run_id&quot;: os.getenv(&quot;RUN_ID&quot;, &quot;default_run&quot;), &quot;branch_name&quot;: target_branch},
+        )
+
+        validator = context.get_validator(
+            batch_request=batch_request,
+            expectation_suite_name=suite_name,
+        )
+
+        # 1. Structural &amp; Schema Integrity
+        validator.expect_table_columns_to_match_ordered_list(
+            ordered_list=[&quot;order_id&quot;, &quot;customer_id&quot;, &quot;order_status&quot;, &quot;total_amount&quot;, &quot;ingestion_timestamp&quot;, &quot;row_hash&quot;]
+        )
+
+        # 2. Completeness / Missing Values
+        validator.expect_column_values_to_not_be_null(column=&quot;order_id&quot;)
+        validator.expect_column_values_to_not_be_null(column=&quot;customer_id&quot;)
+        validator.expect_column_values_to_not_be_null(column=&quot;total_amount&quot;)
+
+        # 3. Uniqueness
+        validator.expect_column_values_to_be_unique(column=&quot;order_id&quot;)
+
+        # 4. Range Validation &amp; Anomaly Checks
+        validator.expect_column_values_to_be_between(
+            column=&quot;total_amount&quot;,
+            min_value=0.01,
+            max_value=1000000.00,
+            allow_cross_type_comparisons=False
+        )
+
+        # 5. Set Membership
+        validator.expect_column_values_to_be_in_set(
+            column=&quot;order_status&quot;,
+            value_set=[&quot;PENDING&quot;, &quot;PROCESSING&quot;, &quot;SHIPPED&quot;, &quot;DELIVERED&quot;, &quot;CANCELLED&quot;]
+        )
+
+        validator.save_expectation_suite(discard_failed_expectations=False)
+
+        # Execute Checkpoint Execution
+        checkpoint = SimpleCheckpoint(
+            name=&quot;wap_branch_checkpoint&quot;,
+            data_context=context,
+            validator=validator
+        )
+
+        checkpoint_result = checkpoint.run()
+        success = checkpoint_result.is_success
+
+        print(f&quot;[AUDIT] Validation result for branch {target_branch}: Success = {success}&quot;)
+        return success
+
+    finally:
+        spark.stop()
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 2:
+        print(&quot;Usage: python module_3_audit_runner.py &lt;target_branch&gt;&quot;)
+        sys.exit(1)
+
+    target_branch_param = sys.argv[1]
+    is_valid = run_branch_audit(target_branch_param)
+
+    if not is_valid:
+        print(f&quot;[AUDIT GATE FAILED] Data quality audit failed on branch {target_branch_param}. Aborting publish.&quot;)
+        sys.exit(2)
+
+    print(&quot;[AUDIT GATE PASSED] Proceeding to PUBLISH phase.&quot;)
+    sys.exit(0)
+</code></pre>
+<hr />
+<h2>5. The PUBLISH Phase: Atomic Fast-Forward Merges</h2>
+<p>When the audit passes, the ephemeral branch must be integrated into <code>main</code>. The publish operation is performed as a fast-forward merge at the metadata level within Nessie. This is a zero-copy metadata update that completes in milliseconds, regardless of whether 100 megabytes or 100 terabytes of data were written during the ingestion stage.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+module_3_publish_manager.py
+Zero-downtime, zero-copy metadata publisher using Nessie REST API.
+&quot;&quot;&quot;
+
+import sys
+import requests
+
+NESSIE_URI = &quot;http://nessie.internal.net:19120/api/v2&quot;
+NESSIE_TOKEN = &quot;prod-secure-token-87f98d79a2b6e14c&quot;
+
+def get_headers():
+    return {
+        &quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;,
+        &quot;Content-Type&quot;: &quot;application/json&quot;
+    }
+
+def publish_branch(branch_name: str, target_branch: str = &quot;main&quot;):
+    headers = get_headers()
+
+    # 1. Fetch source branch reference details
+    src_res = requests.get(f&quot;{NESSIE_URI}/trees/{branch_name}&quot;, headers=headers)
+    if src_res.status_code != 200:
+        raise RuntimeError(f&quot;Source branch {branch_name} not found: {src_res.text}&quot;)
+    source_hash = src_res.json()[&quot;reference&quot;][&quot;hash&quot;]
+
+    # 2. Fetch target branch reference details
+    target_res = requests.get(f&quot;{NESSIE_URI}/trees/{target_branch}&quot;, headers=headers)
+    if target_res.status_code != 200:
+        raise RuntimeError(f&quot;Target branch {target_branch} not found: {target_res.text}&quot;)
+    target_hash = target_res.json()[&quot;reference&quot;][&quot;hash&quot;]
+
+    # 3. Perform the merge operation
+    print(f&quot;[NESSIE] Merging {branch_name} ({source_hash}) into {target_branch} ({target_hash})...&quot;)
+    merge_payload = {
+        &quot;fromRefName&quot;: branch_name,
+        &quot;fromHash&quot;: source_hash
+    }
+
+    # The Nessie v2 API merge executes an atomic fast-forward operation
+    merge_res = requests.post(
+        f&quot;{NESSIE_URI}/trees/{target_branch}/history/merge?expectedHash={target_hash}&quot;,
+        json=merge_payload,
+        headers=headers
+    )
+
+    if merge_res.status_code == 409:
+        raise RuntimeError(f&quot;[CONCURRENCY ERROR] Fast-forward merge conflict on '{target_branch}'. Upstream commits intervened.&quot;)
+    elif merge_res.status_code not in (200, 204):
+        raise RuntimeError(f&quot;[MERGE FAILED] Status {merge_res.status_code}: {merge_res.text}&quot;)
+
+    print(f&quot;[NESSIE] Successfully published data from '{branch_name}' to '{target_branch}'.&quot;)
+
+    # 4. Cleanup the ephemeral branch
+    cleanup_branch(branch_name, source_hash)
+
+def cleanup_branch(branch_name: str, branch_hash: str):
+    headers = get_headers()
+    del_res = requests.delete(
+        f&quot;{NESSIE_URI}/trees/{branch_name}?expectedHash={branch_hash}&quot;,
+        headers=headers
+    )
+    if del_res.status_code in (200, 204):
+        print(f&quot;[NESSIE] Successfully dropped ephemeral branch '{branch_name}'.&quot;)
+    else:
+        print(f&quot;[WARNING] Failed to drop ephemeral branch '{branch_name}': {del_res.text}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 2:
+        print(&quot;Usage: python module_3_publish_manager.py &lt;source_branch&gt;&quot;)
+        sys.exit(1)
+
+    active_branch = sys.argv[1]
+    try:
+        publish_branch(active_branch)
+    except Exception as e:
+        print(f&quot;[PUBLISH CRITICAL FAILURE] {str(e)}&quot;, file=sys.stderr)
+        sys.exit(1)
+</code></pre>
+<hr />
+<h2>6. Instant Rollback &amp; Blast Radius Mitigation</h2>
+<p>Even with rigorous audit gates, bad data (such as upstream logic errors or corrupt dimensional feeds) can make it to <code>main</code>. Nessie allows for instantaneous rollbacks by adjusting the branch pointer directly back to the known good commit hash preceding the merge.</p>
+<pre><code>       TIME-BASED LINEAGE:
+
+       C1 (Good) ───────► C2 (Good) ───────► C3 (Bad Merge)
+                           ▲
+                           │
+       INSTANT ROLLBACK:   │
+       Pointer reassigned  │
+       to C2 via REST ─────┘
+</code></pre>
+<h3>Complete Incident Rollback Runbook</h3>
+<h4>Rollback Execution Script (<code>rollback_incident.py</code>)</h4>
+<pre><code class="language-python">&quot;&quot;&quot;
+rollback_incident.py
+Reverts the target production branch to a known-safe commit hash instantly.
+&quot;&quot;&quot;
+
+import sys
+import requests
+
+NESSIE_URI = &quot;http://nessie.internal.net:19120/api/v2&quot;
+NESSIE_TOKEN = &quot;prod-secure-token-87f98d79a2b6e14c&quot;
+
+def execute_rollback(target_branch: str, target_safe_hash: str):
+    headers = {
+        &quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;,
+        &quot;Content-Type&quot;: &quot;application/json&quot;
+    }
+
+    # Fetch current state to satisfy conditional assignment
+    res = requests.get(f&quot;{NESSIE_URI}/trees/{target_branch}&quot;, headers=headers)
+    if res.status_code != 200:
+        raise RuntimeError(f&quot;Branch resolution error: {res.text}&quot;)
+
+    current_hash = res.json()[&quot;reference&quot;][&quot;hash&quot;]
+    print(f&quot;[ALERT] Current HEAD of {target_branch}: {current_hash}&quot;)
+    print(f&quot;[ALERT] Target Rollback Safe Point: {target_safe_hash}&quot;)
+
+    # Force assign the branch back to target_safe_hash
+    assign_payload = {
+        &quot;name&quot;: target_branch,
+        &quot;type&quot;: &quot;BRANCH&quot;,
+        &quot;hash&quot;: target_safe_hash
+    }
+
+    assign_res = requests.put(
+        f&quot;{NESSIE_URI}/trees/{target_branch}?expectedHash={current_hash}&quot;,
+        json=assign_payload,
+        headers=headers
+    )
+
+    if assign_res.status_code not in (200, 204):
+        raise RuntimeError(f&quot;Rollback execution failed: {assign_res.text}&quot;)
+
+    print(f&quot;[SUCCESS] Branch '{target_branch}' successfully rolled back to {target_safe_hash}. Zero downtime incurred.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) != 3:
+        print(&quot;Usage: python rollback_incident.py &lt;branch_name&gt; &lt;safe_commit_hash&gt;&quot;)
+        sys.exit(1)
+
+    branch = sys.argv[1]
+    safe_hash = sys.argv[2]
+    execute_rollback(branch, safe_hash)
+</code></pre>
+<h4>Garbage Collection Safety After Rollback</h4>
+<p>Reverting a Nessie branch reference preserves the unreferenced snapshots in underlying object storage until manual or scheduled cleanup runs. Do <strong>not</strong> execute aggressive Iceberg orphan file removal or <code>expire_snapshots</code> immediately following a rollback incident. </p>
+<p>Wait until a post-mortem is complete, which allows internal teams to reconstruct the branch at the problematic hash for isolated root-cause forensics:</p>
+<pre><code class="language-bash"># Debug the incident branch without risking production
+curl -X POST &quot;http://nessie.internal.net:19120/api/v2/trees&quot; \
+  -H &quot;Authorization: Bearer prod-secure-token-87f98d79a2b6e14c&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;name&quot;: &quot;forensics_debug_incident_hash&quot;,
+    &quot;type&quot;: &quot;BRANCH&quot;,
+    &quot;hash&quot;: &quot;C3_PROBLEMATIC_HASH_HERE&quot;
+  }'
+</code></pre>
+<hr />
+<h2>7. Production Orchestration Pipelines</h2>
+<h3>GitHub Actions CI/CD Lakehouse Pipeline</h3>
+<p>Save this workflow to <code>.github/workflows/lakehouse_wap.yml</code>:</p>
+<pre><code class="language-yaml">name: Lakehouse WAP Production Gate
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *' # Daily at 02:00 UTC
+
+env:
+  NESSIE_URI: &quot;http://nessie.internal.net:19120/api/v2&quot;
+  NESSIE_TOKEN: ${{ secrets.NESSIE_PROD_TOKEN }}
+  BASE_BRANCH: &quot;main&quot;
+
+jobs:
+  run-wap-pipeline:
+    runs-on: [self-hosted, linux, compute-optimized]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pyspark==3.5.0 great-expectations==0.18.8 requests==2.31.0
+
+      - name: Write Phase (Isolated Branch)
+        id: write_phase
+        run: |
+          python module_3_write_runner.py
+          cat /tmp/wap_branch_context.txt &gt;&gt; $GITHUB_ENV
+
+      - name: Audit Phase (Quality Gate)
+        id: audit_phase
+        run: |
+          echo &quot;Auditing isolated branch: ${{ env.WAP_ACTIVE_BRANCH }}&quot;
+          python module_3_audit_runner.py ${{ env.WAP_ACTIVE_BRANCH }}
+
+      - name: Publish Phase (Atomic Fast-Forward Merge)
+        id: publish_phase
+        if: success()
+        run: |
+          echo &quot;Audit Passed. Publishing branch ${{ env.WAP_ACTIVE_BRANCH }} to ${{ env.BASE_BRANCH }}&quot;
+          python module_3_publish_manager.py ${{ env.WAP_ACTIVE_BRANCH }}
+
+      - name: Quarantine &amp; Rollback on Failure
+        if: failure()
+        run: |
+          echo &quot;Pipeline Failed! Initiating quarantine on branch: ${{ env.WAP_ACTIVE_BRANCH }}&quot;
+          # Call branch cleanup to quarantine or drop the failed execution state
+          curl -s -X DELETE &quot;${{ env.NESSIE_URI }}/trees/${{ env.WAP_ACTIVE_BRANCH }}&quot; \
+            -H &quot;Authorization: Bearer ${{ env.NESSIE_TOKEN }}&quot; || true
+          echo &quot;Blast radius contained. Production ('main') remains intact.&quot;
+</code></pre>
+<h3>Enterprise Apache Airflow DAG (<code>lakehouse_wap_dag.py</code>)</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+lakehouse_wap_dag.py
+End-to-end Airflow implementation of WAP pipeline isolating writes on Nessie.
+&quot;&quot;&quot;
+
+from datetime import datetime, timedelta
+import uuid
+import requests
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.operators.empty import EmptyOperator
+
+NESSIE_URI = &quot;http://nessie.internal.net:19120/api/v2&quot;
+NESSIE_TOKEN = &quot;prod-secure-token-87f98d79a2b6e14c&quot;
+BASE_BRANCH = &quot;main&quot;
+
+default_args = {
+    &quot;owner&quot;: &quot;data-platform&quot;,
+    &quot;depends_on_past&quot;: False,
+    &quot;email_on_failure&quot;: True,
+    &quot;email&quot;: [&quot;data-ops@company.net&quot;],
+    &quot;retries&quot;: 1,
+    &quot;retry_delay&quot;: timedelta(minutes=5),
+}
+
+def create_branch_callable(**context):
+    run_id = f&quot;airflow_wap_{context['ds_nodash']}_{str(uuid.uuid4())[:6]}&quot;
+    headers = {&quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;, &quot;Content-Type&quot;: &quot;application/json&quot;}
+
+    # Get main branch hash
+    res = requests.get(f&quot;{NESSIE_URI}/trees/{BASE_BRANCH}&quot;, headers=headers)
+    res.raise_for_status()
+    base_hash = res.json()[&quot;reference&quot;][&quot;hash&quot;]
+
+    # Create Ephemeral Branch
+    create_payload = {&quot;name&quot;: run_id, &quot;type&quot;: &quot;BRANCH&quot;, &quot;hash&quot;: base_hash}
+    create_res = requests.post(f&quot;{NESSIE_URI}/trees&quot;, json=create_payload, headers=headers)
+    create_res.raise_for_status()
+
+    context[&quot;ti&quot;].xcom_push(key=&quot;ephemeral_branch&quot;, value=run_id)
+    context[&quot;ti&quot;].xcom_push(key=&quot;base_hash&quot;, value=base_hash)
+
+def execute_spark_write_callable(**context):
+    branch = context[&quot;ti&quot;].xcom_pull(key=&quot;ephemeral_branch&quot;, task_ids=&quot;create_ephemeral_branch&quot;)
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder \
+        .appName(f&quot;Airflow_WAP_Write_{branch}&quot;) \
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, branch) \
+        .getOrCreate()
+
+    df = spark.table(&quot;nessie.staging.inbound_records&quot;)
+    df.writeTo(&quot;nessie.finance.orders&quot;).append()
+    spark.stop()
+
+def run_audits_callable(**context):
+    branch = context[&quot;ti&quot;].xcom_pull(key=&quot;ephemeral_branch&quot;, task_ids=&quot;create_ephemeral_branch&quot;)
+    import great_expectations as gx
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder \
+        .appName(f&quot;Airflow_WAP_Audit_{branch}&quot;) \
+        .config(&quot;spark.sql.catalog.nessie.ref&quot;, branch) \
+        .getOrCreate()
+
+    df = spark.table(&quot;nessie.finance.orders&quot;)
+    cnt = df.count()
+    spark.stop()
+
+    if cnt == 0:
+        raise ValueError(&quot;Audit check failed: Table row count is 0 on branch&quot;)
+
+def merge_publish_callable(**context):
+    branch = context[&quot;ti&quot;].xcom_pull(key=&quot;ephemeral_branch&quot;, task_ids=&quot;create_ephemeral_branch&quot;)
+    headers = {&quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;, &quot;Content-Type&quot;: &quot;application/json&quot;}
+
+    src_res = requests.get(f&quot;{NESSIE_URI}/trees/{branch}&quot;, headers=headers).json()
+    src_hash = src_res[&quot;reference&quot;][&quot;hash&quot;]
+
+    target_res = requests.get(f&quot;{NESSIE_URI}/trees/{BASE_BRANCH}&quot;, headers=headers).json()
+    target_hash = target_res[&quot;reference&quot;][&quot;hash&quot;]
+
+    merge_payload = {&quot;fromRefName&quot;: branch, &quot;fromHash&quot;: src_hash}
+    merge_res = requests.post(
+        f&quot;{NESSIE_URI}/trees/{BASE_BRANCH}/history/merge?expectedHash={target_hash}&quot;,
+        json=merge_payload,
+        headers=headers
+    )
+    merge_res.raise_for_status()
+
+def cleanup_branch_callable(**context):
+    branch = context[&quot;ti&quot;].xcom_pull(key=&quot;ephemeral_branch&quot;, task_ids=&quot;create_ephemeral_branch&quot;)
+    headers = {&quot;Authorization&quot;: f&quot;Bearer {NESSIE_TOKEN}&quot;}
+    requests.delete(f&quot;{NESSIE_URI}/trees/{branch}&quot;, headers=headers)
+
+with DAG(
+    dag_id=&quot;lakehouse_enterprise_wap_pipeline&quot;,
+    default_args=default_args,
+    start_date=datetime(2025, 1, 1),
+    schedule_interval=&quot;@hourly&quot;,
+    catchup=False,
+    max_active_runs=1
+) as dag:
+
+    start = EmptyOperator(task_id=&quot;start&quot;)
+
+    create_branch = PythonOperator(
+        task_id=&quot;create_ephemeral_branch&quot;,
+        python_callable=create_branch_callable,
+        provide_context=True
+    )
+
+    write_data = PythonOperator(
+        task_id=&quot;write_to_branch&quot;,
+        python_callable=execute_spark_write_callable,
+        provide_context=True
+    )
+
+    audit_data = PythonOperator(
+        task_id=&quot;audit_isolated_branch&quot;,
+        python_callable=run_audits_callable,
+        provide_context=True
+    )
+
+    publish_data = PythonOperator(
+        task_id=&quot;publish_fast_forward_merge&quot;,
+        python_callable=merge_publish_callable,
+        provide_context=True
+    )
+
+    cleanup_branch = PythonOperator(
+        task_id=&quot;cleanup_ephemeral_branch&quot;,
+        python_callable=cleanup_branch_callable,
+        provide_context=True,
+        trigger_rule=&quot;all_done&quot;
+    )
+
+    end = EmptyOperator(task_id=&quot;end&quot;)
+
+    start &gt;&gt; create_branch &gt;&gt; write_data &gt;&gt; audit_data &gt;&gt; publish_data &gt;&gt; cleanup_branch &gt;&gt; end
+</code></pre>
+<hr />
+<h2>8. Failure Modes, Troubleshooting, and Recovery</h2>
+<p>The following matrix enumerates failure profiles encountered when running enterprise WAP at scale, alongside programmatic resolutions:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Error Symptom / Log Output</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Remediation Procedure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>NessieConflictException: Conflicting commits on target reference</code></td>
+<td style="text-align: left;">An external pipeline or transaction committed to <code>main</code> while the audit phase was executing, invalidating the fast-forward operation.</td>
+<td style="text-align: left;"><strong>Do not blind overwrite.</strong> Rebase the ephemeral branch onto the new <code>main</code> HEAD: <code>POST /trees/{branch}/rebase</code>, re-trigger the automated audit test suite, and re-attempt the publish operation.</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
