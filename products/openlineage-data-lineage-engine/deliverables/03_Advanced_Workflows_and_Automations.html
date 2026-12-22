@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production OpenLineage & Automated Data Lineage Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: End-to-End Extraction Pipelines &amp; Breaking Change CI/CD</h1>
+<h2>1. Architectural Overview &amp; Blast-Radius Engine</h2>
+<p>Data engineering teams face severe operational risk when modifying upstream schemas in lakehouses and transformation layers. A single renamed column in an Apache Iceberg base table can silently break downstream dbt models, Airflow orchestration jobs, and executive BI dashboards. </p>
+<p>This module implements a closed-loop CI/CD validation system. It consumes OpenLineage events, builds a column-level directed acyclic graph (DAG) using NetworkX, computes the precise blast radius of schema modifications in pull requests, and emits cross-platform lineage traces bridging Apache Iceberg table snapshots directly to downstream BI endpoints.</p>
+<pre><code>+-----------------------------------------------------------------------------------+
+|                            PULL REQUEST WORKFLOW                                  |
+|                                                                                   |
+|  +--------------------+        +---------------------+        +----------------+  |
+|  | PR Schema Mutation | -----&gt; | Schema Diff Engine  | -----&gt; | Blast-Radius   |  |
+|  | (dbt/Iceberg DDL)  |        | (AST &amp; Type Check)  |        | Analysis       |  |
+|  +--------------------+        +---------------------+        +-------+--------+  |
++-----------------------------------------------------------------------|-----------+
+                                                                        |
+                                                                        v
++-----------------------------------------------------------------------+-----------+
+|                          LINEAGE RESOLUTION                                       |
+|                                                                                   |
+|  +--------------------+        +---------------------+        +----------------+  |
+|  | Marquez / OL API   | -----&gt; | NetworkX Graph Engine| -----&gt; | Markdown PR    |  |
+|  | Metadata Store     |        | (Column &amp; Table DAG)|        | Status Matrix  |  |
+|  +--------------------+        +---------------------+        +----------------+  |
++-----------------------------------------------------------------------------------+
+</code></pre>
+<hr />
+<h2>2. Column-Level Lineage Graph Engine (NetworkX)</h2>
+<p>The script below fetches lineage metadata from an OpenLineage-compliant backend (such as Marquez), builds an in-memory directed graph of datasets and column-level transformations, and calculates the transitive blast radius of any schema modification.</p>
+<p>Save this file as <code>lineage_engine/graph_builder.py</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+lineage_engine/graph_builder.py
+Column-level Lineage Graph Builder &amp; Impact Analysis Engine using NetworkX.
+&quot;&quot;&quot;
+
+from typing import Dict, List, Set, Tuple, Optional, Any
+import requests
+import networkx as nx
+from pydantic import BaseModel, Field
+
+
+class ColumnImpact(BaseModel):
+    dataset: str
+    column: str
+    depth: int
+    transformation_type: Optional[str] = None
+
+
+class BlastRadiusReport(BaseModel):
+    root_dataset: str
+    root_column: str
+    affected_datasets_count: int
+    affected_columns_count: int
+    impacted_bi_assets: List[str]
+    impact_paths: List[List[str]]
+    direct_downstream: List[ColumnImpact]
+    transitive_downstream: List[ColumnImpact]
+
+
+class LineageGraphEngine:
+    def __init__(self, marquez_base_url: str, namespace: str = &quot;default&quot;):
+        self.base_url = marquez_base_url.rstrip(&quot;/&quot;)
+        self.namespace = namespace
+        self.graph = nx.DiGraph()
+
+    def fetch_lineage_events(self, node_id: str, depth: int = 10) -&gt; Dict[str, Any]:
+        &quot;&quot;&quot;Fetch lineage graph payload from Marquez API.&quot;&quot;&quot;
+        url = f&quot;{self.base_url}/api/v1/lineage&quot;
+        params = {
+            &quot;nodeId&quot;: f&quot;dataset:{self.namespace}:{node_id}&quot;,
+            &quot;depth&quot;: depth
+        }
+        response = requests.get(url, params=params, timeout=10)
+        response.raise_for_status()
+        return response.json()
+
+    def build_graph(self, root_dataset: str, depth: int = 10) -&gt; None:
+        &quot;&quot;&quot;Parse OpenLineage graph API responses into a typed NetworkX DiGraph.&quot;&quot;&quot;
+        data = self.fetch_lineage_events(root_dataset, depth)
+        graph_nodes = data.get(&quot;graph&quot;, [])
+
+        for node in graph_nodes:
+            node_id = node.get(&quot;id&quot;)
+            node_type = node.get(&quot;type&quot;)
+            node_data = node.get(&quot;data&quot;, {})
+
+            # Add table/dataset node
+            self.graph.add_node(
+                node_id,
+                type=node_type,
+                name=node_data.get(&quot;name&quot;),
+                namespace=node_data.get(&quot;namespace&quot;),
+                facets=node_data.get(&quot;facets&quot;, {})
+            )
+
+            # Process columnLineage facet if present
+            facets = node_data.get(&quot;facets&quot;, {})
+            column_lineage = facets.get(&quot;columnLineage&quot;, {}).get(&quot;fields&quot;, {})
+
+            for target_col, col_meta in column_lineage.items():
+                target_col_node = f&quot;{node_id}#{target_col}&quot;
+                self.graph.add_node(
+                    target_col_node,
+                    type=&quot;COLUMN&quot;,
+                    column=target_col,
+                    dataset=node_id
+                )
+                # Link column to its parent dataset
+                self.graph.add_edge(node_id, target_col_node, relationship=&quot;CONTAINS&quot;)
+
+                # Map input column upstream dependencies
+                for input_field in col_meta.get(&quot;inputFields&quot;, []):
+                    source_dataset = f&quot;dataset:{input_field.get('namespace')}:{input_field.get('name')}&quot;
+                    source_col = input_field.get(&quot;field&quot;)
+                    source_col_node = f&quot;{source_dataset}#{source_col}&quot;
+
+                    self.graph.add_node(
+                        source_col_node,
+                        type=&quot;COLUMN&quot;,
+                        column=source_col,
+                        dataset=source_dataset
+                    )
+                    # Directed edge: Upstream Column -&gt; Downstream Column
+                    self.graph.add_edge(
+                        source_col_node,
+                        target_col_node,
+                        relationship=&quot;DERIVED_FROM&quot;,
+                        transformation=col_meta.get(&quot;transformationType&quot;, &quot;IDENTITY&quot;),
+                        description=col_meta.get(&quot;transformationDescription&quot;, &quot;&quot;)
+                    )
+
+            # Process Dataset level in/out edges
+            in_edges = node.get(&quot;inEdges&quot;, [])
+            for edge in in_edges:
+                origin_id = edge.get(&quot;origin&quot;)
+                destination_id = edge.get(&quot;destination&quot;)
+                self.graph.add_edge(origin_id, destination_id, relationship=&quot;FLOWS_TO&quot;)
+
+    def compute_column_blast_radius(self, dataset_name: str, column_name: str) -&gt; BlastRadiusReport:
+        &quot;&quot;&quot;Calculate every downstream column, model, and BI tool impacted by a column change.&quot;&quot;&quot;
+        root_node = f&quot;dataset:{self.namespace}:{dataset_name}#{column_name}&quot;
+
+        if not self.graph.has_node(root_node):
+            return BlastRadiusReport(
+                root_dataset=dataset_name,
+                root_column=column_name,
+                affected_datasets_count=0,
+                affected_columns_count=0,
+                impacted_bi_assets=[],
+                impact_paths=[],
+                direct_downstream=[],
+                transitive_downstream=[]
+            )
+
+        # Find all reachable downstream column nodes using DFS
+        descendants = nx.descendants(self.graph, root_node)
+
+        direct_downstream: List[ColumnImpact] = []
+        transitive_downstream: List[ColumnImpact] = []
+        impacted_bi_assets: Set[str] = set()
+        affected_datasets: Set[str] = set()
+        impact_paths: List[List[str]] = []
+
+        for desc in descendants:
+            node_data = self.graph.nodes[desc]
+            if node_data.get(&quot;type&quot;) == &quot;COLUMN&quot;:
+                ds_name = node_data.get(&quot;dataset&quot;, &quot;&quot;)
+                c_name = node_data.get(&quot;column&quot;, &quot;&quot;)
+                affected_datasets.add(ds_name)
+
+                # Check if dataset belongs to a BI namespace
+                if &quot;dashboard&quot; in ds_name or &quot;superset&quot; in ds_name or &quot;tableau&quot; in ds_name:
+                    impacted_bi_assets.add(ds_name)
+
+                # Calculate shortest path length for depth
+                try:
+                    path = nx.shortest_path(self.graph, source=root_node, target=desc)
+                    depth = (len(path) - 1) // 2  # Normalize based on derivation hops
+                    impact_paths.append(path)
+
+                    impact = ColumnImpact(
+                        dataset=ds_name,
+                        column=c_name,
+                        depth=max(1, depth),
+                        transformation_type=self.graph.edges[path[-2], path[-1]].get(&quot;transformation&quot;, &quot;UNKNOWN&quot;) if len(path) &gt;= 2 else None
+                    )
+
+                    if len(path) == 2:
+                        direct_downstream.append(impact)
+                    else:
+                        transitive_downstream.append(impact)
+                except nx.NetworkXNoPath:
+                    continue
+
+        return BlastRadiusReport(
+            root_dataset=dataset_name,
+            root_column=column_name,
+            affected_datasets_count=len(affected_datasets),
+            affected_columns_count=len(descendants),
+            impacted_bi_assets=sorted(list(impacted_bi_assets)),
+            impact_paths=impact_paths,
+            direct_downstream=direct_downstream,
+            transitive_downstream=transitive_downstream
+        )
+</code></pre>
+<hr />
+<h2>3. Pull-Request Schema Diff &amp; Breaking Change Validator</h2>
+<p>This validator inspects repository changes (dbt YAML schema definitions or Iceberg table definitions) against the live OpenLineage/Marquez catalog. It identifies breaking changes, queries the <code>LineageGraphEngine</code>, and outputs an impact matrix.</p>
+<p>Create <code>ci/schema_diff_validator.py</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+ci/schema_diff_validator.py
+Automated PR Schema Diff Engine and Blast-Radius Reporter.
+&quot;&quot;&quot;
+
+import sys
+import json
+import yaml
+from pathlib import Path
+from typing import Dict, List, Any
+import requests
+from pydantic import BaseModel
+from lineage_engine.graph_builder import LineageGraphEngine, BlastRadiusReport
+
+
+class ColumnSchema(BaseModel):
+    name: str
+    data_type: str
+    description: str = &quot;&quot;
+
+
+class BreakingChange(BaseModel):
+    dataset: str
+    column: str
+    change_type: str  # DROPPED, TYPE_CHANGED, NULLABILITY_CHANGED
+    old_value: str
+    new_value: str
+    blast_radius: BlastRadiusReport
+
+
+def load_dbt_yaml_schema(file_path: Path) -&gt; Dict[str, Dict[str, str]]:
+    &quot;&quot;&quot;Parse local dbt schema YAML file to extract column names and data types.&quot;&quot;&quot;
+    with open(file_path, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+        data = yaml.safe_load(f)
+
+    schemas = {}
+    for model in data.get(&quot;models&quot;, []):
+        model_name = model.get(&quot;name&quot;)
+        columns = {}
+        for col in model.get(&quot;columns&quot;, []):
+            columns[col.get(&quot;name&quot;).lower()] = col.get(&quot;data_type&quot;, &quot;UNKNOWN&quot;).lower()
+        schemas[model_name] = columns
+    return schemas
+
+
+def get_production_schema(marquez_url: str, namespace: str, dataset_name: str) -&gt; Dict[str, str]:
+    &quot;&quot;&quot;Retrieve existing deployed schema from Marquez dataset facet.&quot;&quot;&quot;
+    url = f&quot;{marquez_url.rstrip('/')}/api/v1/namespaces/{namespace}/datasets/{dataset_name}&quot;
+    resp = requests.get(url, timeout=10)
+    if resp.status_code == 404:
+        return {}
+    resp.raise_for_status()
+    payload = resp.json()
+
+    facets = payload.get(&quot;facets&quot;, {})
+    schema_fields = facets.get(&quot;schema&quot;, {}).get(&quot;fields&quot;, [])
+
+    return {field[&quot;name&quot;].lower(): field[&quot;type&quot;].lower() for field in schema_fields}
+
+
+def evaluate_schema_breaking_changes(
+    marquez_url: str,
+    namespace: str,
+    local_schemas: Dict[str, Dict[str, str]]
+) -&gt; List[BreakingChange]:
+    &quot;&quot;&quot;Compare local PR definitions against production and trace column blast radius.&quot;&quot;&quot;
+    engine = LineageGraphEngine(marquez_base_url=marquez_url, namespace=namespace)
+    breaking_changes: List[BreakingChange] = []
+
+    for model_name, new_cols in local_schemas.items():
+        prod_cols = get_production_schema(marquez_url, namespace, model_name)
+        if not prod_cols:
+            continue  # New table, non-breaking to existing downstream assets
+
+        # Initialize graph for this model context
+        engine.build_graph(model_name, depth=8)
+
+        # 1. Detect dropped columns
+        for col_name, col_type in prod_cols.items():
+            if col_name not in new_cols:
+                report = engine.compute_column_blast_radius(model_name, col_name)
+                breaking_changes.append(
+                    BreakingChange(
+                        dataset=model_name,
+                        column=col_name,
+                        change_type=&quot;DROPPED_COLUMN&quot;,
+                        old_value=col_type,
+                        new_value=&quot;None&quot;,
+                        blast_radius=report
+                    )
+                )
+
+        # 2. Detect type mutations
+        for col_name, new_type in new_cols.items():
+            if col_name in prod_cols:
+                old_type = prod_cols[col_name]
+                if old_type != &quot;unknown&quot; and new_type != &quot;unknown&quot; and old_type != new_type:
+                    # Incompatible cast check
+                    if not is_widening_cast(old_type, new_type):
+                        report = engine.compute_column_blast_radius(model_name, col_name)
+                        breaking_changes.append(
+                            BreakingChange(
+                                dataset=model_name,
+                                column=col_name,
+                                change_type=&quot;TYPE_MUTATION&quot;,
+                                old_value=old_type,
+                                new_value=new_type,
+                                blast_radius=report
+                            )
+                        )
+
+    return breaking_changes
+
+
+def is_widening_cast(old_t: str, new_t: str) -&gt; bool:
+    &quot;&quot;&quot;Evaluate if type mutation is safe (e.g., INT -&gt; BIGINT) or unsafe (e.g., BIGINT -&gt; INT).&quot;&quot;&quot;
+    widening_paths = {
+        &quot;int&quot;: [&quot;bigint&quot;, &quot;numeric&quot;, &quot;decimal&quot;],
+        &quot;integer&quot;: [&quot;bigint&quot;, &quot;numeric&quot;, &quot;decimal&quot;],
+        &quot;smallint&quot;: [&quot;int&quot;, &quot;integer&quot;, &quot;bigint&quot;],
+        &quot;float&quot;: [&quot;double&quot;],
+        &quot;varchar&quot;: [&quot;text&quot;, &quot;string&quot;],
+    }
+    return new_t in widening_paths.get(old_t, [])
+
+
+def generate_markdown_comment(breaking_changes: List[BreakingChange]) -&gt; str:
+    &quot;&quot;&quot;Generate Markdown report for GitHub Pull Request comments.&quot;&quot;&quot;
+    if not breaking_changes:
+        return &quot;###  Lineage CI Guard: No breaking schema changes detected.&quot;
+
+    md = []
+    md.append(&quot;## Lineage CI Guard: Breaking Schema Changes Detected&quot;)
+    md.append(&quot;The modifications in this Pull Request introduce breaking changes to downstream dependencies.\n&quot;)
+    md.append(&quot;| Dataset | Column | Change Type | Delta | Blast Radius (Datasets / Cols) | Downstream BI Endpoints |&quot;)
+    md.append(&quot;|:---|:---|:---|:---|:---|:---|&quot;)
+
+    critical_bi_impact = False
+
+    for bc in breaking_changes:
+        bi_alerts = &quot;, &quot;.join(f&quot;`{bi}`&quot; for bi in bc.blast_radius.impacted_bi_assets)
+        if not bi_alerts:
+            bi_alerts = &quot;_None detected_&quot;
+        else:
+            critical_bi_impact = True
+
+        delta = f&quot;`{bc.old_value}` -&gt; `{bc.new_value}`&quot;
+        stats = f&quot;{bc.blast_radius.affected_datasets_count} datasets / {bc.blast_radius.affected_columns_count} columns&quot;
+
+        md.append(f&quot;| `{bc.dataset}` | `{bc.column}` | **{bc.change_type}** | {delta} | {stats} | {bi_alerts} |&quot;)
+
+    md.append(&quot;\n### Detailed Impact Lineage Paths&quot;)
+    for bc in breaking_changes:
+        if bc.blast_radius.impact_paths:
+            md.append(f&quot;&lt;details&gt;&lt;summary&gt;Trace: &lt;code&gt;{bc.dataset}.{bc.column}&lt;/code&gt;&lt;/summary&gt;\n&quot;)
+            for path in bc.blast_radius.impact_paths[:5]:  # Limit output to 5 explicit paths
+                cleaned_path = &quot; -&gt; &quot;.join([p.split(&quot;:&quot;)[-1] for p in path])
+                md.append(f&quot;- `{cleaned_path}`&quot;)
+            if len(bc.blast_radius.impact_paths) &gt; 5:
+                md.append(f&quot;- _...and {len(bc.blast_radius.impact_paths) - 5} more paths_&quot;)
+            md.append(&quot;\n&lt;/details&gt;&quot;)
+
+    if critical_bi_impact:
+        md.append(&quot;\n&gt; [!CAUTION]\n&gt; **CRITICAL**: This PR impacts upstream tables feeding registered production BI dashboards. Deploying will cause direct metric failures.&quot;)
+
+    return &quot;\n&quot;.join(md)
+
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 4:
+        print(&quot;Usage: python schema_diff_validator.py &lt;marquez_url&gt; &lt;namespace&gt; &lt;dbt_schema_path&gt;&quot;)
+        sys.exit(1)
+
+    url = sys.argv[1]
+    ns = sys.argv[2]
+    schema_path = Path(sys.argv[3])
+
+    if not schema_path.exists():
+        print(f&quot;File not found: {schema_path}&quot;)
+        sys.exit(1)
+
+    parsed_schemas = load_dbt_yaml_schema(schema_path)
+    violations = evaluate_schema_breaking_changes(url, ns, parsed_schemas)
+    comment = generate_markdown_comment(violations)
+
+    # Output to stdout and write to file for GitHub Actions artifact ingestion
+    print(comment)
+    with open(&quot;lineage_blast_radius_report.md&quot;, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+        f.write(comment)
+
+    if violations:
+        # Exit with non-zero status code to fail CI check if violations exist
+        sys.exit(2)
+</code></pre>
+<hr />
+<h2>4. Production CI/CD Pipeline Configuration</h2>
+<p>This GitHub Actions workflow intercepts schema alterations, executes the lineage blast-radius engine, and injects actionable impact reports directly onto the Pull Request.</p>
+<p>Save this configuration as <code>.github/workflows/lineage_blast_radius.yml</code>.</p>
+<pre><code class="language-yaml">name: &quot;Lineage Schema Guard &amp; Blast Radius Engine&quot;
+
+on:
+  pull_request:
+    paths:
+      - 'models/**/*.sql'
+      - 'models/**/*.yml'
+      - 'models/**/*.yaml'
+      - 'schemas/iceberg/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  validate-schema-lineage:
+    name: &quot;Evaluate Schema Breaking Changes&quot;
+    runs-on: ubuntu-latest
+    steps:
+      - name: &quot;Checkout Base Code&quot;
+        uses: actions/checkout@v4
+
+      - name: &quot;Setup Python 3.11&quot;
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+          cache: &quot;pip&quot;
+
+      - name: &quot;Install Engineering Dependencies&quot;
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests networkx pydantic pyyaml
+
+      - name: &quot;Identify Altered Model Schemas&quot;
+        id: files
+        run: |
+          git fetch origin ${{ github.base_ref }} --depth=1
+          # Get list of altered YAML schema files
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }} HEAD | grep -E 'models/.*\.ya?ml$' || true)
+          echo &quot;changed_files=${CHANGED_FILES}&quot; &gt;&gt; $GITHUB_OUTPUT
+
+      - name: &quot;Execute Lineage Engine Analysis&quot;
+        id: run_engine
+        env:
+          MARQUEZ_URL: ${{ secrets.MARQUEZ_PRODUCTION_URL }}
+          LINEAGE_NAMESPACE: &quot;lakehouse_prod&quot;
+        run: |
+          EXIT_CODE=0
+          if [ -z &quot;${{ steps.files.outputs.changed_files }}&quot; ]; then
+            echo &quot;No schema definition files modified.&quot;
+            echo &quot;has_changes=false&quot; &gt;&gt; $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo &quot;has_changes=true&quot; &gt;&gt; $GITHUB_OUTPUT
+
+          # Initialize report collector
+          echo &quot;&quot; &gt; final_report.md
+
+          for file in ${{ steps.files.outputs.changed_files }}; do
+            echo &quot;Evaluating schema: $file&quot;
+            python ci/schema_diff_validator.py &quot;$MARQUEZ_URL&quot; &quot;$LINEAGE_NAMESPACE&quot; &quot;$file&quot; &gt;&gt; final_report.md || EXIT_CODE=$?
+          done
+
+          echo &quot;validation_exit_code=${EXIT_CODE}&quot; &gt;&gt; $GITHUB_OUTPUT
+
+      - name: &quot;Post Blast Radius Report to PR&quot;
+        if: steps.run_engine.outputs.has_changes == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const reportBody = fs.readFileSync('final_report.md', 'utf8');
+            if (reportBody.trim().length &gt; 0) {
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: reportBody
+              });
+            }
+
+      - name: &quot;Halt Pipeline on Breaking Changes&quot;
+        if: steps.run_engine.outputs.validation_exit_code != '0'
+        run: |
+          echo &quot;CRITICAL: Schema drift breaks production downstream assets.&quot;
+          exit 1
+</code></pre>
+<hr />
+<h2>5. Apache Iceberg-to-BI Cross-Platform Lineage Bridging</h2>
+<p>Traditional metadata tracking terminates at the lakehouse edge. Query engines materialize Iceberg tables, but OpenLineage often loses context when datasets are exposed via trino/presto views into BI layers (e.g., Superset, Tableau, PowerBI).</p>
+<p>The script below captures an Apache Iceberg table commit event (metadata snapshot, changed partitions, added/deleted files), binds it to downstream BI semantic layer models, and emits a standard <code>RunEvent</code> to the OpenLineage backend.</p>
+<p>Create <code>bridges/iceberg_bi_lineage_bridge.py</code>.</p>
+<p>```python
+"""
+bridges/iceberg_bi_lineage_bridge.py
+Lineage Bridge connecting Apache Iceberg Snapshot Metadata to Downstream BI Endpoints.
+"""</p>
+<p>import sys
+import uuid
+from datetime import datetime, timezone
+from typing import List, Dict, Any
+import requests
+from pydantic import BaseModel, Field</p>
+<p>class IcebergSnapshotMetadata(BaseModel):
+    catalog_name: str
+    database: str
+    table_name: str
+    snapshot_id: int
+    parent_snapshot_id: int
+    operation: str  # append, overwrite, delete
+    manifest_list: str
+    summary: Dict[str, str]
+    schema_fields: List[Dict[str, str]]</p>
+<p>class BISemanticModel(BaseModel):
+    bi_system: str  # superset, tableau, powerbi
+    dashboard_id: str
+    dashboard_name: str
+    chart_id: str
+    chart_name: str
+    source_query: str
+    referenced_columns: List[str]</p>
+<p>class LineageEmitter:
+    def <strong>init</strong>(self, openlineage_endpoint: str):
+        self.endpoint = openlineage_endpoint.rstrip("/") + "/api/v1/lineage"</p>
+<pre><code>def emit_iceberg_to_bi_lineage(
+    self,
+    iceberg_meta: IcebergSnapshotMetadata,
+    bi_models: List[BISemanticModel]
+) -&gt; None:
+    """Construct and emit OpenLineage RunEvent linking Iceberg directly to BI models."""
+    run_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    job_name = f"sync_{iceberg_meta.catalog_name}.{iceberg_meta.database}.{iceberg_meta.table_name}_to_bi"
+
+    # 1. Build Iceberg Input Dataset
+    iceberg_full_name = f"{iceberg_meta.catalog_name}.{iceberg_meta.database}.{iceberg_meta.table_name}"
+    input_dataset = {
+        "namespace": f"iceberg://{iceberg_meta.catalog_name}",
+        "name": f"{iceberg_meta.database}.{iceberg_meta.table_name}",
+        "facets": {
+            "icebergCommit": {
+                "_producer": "https://github.com/production-openlineage/engine",
+                "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/DatasourceDatasetFacet.json",
+                "snapshotId": iceberg_meta.snapshot_id,
+                "parentSnapshotId": iceberg_meta.parent_snapshot_id,
+                "operation": iceberg_meta.operation,
+                "manifestList": iceberg_meta.manifest_list,
+                "addedRecords": iceberg_meta.summary.get("added-records", "0"),
+                "deletedRecords": iceberg_meta.summary.get("deleted-records", "0")
+            },
+            "schema": {
+                "_producer": "https://github.com/production-openlineage/engine",
+                "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/SchemaDatasetFacet.json",
+                "fields": iceberg_meta.schema_fields
+            }
+        }
+    }
+
+    # 2. Build Output Datasets representing BI consumption targets
+    output_datasets = []
+    for bi in bi_models:
+        output_datasets.append({
+            "namespace": f"{bi.bi_system}://dashboards",
+            "name": f"{bi.dashboard_id}_{bi.chart_id}",
+            "facets": {
+                "biMetadata": {
+                    "_producer": "https://github.com/production-openlineage/engine",
+                    "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/CustomDatasetFacet.json",
+                    "dashboardName": bi.dashboard_name,
+                    "chartName": bi.chart_name,
+                    "query": bi.source_query
+                },
+                "columnLineage": {
+                    "_producer": "https://github.com/production-openlineage/engine",
+                    "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/ColumnLineageDatasetFacet.json",
+                    "fields": {
+                        col: {
+                            "inputFields": [
+                                {
+                                    "namespace": f"iceberg://{iceberg_meta.catalog_name}",
+                                    "name": f"{iceberg_meta.database}.{iceberg_meta.table_name}",
+                                    "field": col
+                                }
+                            ],
+                            "transformationDescription": "Direct Direct-to-BI Aggregation",
+                            "transformationType": "DIRECT_QUERY"
+                        }
+                        for col in bi.referenced_columns
+                    }
+                }
+            }
+        })
+
+    # 3. Assemble Complete OpenLineage RunEvent
+    payload = {
+        "eventType": "COMPLETE",
+        "eventTime": now,
+        "run": {
+            "runId": run_id,
+            "facets": {
+                "nominalTime": {
+                    "_producer": "https://github.com/production-openlineage/engine",
+                    "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/NominalTimeRunFacet.json",
+                    "nominalStartTime": now
+                }
+            }
+        },
+        "job": {
+            "namespace": "bi_bridge_engine",
+            "name": job_name,
+            "facets": {
+                "jobType": {
+                    "_producer": "https://github.com/production-openlineage/engine",
+                    "_schemaURL": "https://openlineage.io/spec/facets/1-0-0/JobTypeJobFacet.json",
+                    "processingType": "BATCH",
+                    "integration": "ICEBERG_BI_BRIDGE",
+                    "jobType": "METADATA_EXTRACT"
+                }
+            }
+        },
+        "inputs": [input_dataset],
+        "outputs": output_datasets,
+        "producer": "https://github.com/production-openlineage/engine"
+    }
+
+    headers = {"Content-Type": "application/json"}
+    resp = requests.post(self.endpoint, json=payload, headers=headers, timeout=10)
+    resp.raise_for_status()
+    print(f"Successfully emitted OpenLineage bridge event: {run_id} ({len(output_datasets)} BI outputs mapped)")
+</code></pre>
+<h1>---------------------------------------------------------</h1>
+<h1>Integration Demonstration / Execution Mock</h1>
+<h1>---------------------------------------------------------</h1>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    if len(sys.argv) &lt; 2:
+        print("Usage: python iceberg_bi_lineage_bridge.py <openlineage_endpoint>")
+        sys.exit(1)</p>
+<pre><code>ol_url = sys.argv[1]
+
+# 1. Emulate Iceberg Engine Catalog Inspection
+mock_iceberg_metadata = IcebergSnapshotMetadata(
+    catalog_name="glue_prod",
+    database="analytics",
+    table_name="customer_orders",
+    snapshot_id=648172948192749102,
+    parent_snapshot_id=648172948192749000,
+    operation="overwrite",
+    manifest_list="s3://lakehouse-storage/analytics/customer_orders/metadata/snap-648172948192749102-1.avro",
+    summary={
+        "added-records": "45000",
+        "deleted-records": "45000",
+        "total-records": "1200000"
+    },
+    schema_fields=[
+        {"name": "order_id", "type": "string"},
+        {"name": "customer_id", "type": "string"},
+        {"name": "gross_revenue", "type": "decimal(18,2)"},
+        {"name": "order_timestamp", "type": "timestamp"}
+</code></pre>
+</body>
+</html>

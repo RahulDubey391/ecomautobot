@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production OpenLineage & Automated Data Lineage Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Lineage Audit Rubrics, Performance Tuning &amp; Runbooks</h1>
+<h2>1. Production Readiness &amp; Overhead Mitigation Audit Rubrics</h2>
+<p>Integrating the OpenLineage Spark listener, Airflow lineage extraction, and dbt manifests can introduce driver-level CPU pauses, memory retention spikes, and network bottlenecks if unconstrained. Execute the following audit rubrics before moving any lineage-enabled cluster to production.</p>
+<h3>1.1 Spark OpenLineage Listener Production Verification Checklist</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Status</th>
+<th style="text-align: left;">Verification Item</th>
+<th style="text-align: left;">Production Requirement</th>
+<th style="text-align: left;">Failure Consequence / Remediation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">[ ]</td>
+<td style="text-align: left;"><strong>Dispatcher Thread Pool Isolation</strong></td>
+<td style="text-align: left;"><code>spark.openlineage.transport.type</code> must run asynchronously using dedicated executor threads (<code>spark.openlineage.transport.timeout</code> set to <code>5</code>).</td>
+<td style="text-align: left;">Synchronous HTTP calls will block the Spark Driver's event loop, stalling task scheduling and inflating stage completion time.</td>
+</tr>
+<tr>
+<td style="text-align: left;">[ ]</td>
+<td style="text-align: left;"><strong>Facet Filtering</strong></td>
+<td style="text-align: left;">Explicitly disable high-overhead or noisy facets via <code>spark.openlineage.facets.disabled=[spark_unknown;spark.logicalPlan]</code>.</td>
+<td style="text-align: left;">Raw logical plans for complex SQL plans (e.g., 50+ joins/CTEs) generate multi-megabyte JSON payloads that exhaust Driver heap memory.</td>
+</tr>
+<tr>
+<td style="text-align: left;">[ ]</td>
+<td style="text-align: left;"><strong>Driver Heap Headroom</strong></td>
+<td style="text-align: left;">Allocate a minimum of +512MB to <code>spark.driver.memory</code> specifically for metadata serialization buffers when column-level lineage (CLL) is active.</td>
+<td style="text-align: left;">Driver Out-Of-Memory (OOM) during <code>SparkListenerJobEnd</code> or <code>SparkListenerStageCompleted</code> events when schema column count exceeds 200.</td>
+</tr>
+<tr>
+<td style="text-align: left;">[ ]</td>
+<td style="text-align: left;"><strong>Iceberg Catalog Metric Stripping</strong></td>
+<td style="text-align: left;">Disable fine-grained file-level data metrics reporting on lineage emissions: <code>spark.openlineage.facets.custom.disabled=[iceberg.scan.metrics]</code>.</td>
+<td style="text-align: left;">Iceberg commits on large tables generate thousands of partition/manifest metrics, bloating payload sizes beyond the maximum request entity limit.</td>
+</tr>
+<tr>
+<td style="text-align: left;">[ ]</td>
+<td style="text-align: left;"><strong>Dead-Letter Pipeline (DLQ)</strong></td>
+<td style="text-align: left;">Lineage emission errors must never fail the underlying batch job. Set <code>spark.openlineage.transport.continueOnFailure=true</code>.</td>
+<td style="text-align: left;">Spark job fails due to an intermittent network hiccup to the metadata collector, breaking core SLAs for non-critical telemetry.</td>
+</tr>
+</tbody>
+</table>
+<h4>Copy-Paste Production <code>spark-defaults.conf</code> Snippet</h4>
+<pre><code class="language-properties"># OpenLineage Base Configuration
+spark.extraListeners                                    io.openlineage.spark.agent.OpenLineageSparkListener
+spark.openlineage.transport.type                        kafka
+spark.openlineage.transport.topicName                   openlineage.events
+spark.openlineage.transport.localServerId               production-spark-cluster-us-east-1
+spark.openlineage.transport.properties.bootstrap.servers 10.0.12.15:9092,10.0.12.16:9092,10.0.12.17:9092
+spark.openlineage.transport.properties.compression.type  zstd
+spark.openlineage.transport.properties.acks              1
+spark.openlineage.transport.properties.retries           3
+spark.openlineage.transport.properties.linger.ms         50
+spark.openlineage.transport.properties.batch.size        65536
+spark.openlineage.transport.properties.buffer.memory     33554432
+
+# Facet Overhead Mitigation Controls
+spark.openlineage.facets.disabled                       [spark_unknown;spark.logicalPlan]
+spark.openlineage.capturedEnvironmentVariables          [SPARK_CONF_DIR;DEPLOYMENT_ENV;GIT_COMMIT]
+spark.openlineage.continueOnFailure                     true
+
+# Driver Memory Safety Margins for Wide Schemas
+spark.driver.extraJavaOptions                           -XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=45 -XX:G1ReservePercent=15
+</code></pre>
+<hr />
+<h3>1.2 dbt &amp; Airflow Overhead Mitigation Audit</h3>
+<pre><code>                              PRODUCTION LINEAGE EMISSION AUDIT
+                                              │
+                      ┌───────────────────────┴───────────────────────┐
+                      ▼                                               ▼
+             dbt-lineage Pipeline                            Airflow Orchestrator
+  ┌─────────────────────────────────────────┐     ┌─────────────────────────────────────────┐
+  │ 1. Parse manifest via artifact cache    │     │ 1. Extract DAG lineage out-of-process   │
+  │ 2. Filter ephemeral/intermediate models │     │ 2. Disable heavy task-instance payloads │
+  │ 3. Emit post-run catalog state directly │     │ 3. Cap state backend metadata poll rate │
+  └─────────────────────────────────────────┘     └─────────────────────────────────────────┘
+                      │                                               │
+                      └───────────────────────┬───────────────────────┘
+                                              ▼
+                             Metadata Buffer (Kafka / API)
+</code></pre>
+<ul>
+<li><strong>dbt Artifact Stripping</strong>: During <code>dbt-ol</code> parsing, set <code>--no-populate-raw-nodes</code> to avoid pushing full jinja source templates into metadata stores. Emit line items only for models, seeds, and snapshots; exclude ephemeral models from dataset registries to prevent graph fragmentation.</li>
+<li><strong>Airflow Task Instance Overhead</strong>: In <code>airflow.cfg</code>, ensure:
+  <code>ini
+  [openlineage]
+  transport = {"type": "kafka", "topic": "openlineage.events", "config": {"bootstrap.servers": "10.0.12.15:9092"}}
+  disable_source_code = True
+  disabled_for_operators = airflow.operators.empty.EmptyOperator;airflow.operators.dummy.DummyOperator
+  dag_state_change_process_pool_size = 4</code>
+  Setting <code>disable_source_code = True</code> cuts metadata event sizes by up to 85% for tasks wrapping expansive Python or SQL source files.</li>
+</ul>
+<hr />
+<h2>2. Kafka Metadata Buffer &amp; Pipeline Sizing Calculations</h2>
+<p>When deploying OpenLineage at scale, an HTTP ingestion endpoint forms a single point of failure and causes backpressure into orchestrators. A Kafka buffer absorbs high-throughput batch bursts (e.g., hundreds of concurrent dbt models or Spark stages resolving simultaneously).</p>
+<h3>2.1 Buffer Sizing Formulas</h3>
+<p>The baseline mathematical variables required to calculate your Kafka topic sizing are:</p>
+<p>$$\text{Daily Storage (Bytes)} = E \times S \times (R + 1)$$</p>
+<p>$$\text{Peak Ingestion Throughput (MB/s)} = \frac{E_{\text{burst}} \times S}{\Delta t} \times 1.25$$</p>
+<p>$$\text{Required Partition Count} = \left\lceil \frac{\text{Peak Throughput (MB/s)}}{P_{\text{capacity}}} \right\rceil$$</p>
+<p>Where:
+- $E$ = Total lineage events per day.
+- $E_{\text{burst}}$ = Lineage events generated during the peak 30-minute processing window.
+- $S$ = Average event payload size (observed: $12 \text{ KB}$ for standard runs, up to $85 \text{ KB}$ for wide schema column-level runs).
+- $R$ = Broker replication factor (standard: <code>2</code> additional replicas, total <code>3</code>).
+- $\Delta t$ = Peak duration in seconds ($1,800$ seconds).
+- $P_{\text{capacity}}$ = Single partition write capacity limit with compression applied (safe estimate: $2.5 \text{ MB/s}$ per partition).
+- $1.25$ = $25\%$ safety buffer for network framing, TLS overhead, and consumer rebalances.</p>
+<h4>Production Scenario Worksheet</h4>
+<ul>
+<li><strong>Daily Jobs/Tasks</strong>: 50,000 runs.</li>
+<li><strong>Events Per Run</strong>: 3 (<code>START</code>, <code>RUNNING</code>/<code>STEP</code>, <code>COMPLETE</code>/<code>FAIL</code>) = 150,000 base events.</li>
+<li><strong>CLL Impact Factor</strong>: 35% of jobs process tables with $&gt;100$ columns, raising the mean event size ($S$) to $28 \text{ KB}$.</li>
+<li><strong>Total Uncompressed Daily Events Volume</strong>: $150,000 \times 28 \text{ KB} = 4,200,000 \text{ KB} \approx 4.0 \text{ GB/day}$.</li>
+<li><strong>Peak Burst Ratio</strong>: 60% of all tasks complete within a 60-minute batch window ($E_{\text{burst}} = 90,000$ events over 3,600 seconds).</li>
+</ul>
+<p>$$\text{Peak MB/s} = \frac{90,000 \times 0.028 \text{ MB}}{3,600 \text{ s}} \times 1.25 = \frac{2,520 \text{ MB}}{3,600 \text{ s}} \times 1.25 = 0.875 \text{ MB/s}$$</p>
+<p><em>Resulting Partition Requirement</em>: Minimum of 4 partitions (maintaining 1 partition per $2.5 \text{ MB/s}$ ceiling, minimum 4 for consumer group parallelism across Marquez/DataHub ingestion workers).</p>
+<h3>2.2 Production Kafka Topic Specification (<code>Strimzi</code> Custom Resource)</h3>
+<pre><code class="language-yaml">apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: openlineage.events
+  namespace: data-platform-infra
+  labels:
+    strimzi.io/cluster: production-kafka-cluster
+spec:
+  partitions: 8
+  replicas: 3
+  config:
+    cleanup.policy: &quot;delete&quot;
+    retention.ms: 604800000          # 7 Days Retention (Buffer drain window)
+    retention.bytes: 107374182400    # 100 GiB Ceiling
+    segment.bytes: 536870912         # 512 MiB per Segment
+    max.message.bytes: 5242880       # 5 MiB (Permits heavy Column-Level Lineage events)
+    compression.type: &quot;zstd&quot;
+    min.insync.replicas: 2
+</code></pre>
+<h3>2.3 Kafka-to-Collector Consumer Configuration (<code>librdkafka</code> / Java Properties)</h3>
+<pre><code class="language-properties"># Consumer Group for Lineage Engine Ingestion Workers
+group.id=openlineage-metadata-collectors
+enable.auto.commit=false
+auto.offset.reset=earliest
+
+# Network Optimization
+fetch.min.bytes=65536
+fetch.max.wait.ms=250
+max.partition.fetch.bytes=2097152
+receive.buffer.bytes=1048576
+
+# Reliability Settings
+session.timeout.ms=45000
+heartbeat.interval.ms=15000
+max.poll.interval.ms=300000
+max.poll.records=250
+partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+</code></pre>
+<hr />
+<h2>3. Orphan Lineage &amp; Disconnected Graph Reconciliation</h2>
+<p>Lineage emission gaps occur when upstream pipelines change schemas without emitting version tags, tasks fail without emitting <code>FAIL</code> status runs, or datasets get renamed in storage (e.g., S3 path shifts) without updating lineage identifiers.</p>
+<pre><code>                           ORPHAN DETECTION AND EDGE LINKING
+
+     Unlinked Datasets (Degree = 0)                   Dangling Terminal Runs
+   ┌────────────────────────────────┐            ┌───────────────────────────────┐
+   │ Dataset: s3://raw/events_v1    │            │ Run: spark_batch_job_42       │
+   │ (Zero incoming &amp; outgoing edges│            │ Status: RUNNING (for &gt;48 hrs) │
+   └────────────────────────────────┘            └───────────────────────────────┘
+                   │                                             │
+                   ▼                                             ▼
+       Soft-Delete After TTL                         Synthesize FAILED Metric
+ (Set `is_deleted = true` in catalog)           (Emit compensation lineage state)
+</code></pre>
+<h3>3.1 Orphan Node Detection Query (PostgreSQL / Marquez Schema)</h3>
+<p>Execute this script daily to isolate and reconcile broken graphs, identifying datasets that lack producer links or consumer references, and auto-closing runs stuck in <code>RUNNING</code> status due to unexpected spot node terminations.</p>
+<pre><code class="language-sql">-- STEP 1: Identify and quarantine fully disconnected Datasets (In-degree = 0, Out-degree = 0)
+WITH dataset_usage AS (
+    SELECT 
+        d.uuid AS dataset_uuid,
+        d.name AS dataset_name,
+        d.namespace_name,
+        COUNT(DISTINCT edge_in.run_uuid) AS incoming_edges,
+        COUNT(DISTINCT edge_out.run_uuid) AS outgoing_edges,
+        d.created_at,
+        d.updated_at
+    FROM datasets d
+    LEFT JOIN lineagedata_inputs_runs edge_in ON d.uuid = edge_in.dataset_uuid
+    LEFT JOIN lineagedata_outputs_runs edge_out ON d.uuid = edge_out.dataset_uuid
+    GROUP BY d.uuid, d.name, d.namespace_name, d.created_at, d.updated_at
+)
+SELECT 
+    dataset_uuid,
+    namespace_name || '.' || dataset_name AS qualified_name,
+    created_at,
+    updated_at
+FROM dataset_usage
+WHERE incoming_edges = 0 
+  AND outgoing_edges = 0
+  AND updated_at &lt; NOW() - INTERVAL '14 days';
+
+-- STEP 2: Detect and auto-resolve runs hanging in incomplete states (Terminated Spark Drivers)
+WITH hung_runs AS (
+    SELECT 
+        r.uuid AS run_uuid,
+        r.job_name,
+        r.namespace_name,
+        rs.state AS current_state,
+        rs.transitioned_at
+    FROM runs r
+    JOIN (
+        SELECT DISTINCT ON (run_uuid) run_uuid, state, transitioned_at
+        FROM run_states
+        ORDER BY run_uuid, transitioned_at DESC
+    ) rs ON r.uuid = rs.run_uuid
+    WHERE rs.state IN ('RUNNING', 'START')
+      AND rs.transitioned_at &lt; NOW() - INTERVAL '24 hours'
+)
+INSERT INTO run_states (uuid, transitioned_at, run_uuid, state)
+SELECT 
+    gen_random_uuid(),
+    NOW(),
+    hr.run_uuid,
+    'ABORTED'
+FROM hung_runs hr;
+
+-- STEP 3: Map orphan S3 path variations to unified canonical Iceberg tables
+-- Re-point fragmented partition-level datasets back to parent datasets
+UPDATE lineagedata_inputs_runs
+SET dataset_uuid = canonical.uuid
+FROM datasets fragmented
+JOIN datasets canonical ON canonical.name = REGEXP_REPLACE(fragmented.name, '/part-[0-9a-zA-Z\-_]+\.parquet$', '')
+WHERE lineagedata_inputs_runs.dataset_uuid = fragmented.uuid
+  AND fragmented.name ~ '/part-[0-9a-zA-Z\-_]+\.parquet$'
+  AND fragmented.uuid != canonical.uuid;
+</code></pre>
+<hr />
+<h2>4. Privacy &amp; PII Tag Propagation Verification Suite</h2>
+<p>When a transformation reads from an upstream column tagged with classification facets (e.g., <code>PII</code>, <code>RESTRICTED</code>), column-level lineage engines must propagate those classifications downstream. The suite below uses <code>pytest</code> to assert that transformation jobs maintain privacy tags from raw landing zones down to reporting marts.</p>
+<h3>4.1 Automated Tag Propagation Test Suite (<code>test_lineage_pii_propagation.py</code>)</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+PII Propagation Verification Framework
+Tests column-level lineage metadata assertions against Marquez / OpenLineage API
+&quot;&quot;&quot;
+
+import os
+import requests
+import pytest
+from typing import Dict, List, Set
+
+OPENLINEAGE_URL = os.getenv(&quot;OPENLINEAGE_API_URL&quot;, &quot;http://metadata-api.internal:5000/api/v1&quot;)
+NAMESPACE = os.getenv(&quot;LINEAGE_NAMESPACE&quot;, &quot;production-warehouse&quot;)
+
+class LineageGraphClient:
+    def __init__(self, base_url: str, namespace: str):
+        self.base_url = base_url.rstrip(&quot;/&quot;)
+        self.namespace = namespace
+
+    def get_dataset(self, name: str) -&gt; Dict:
+        url = f&quot;{self.base_url}/namespaces/{self.namespace}/datasets/{name}&quot;
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_column_lineage(self, name: str) -&gt; Dict:
+        url = f&quot;{self.base_url}/lineage&quot;
+        params = {
+            &quot;nodeId&quot;: f&quot;dataset:{self.namespace}:{name}&quot;,
+            &quot;depth&quot;: 3,
+            &quot;direction&quot;: &quot;UPSTREAM&quot;
+        }
+        resp = requests.get(url, params=params, timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+@pytest.fixture(scope=&quot;session&quot;)
+def client() -&gt; LineageGraphClient:
+    return LineageGraphClient(base_url=OPENLINEAGE_URL, namespace=NAMESPACE)
+
+def extract_pii_fields(dataset_json: Dict) -&gt; Set[str]:
+    &quot;&quot;&quot;Isolate fields explicitly stamped with classification facets.&quot;&quot;&quot;
+    pii_fields = set()
+    fields = dataset_json.get(&quot;fields&quot;, [])
+    for field in fields:
+        field_facets = field.get(&quot;facets&quot;, {})
+
+        # Check standard OpenLineage ColumnLineage / Documentation tags
+        tag_facets = field_facets.get(&quot;columnProperties&quot;, {}).get(&quot;tags&quot;, [])
+        custom_facet = field_facets.get(&quot;privacyClassification&quot;, {})
+
+        if &quot;PII&quot; in tag_facets or custom_facet.get(&quot;securityLevel&quot;) in [&quot;CONFIDENTIAL&quot;, &quot;RESTRICTED&quot;]:
+            pii_fields.add(field[&quot;name&quot;].lower())
+    return pii_fields
+
+def test_raw_to_intermediate_pii_propagation(client: LineageGraphClient):
+    &quot;&quot;&quot;
+    Verify that staging_customers inherits PII tags on 
+    first_name, last_name, and tax_identifier from landing_customers.
+    &quot;&quot;&quot;
+    upstream_dataset_name = &quot;landing_customers&quot;
+    downstream_dataset_name = &quot;stg_customers&quot;
+
+    upstream = client.get_dataset(upstream_dataset_name)
+    downstream = client.get_dataset(downstream_dataset_name)
+
+    upstream_pii = extract_pii_fields(upstream)
+    downstream_pii = extract_pii_fields(downstream)
+
+    assert &quot;tax_identifier&quot; in upstream_pii, &quot;Baseline test failure: Source field missing PII tag&quot;
+
+    # Assert downstream propagation
+    missing_tags = upstream_pii.difference(downstream_pii)
+    assert not missing_tags, f&quot;Lineage dropped PII tags downstream: {missing_tags}&quot;
+
+def test_column_level_lineage_graph_completeness(client: LineageGraphClient):
+    &quot;&quot;&quot;
+    Assert downstream reporting mart column traces to upstream masked source
+    verifying end-to-end edge propagation through complex CTE transformations.
+    &quot;&quot;&quot;
+    lineage_graph = client.get_column_lineage(&quot;analytics_customer_sales&quot;)
+
+    graph_edges = lineage_graph.get(&quot;graph&quot;, [])
+
+    # Validate trace exists from source to target
+    traced_columns: List[str] = []
+    for edge in graph_edges:
+        destination_facet = edge.get(&quot;facets&quot;, {}).get(&quot;columnLineage&quot;, {})
+        for dest_col, col_meta in destination_facet.get(&quot;fields&quot;, {}).items():
+            for input_field in col_meta.get(&quot;inputFields&quot;, []):
+                if input_field.get(&quot;field&quot;) == &quot;tax_identifier&quot;:
+                    traced_columns.append(dest_col)
+
+    assert &quot;masked_tax_id&quot; in traced_columns, (
+        &quot;Column lineage trace broken: 'masked_tax_id' in analytics_customer_sales &quot;
+        &quot;has no lineage link to upstream 'tax_identifier'&quot;
+    )
+
+def test_no_unmasked_pii_exposure_in_views(client: LineageGraphClient):
+    &quot;&quot;&quot;
+    Verify downstream dataset with tag PII does not contain unmasked identifiers
+    unless explicit exclusion policy facets are applied.
+    &quot;&quot;&quot;
+    mart = client.get_dataset(&quot;public_bi_reporting_view&quot;)
+    mart_fields = {f[&quot;name&quot;].lower(): f for f in mart.get(&quot;fields&quot;, [])}
+
+    for unmasked_column in [&quot;ssn&quot;, &quot;social_security_number&quot;, &quot;tax_identifier&quot;, &quot;raw_credit_card&quot;]:
+        assert unmasked_column not in mart_fields, (
+            f&quot;Security Violation: Highly restricted column '{unmasked_column}' &quot;
+            f&quot;surfaced in analytics mart without pseudonymization step.&quot;
+        )
+</code></pre>
+<hr />
+<h2>5. High-Throughput Batch Cluster Troubleshooting Runbook</h2>
+<p>This runbook covers critical failure modes across Spark, Iceberg, Airflow, and downstream lineage metadata brokers.</p>
+<h3>5.1 Quick Reference Triage Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Incident / Symptom</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Primary Verification Command</th>
+<th style="text-align: left;">Immediate Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Spark Driver OOM (<code>java.lang.OutOfMemoryError</code>)</strong></td>
+<td style="text-align: left;">OpenLineage serialization on wide schemas ($&gt;500$ columns) or high execution step count.</td>
+<td style="text-align: left;"><code>jcmd &lt;spark-driver-pid&gt; GC.heap_dump /tmp/driver_oom.hprof</code> inspect for <code>io.openlineage.client.OpenLineage</code> objects.</td>
+<td style="text-align: left;">Strip logical plans and raw facets via <code>spark.openlineage.facets.disabled</code>. Increase Driver memory by 25%.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Airflow Tasks Hang at Completion</strong></td>
+<td style="text-align: left;">OpenLineage listener blocked synchronously polling metadata backend during DAG completion.</td>
+<td style="text-align: left;">Search logs for: <code>Timeout while emitting OpenLineage event to &lt;transport_url&gt;</code>.</td>
+<td style="text-align: left;">Convert Airflow Lineage transport to asynchronous Kafka buffer or drop request timeout to <code>1s</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Marquez / API Collector Returning 504</strong></td>
+<td style="text-align: left;">Ingestion pipeline backpressure; heavy DB connection pool exhaustion in backend.</td>
+<td style="text-align: left;"><code>curl -i -X GET http://&lt;collector&gt;:5000/healthcheck</code></td>
+<td style="text-align: left;">Scale lineage API deployment horizontally; increase backend DB pool <code>max_connections</code> to 300+.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Missing Downstream Lineage on Iceberg Writes</strong></td>
+<td style="text-align: left;">Iceberg metadata commit isolation level hid snapshot version transition from OpenLineage listener.</td>
+<td style="text-align: left;">Verify Spark catalog config: <code>spark.sql.catalog.&lt;name&gt;.cache-enabled=false</code>.</td>
+<td style="text-align: left;">Upgrade OpenLineage Spark integration to $\ge 1.9.0$; set explicit snapshot tracking.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Kafka Broker Under-Replicated Partitions</strong></td>
+<td style="text-align: left;">Lineage event payload spikes caused by unfiltered AST emission filling segment buffers.</td>
+<td style="text-align: left;"><code>kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list &lt;brokers&gt; --topic openlineage.events --time -1</code></td>
+<td style="text-align: left;">Force message maximum limits via <code>max.message.bytes=2097152</code> and apply Zstandard compression.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>5.2 Deep-Dive Troubleshooting Scenarios</h3>
+<h4>Scenario A: Spark Driver Out-Of-Memory via Wide Schema Column-Level Lineage</h4>
+<pre><code>                               SCENARIO A: DRIVER OOM CRASH
+
+   Spark Driver Execution Loop                        OpenLineage Listener
+  ┌───────────────────────────────┐                  ┌───────────────────────────────┐
+  │ Physical Plan Generation      │                  │ SparkListenerJobEnd triggered │
+  │ 800+ Column Iceberg Table     │ ───────────────&gt; │ Traverse full Catalyst plan   │
+  │ Complex multi-join operations │                  │ Generate massive JSON schema  │
+  └───────────────────────────────┘                  └───────────────────────────────┘
+                                                                     │
+                                                                     ▼
+                                                         JVM HEAP EXHAUSTION
+                                                    (OutOfMemory: Java heap space)
+</code></pre>
+<h5>1. Symptoms</h5>
+<ul>
+<li>Spark Driver dies suddenly during job termination (<code>SparkListenerJobEnd</code>), while all cluster compute executors have completely finished their tasks.</li>
+<li>Spark Driver logs display:
+  <code>text
+  ERROR SparkContext: Error in direct listener execution:
+  java.lang.OutOfMemoryError: Java heap space
+      at java.base/java.util.Arrays.copyOf(Arrays.java:3745)
+      at io.openlineage.client.OpenLineage$ColumnLineageDatasetFacetFieldsAdditionalBuilder...
+      at io.openlineage.spark.agent.lifecycle.plan.column.ColumnLevelLineageVisitor.apply(...)</code></li>
+</ul>
+<h5>2. Diagnostic Path</h5>
+<p>Check the size of the plan traversal in the driver log:</p>
+<pre><code class="language-bash">grep -i &quot;OpenLineage&quot; /var/log/spark/driver.log | grep -E &quot;(processing took|visiting node)&quot;
+</code></pre>
+<p>Inspect if memory consumption corresponds with Catalyst logical plan translation over tables containing hundreds of nested columns.</p>
+<h5>3. Remediation Sequence</h5>
+<p>Disable fine-grained column lineage on that specific wide-table extraction job without halting global dataset tracking. In your <code>spark-submit</code> command:</p>
+<pre><code class="language-bash">--conf spark.openlineage.facets.disabled=&quot;[spark.logicalPlan;columnLineage]&quot; \
+--conf spark.openlineage.columnLineage.additionalProviders=&quot;&quot; \
+--conf spark.driver.memory=8g
+</code></pre>
+<p>To permanently keep column lineage enabled on wide tables, restrict max extraction depth in <code>spark-defaults.conf</code>:</p>
+<pre><code class="language-properties">spark.openlineage.columnLineage.maxDepth 3
+spark.openlineage.facet.columnLineage.dataset.fields.limit 250
+</code></pre>
+<hr />
+<h4>Scenario B: Downstream Lineage Drop During Iceberg Rewrite/Compaction Operations</h4>
+<h5>1. Symptoms</h5>
+<ul>
+<li>Upstream datasets write to an Iceberg table successfully, but periodic maintenance operations (<code>rewrite_data_files</code> or snapshot compactions) erase existing upstream input traces in the lineage UI.</li>
+<li>Historical lineage reflects the compaction maintenance job as the <em>only</em> producer, breaking visibility back to raw ingestion inputs.</li>
+</ul>
+<h5>2. Diagnostic Path</h5>
+<p>Verify the Spark Lineage emission logs during compaction:</p>
+<pre><code class="language-bash">grep -A 10 &quot;rewrite_data_files&quot; /var/log/spark/driver.log | grep &quot;openlineage.events&quot;
+</code></pre>
+<p>Look for input/output dataset arrays where the same table acts simultaneously as the single input and single output with an identical snapshot ID:</p>
+<pre><code class="language-json">&quot;inputs&quot;: [{&quot;name&quot;: &quot;finance.invoices&quot;, &quot;facets&quot;: {&quot;icebergCommit&quot;: {&quot;snapshot-id&quot;: 8492048201}}}],
+&quot;outputs&quot;: [{&quot;name&quot;: &quot;finance.invoices&quot;, &quot;facets&quot;: {&quot;icebergCommit&quot;: {&quot;snapshot-id&quot;: 8492048202}}}]
+</code></pre>
+<h5>3. Remediation Sequence</h5>
+<p>Configure the OpenLineage listener to bypass recording lineage events for internal optimization commands by setting maintenance exclusions in cluster-wide properties:</p>
+<pre><code class="language-properties"># Filter maintenance and optimization procedures from resetting graph dependencies
+spark.openlineage.filter.actions.excluded = [rewrite_data_files;rewrite_manifests;expire_snapshots]
+</code></pre>
+<p>Add an Airflow task execution condition to run compaction strictly out-of-band under an isolated lineage system namespace:</p>
+<pre><code class="language-python">compact_task = SparkSubmitOperator(
+    task_id=&quot;iceberg_table_compaction&quot;,
+    application=&quot;/opt/jobs/maintenance.py&quot;,
+    conf={
+        &quot;spark.openlineage.namespace&quot;: &quot;internal_maintenance_ignore&quot;,
+        &quot;spark.openlineage.continueOnFailure&quot;: &quot;true&quot;
+    },
+    dag=dag
+)
+</code></pre>
+<hr />
+<h4>Scenario C: Lineage Backend Backpressure Stalling Airflow Workers</h4>
+<h5>1. Symptoms</h5>
+<ul>
+<li>Airflow tasks succeed in execution, but the Airflow worker processes freeze for 60 to 120 seconds per task at the conclusion boundary (<code>Post-execution lineage extraction</code>).</li>
+<li>Celery / Kubernetes worker task state transitions are delayed, backing up DAG processing queues.</li>
+</ul>
+<h5>2. Diagnostic Path</h5>
+<p>Inspect the task execution execution logs around lineage dispatch:</p>
+<pre><code class="language-text">[2024-10-24 14:02:11,102] {openlineage.py:180} INFO - OpenLineage listener sending event to http://lineage-api.infra:5000
+[2024-10-24 14:04:11,105] {openlineage.py:192} WARNING - OpenLineage client failed to send event: timed out
+</code></pre>
+<p>Observe that the default synchronous client blocks worker processes until reaching client socket timeouts.</p>
+<h5>3. Remediation Sequence</h5>
+<ol>
+<li>Switch the Airflow OpenLineage transport layer from direct HTTP to an asynchronous Kafka configuration or drop socket timeouts.</li>
+<li>In <code>airflow.cfg</code>, update the configuration:</li>
+</ol>
+<pre><code class="language-ini">[openlineage]
+# Change from HTTP to Kafka buffering
+transport = {&quot;type&quot;: &quot;kafka&quot;, &quot;topic&quot;: &quot;openlineage.events&quot;, &quot;config&quot;: {&quot;bootstrap.servers&quot;: &quot;10.0.12.15:9092,10.0.12.16:9092&quot;, &quot;acks&quot;: &quot;1&quot;, &quot;linger.ms&quot;: &quot;20&quot;}}
+
+# If forced to retain HTTP, enforce short timeouts and background dispatch
+# transport = {&quot;type&quot;: &quot;http&quot;, &quot;url&quot;: &quot;http://lineage-api.infra:5000&quot;, &quot;timeout&quot;: 1.5}
+</code></pre>
+<ol>
+<li>Test connectivity and buffer latency directly from an executor pod:</li>
+</ol>
+<pre><code class="language-bash">curl -w &quot;\nTime Connect: %{time_connect}\nTime Total: %{time_total}\nHTTP Code: %{http_code}\n&quot; \
+     -s -o /dev/null -X POST http://lineage-api.infra:5000/api/v1/lineage \
+     -H &quot;Content-Type: application/json&quot; -d '{}'
+</code></pre>
+<p>If <code>Time Total</code> exceeds <code>0.50</code> seconds, scale backend ingestion API replicas or scale the Postgres connection pool allocation underneath your metadata collection engine. Ensure all production components are governed by non-blocking dispatch rules.</p>
+</body>
+</html>

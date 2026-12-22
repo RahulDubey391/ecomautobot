@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production OpenLineage & Automated Data Lineage Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: OpenLineage Architecture, Facets &amp; Metadata Engine</h1>
+<h2>1. Enterprise Reference Architecture</h2>
+<p>This reference architecture implements an operational metadata collection, storage, and query engine using OpenLineage 1.x standards. The platform ingests run-state events and column-level lineage (CLL) from compute engines, buffers payloads to protect downstream services, and routes them to dual backends: <strong>Apache Marquez</strong> for stateful job/dataset tracking and <strong>OpenSearch</strong> for column-level graph search, impact analysis, and compliance audit queries.</p>
+<h3>1.1 End-to-End Operational Topology</h3>
+<pre><code>+--------------------------------------------------------------------------------------------------+
+|                                    PRODUCER LAYER (Compute)                                      |
+|                                                                                                  |
+|   +-----------------------+     +------------------------+     +-----------------------------+   |
+|   | Apache Spark 3.4+     |     | dbt-core / dbt-cloud   |     | Apache Airflow 2.7+         |   |
+|   | (OpenLineageSparkExt) |     | (dbt-ol adapter)       |     | (OpenLineageProvider)       |   |
+|   +-----------+-----------+     +-----------+------------+     +--------------+--------------+   |
++---------------|-----------------------------|---------------------------------|------------------+
+                | HTTP/POST                   | HTTP/POST                       | HTTP/POST
+                v                             v                                 v
++--------------------------------------------------------------------------------------------------+
+|                               INGESTION &amp; BUFFERING LAYER (Edge)                                 |
+|                                                                                                  |
+|              +---------------------------------------------------------------+                   |
+|              | Envoy / NGINX Ingress (mTLS, Rate Limiting, Payload Validation)|                  |
+|              +-------------------------------+-------------------------------+                   |
+|                                              |                                                   |
+|                                              v                                                   |
+|              +---------------------------------------------------------------+                   |
+|              | High-Throughput Buffer: Apache Kafka                          |                   |
+|              | Topic: `openlineage.events.raw` (Partitioned by `job.name`)   |                   |
+|              +-------------------------------+-------------------------------+                   |
++----------------------------------------------|---------------------------------------------------+
+                                               |
+                                               v
++--------------------------------------------------------------------------------------------------+
+|                             CONSUMPTION &amp; ROUTING LAYER (Consumers)                             |
+|                                                                                                  |
+|                       +---------------------------------------------+                            |
+|                       | Lineage Event Router (Python/Rust Consumer)  |                            |
+|                       +----------------------+----------------------+                            |
+|                                              |                                                   |
+|                      +-----------------------+-----------------------+                           |
+|                      |                                               |                           |
+|                      v                                               v                           |
++----------------------------------------------+ +-------------------------------------------------+
+| STORAGE: TRANSACTIONAL &amp; STATE ENGINE        | | STORAGE: SEARCH &amp; GRAPH INDEX                   |
+|                                              | |                                                 |
+| +------------------------------------------+ | | +---------------------------------------------+ |
+| | Apache Marquez API (v1 API)              | | | | OpenSearch 2.11+ Cluster                     | |
+| | (Job/Dataset state, Run Lifecycle)       | | | | (CLL graph traversal, full-text impact)     | |
+| +--------------------+---------------------+ | | +---------------------------------------------+ |
+|                      |                       | | Index: `openlineage-events-v1-*`                |
+|                      v                       | | Index: `openlineage-column-lineage-v1-*`        |
+| +------------------------------------------+ | +-------------------------------------------------+
+| | PostgreSQL 15+ (State Storage Backend)   | |
+| | (ACID catalog, schema evolution tracking)| |
+| +------------------------------------------+ |
++----------------------------------------------+
+</code></pre>
+<h3>1.2 Architectural Invariants &amp; SLA Boundaries</h3>
+<ol>
+<li><strong>At-Least-Once Delivery</strong>: Producers must treat lineage emission as asynchronous with retry backing. Lineage emission failures must never fail production data jobs unless explicitly configured for strict compliance boundaries (<code>FAIL_JOB_ON_LINEAGE_ERROR=true</code>).</li>
+<li><strong>Deterministic Identifier Generation</strong>: </li>
+<li><code>runId</code>: RFC 4122 UUIDv4 generated at job trigger, or deterministic UUIDv5 derived from <code>(namespace, job_name, execution_date/epoch)</code>.</li>
+<li><code>dataset.namespace</code>: Engine-specific URI protocol (<code>s3://bucket</code>, <code>abfss://container@account.dfs.core.windows.net</code>, <code>snowflake://account.region</code>).</li>
+<li><code>dataset.name</code>: Fully qualified object path (<code>warehouse.schema.table</code>).</li>
+<li><strong>Partitioning Strategy</strong>: Ingestion topics in Kafka must be partitioned by <code>job.namespace</code> + <code>job.name</code> to guarantee strict in-order processing of state machine transitions (<code>START</code> -&gt; <code>RUNNING</code> -&gt; <code>COMPLETE</code>/<code>FAIL</code>) for any single job run.</li>
+<li><strong>Latency SLAs</strong>:</li>
+<li>Ingestion Buffer acknowledgment: $&lt; 20 \text{ ms}$ (p99).</li>
+<li>Ingestion-to-Index Lag (Available in OpenSearch/Marquez): $&lt; 5 \text{ seconds}$ (p95).</li>
+</ol>
+<hr />
+<h2>2. OpenLineage Event Specification &amp; State Machine</h2>
+<p>Every pipeline run produces a sequence of events tracking the state of execution. The OpenLineage specification dictates five standard life-cycle transitions.</p>
+<pre><code>       +---------------------------------------------+
+       |                                             |
+       |                   +-------+                 |
+       |      +-----------&gt;| START |&lt;----------+     |
+       |      |            +---+---+           |     |
+       |      |                |               |     |
+       v      |                v               |     |
+   +---+------+--+        +----+----+          |     |
+   |   SCHEDULED |        | RUNNING |          |     |
+   +-------------+        +----+----+          |     |
+                               |               |     |
+            +------------------+---------------+     |
+            |                  |               |     |
+            v                  v               v     |
+      +------------+      +----------+     +---+-----+--+
+      |  COMPLETE  |      |   FAIL   |     |   ABORT    |
+      +------------+      +----------+     +------------+
+      (Terminal)          (Terminal)        (Terminal)
+</code></pre>
+<h3>2.1 Run State Transition Invariants</h3>
+<ul>
+<li><strong>START</strong>: Emitted when the engine allocates compute or starts query parsing. Must contain known <code>inputs</code> and the base <code>nominalTime</code> if scheduled.</li>
+<li><strong>RUNNING</strong>: Emitted during long-running tasks (e.g., iterative Spark stages or batch chunks) to update custom facets, heartbeat liveness, or expose intermediate output states.</li>
+<li><strong>COMPLETE</strong>: Emitted strictly upon successful data commit. Must contain finalized <code>outputs</code>, complete output <code>schema</code> facets, row count metrics, and <code>columnLineage</code> facets.</li>
+<li><strong>FAIL</strong>: Emitted on any unhandled exception or abort. Must contain the <code>errorMessage</code> run facet with stack trace and root cause.</li>
+<li><strong>ABORT</strong>: Emitted if an external orchestrator (e.g., Airflow task timeout, SIGTERM) explicitly cancels the job.</li>
+</ul>
+<h3>2.2 Production Event Payloads</h3>
+<h4>Comprehensive <code>START</code> Event</h4>
+<pre><code class="language-json">{
+  &quot;eventType&quot;: &quot;START&quot;,
+  &quot;eventTime&quot;: &quot;2024-10-24T10:15:30.120Z&quot;,
+  &quot;run&quot;: {
+    &quot;runId&quot;: &quot;6b7b2586-7788-4e8c-8f1b-5e9bc042a960&quot;,
+    &quot;facets&quot;: {
+      &quot;nominalTime&quot;: {
+        &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/client/python&quot;,
+        &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-1/NominalTimeRunFacet.json&quot;,
+        &quot;nominalStartTime&quot;: &quot;2024-10-24T10:00:00.000Z&quot;,
+        &quot;nominalEndTime&quot;: &quot;2024-10-24T11:00:00.000Z&quot;
+      },
+      &quot;processing_engine&quot;: {
+        &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+        &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-0/ProcessingEngineRunFacet.json&quot;,
+        &quot;version&quot;: &quot;3.4.1&quot;,
+        &quot;name&quot;: &quot;Apache Spark&quot;,
+        &quot;openlineageAdapterVersion&quot;: &quot;1.8.0&quot;
+      }
+    }
+  },
+  &quot;job&quot;: {
+    &quot;namespace&quot;: &quot;production-finance-etl&quot;,
+    &quot;name&quot;: &quot;aggregate_daily_ledger_entries&quot;
+  },
+  &quot;inputs&quot;: [
+    {
+      &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+      &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+      &quot;facets&quot;: {
+        &quot;dataSource&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-0/DatasourceDatasetFacet.json&quot;,
+          &quot;name&quot;: &quot;s3://prod-data-lake-raw&quot;,
+          &quot;uri&quot;: &quot;s3://prod-data-lake-raw&quot;
+        },
+        &quot;schema&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-1-1/SchemaDatasetFacet.json&quot;,
+          &quot;fields&quot;: [
+            { &quot;name&quot;: &quot;entry_id&quot;, &quot;type&quot;: &quot;STRING&quot;, &quot;description&quot;: &quot;Primary key UUID&quot; },
+            { &quot;name&quot;: &quot;account_id&quot;, &quot;type&quot;: &quot;STRING&quot;, &quot;description&quot;: &quot;Target ledger account&quot; },
+            { &quot;name&quot;: &quot;amount_cents&quot;, &quot;type&quot;: &quot;BIGINT&quot;, &quot;description&quot;: &quot;Value in integer cents&quot; },
+            { &quot;name&quot;: &quot;currency&quot;, &quot;type&quot;: &quot;STRING&quot;, &quot;description&quot;: &quot;ISO 4217 Currency Code&quot; },
+            { &quot;name&quot;: &quot;created_at&quot;, &quot;type&quot;: &quot;TIMESTAMP&quot;, &quot;description&quot;: &quot;Ingestion timestamp&quot; }
+          ]
+        }
+      }
+    }
+  ],
+  &quot;outputs&quot;: [],
+  &quot;producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/client/python&quot;
+}
+</code></pre>
+<h4>Comprehensive <code>COMPLETE</code> Event with Column-Level Lineage</h4>
+<pre><code class="language-json">{
+  &quot;eventType&quot;: &quot;COMPLETE&quot;,
+  &quot;eventTime&quot;: &quot;2024-10-24T10:18:42.854Z&quot;,
+  &quot;run&quot;: {
+    &quot;runId&quot;: &quot;6b7b2586-7788-4e8c-8f1b-5e9bc042a960&quot;,
+    &quot;facets&quot;: {
+      &quot;nominalTime&quot;: {
+        &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/client/python&quot;,
+        &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-1/NominalTimeRunFacet.json&quot;,
+        &quot;nominalStartTime&quot;: &quot;2024-10-24T10:00:00.000Z&quot;,
+        &quot;nominalEndTime&quot;: &quot;2024-10-24T11:00:00.000Z&quot;
+      }
+    }
+  },
+  &quot;job&quot;: {
+    &quot;namespace&quot;: &quot;production-finance-etl&quot;,
+    &quot;name&quot;: &quot;aggregate_daily_ledger_entries&quot;
+  },
+  &quot;inputs&quot;: [
+    {
+      &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+      &quot;name&quot;: &quot;finance/ledger_entries&quot;
+    }
+  ],
+  &quot;outputs&quot;: [
+    {
+      &quot;namespace&quot;: &quot;snowflake://xy12345.us-east-1&quot;,
+      &quot;name&quot;: &quot;FIN_DB.ANALYTICS.DAILY_ACCOUNT_BALANCES&quot;,
+      &quot;facets&quot;: {
+        &quot;dataSource&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-0/DatasourceDatasetFacet.json&quot;,
+          &quot;name&quot;: &quot;snowflake://xy12345.us-east-1&quot;,
+          &quot;uri&quot;: &quot;snowflake://xy12345.us-east-1&quot;
+        },
+        &quot;schema&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-1-1/SchemaDatasetFacet.json&quot;,
+          &quot;fields&quot;: [
+            { &quot;name&quot;: &quot;ACCOUNT_ID&quot;, &quot;type&quot;: &quot;VARCHAR&quot; },
+            { &quot;name&quot;: &quot;BALANCE_USD&quot;, &quot;type&quot;: &quot;NUMBER(18,2)&quot; },
+            { &quot;name&quot;: &quot;TOTAL_ENTRIES&quot;, &quot;type&quot;: &quot;INTEGER&quot; },
+            { &quot;name&quot;: &quot;AGGREGATION_DATE&quot;, &quot;type&quot;: &quot;DATE&quot; }
+          ]
+        },
+        &quot;columnLineage&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/integration/spark&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-1/ColumnLineageDatasetFacet.json&quot;,
+          &quot;fields&quot;: {
+            &quot;ACCOUNT_ID&quot;: {
+              &quot;inputFields&quot;: [
+                {
+                  &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+                  &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+                  &quot;field&quot;: &quot;account_id&quot;
+                }
+              ],
+              &quot;transformationDescription&quot;: &quot;Direct pass-through mapping from source records&quot;,
+              &quot;transformationType&quot;: &quot;IDENTITY&quot;
+            },
+            &quot;BALANCE_USD&quot;: {
+              &quot;inputFields&quot;: [
+                {
+                  &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+                  &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+                  &quot;field&quot;: &quot;amount_cents&quot;
+                },
+                {
+                  &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+                  &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+                  &quot;field&quot;: &quot;currency&quot;
+                }
+              ],
+              &quot;transformationDescription&quot;: &quot;SUM(CASE WHEN currency = 'USD' THEN amount_cents ELSE amount_cents * fx_rate END) / 100.0&quot;,
+              &quot;transformationType&quot;: &quot;AGGREGATION&quot;
+            },
+            &quot;TOTAL_ENTRIES&quot;: {
+              &quot;inputFields&quot;: [
+                {
+                  &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+                  &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+                  &quot;field&quot;: &quot;entry_id&quot;
+                }
+              ],
+              &quot;transformationDescription&quot;: &quot;COUNT(entry_id)&quot;,
+              &quot;transformationType&quot;: &quot;AGGREGATION&quot;
+            },
+            &quot;AGGREGATION_DATE&quot;: {
+              &quot;inputFields&quot;: [
+                {
+                  &quot;namespace&quot;: &quot;s3://prod-data-lake-raw&quot;,
+                  &quot;name&quot;: &quot;finance/ledger_entries&quot;,
+                  &quot;field&quot;: &quot;created_at&quot;
+                }
+              ],
+              &quot;transformationDescription&quot;: &quot;DATE_TRUNC('day', created_at)&quot;,
+              &quot;transformationType&quot;: &quot;TRANSFORMATION&quot;
+            }
+          }
+        },
+        &quot;outputStatistics&quot;: {
+          &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/client/python&quot;,
+          &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-1/OutputStatisticsOutputDatasetFacet.json&quot;,
+          &quot;rowCount&quot;: 248920,
+          &quot;size&quot;: 18454938
+        }
+      }
+    }
+  ],
+  &quot;producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/1.8.0/client/python&quot;
+}
+</code></pre>
+<hr />
+<h2>3. Column-Level Lineage (CLL) Specification &amp; Facet Engine</h2>
+<p>Column-Level Lineage (CLL) models the upstream-to-downstream relationships of individual fields across datasets. This allows impact assessment when a schema changes, identifying upstream origins of downstream metrics, and automating PII propagation.</p>
+<h3>3.1 Structural Components of <code>columnLineage</code></h3>
+<p>An OpenLineage Dataset Facet must expose the reserved facet name <code>columnLineage</code>. The JSON payload adheres to the official <code>ColumnLineageDatasetFacet.json</code> specification:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Field</th>
+<th style="text-align: left;">Type</th>
+<th style="text-align: left;">Description</th>
+<th style="text-align: left;">Mandatory</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>fields</code></td>
+<td style="text-align: left;"><code>Object</code></td>
+<td style="text-align: left;">Map of destination column names to dependency objects.</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>fields.&lt;col&gt;.inputFields</code></td>
+<td style="text-align: left;"><code>Array</code></td>
+<td style="text-align: left;">List of source dataset references and column names.</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>inputFields[].namespace</code></td>
+<td style="text-align: left;"><code>String</code></td>
+<td style="text-align: left;">Namespace matching the input dataset.</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>inputFields[].name</code></td>
+<td style="text-align: left;"><code>String</code></td>
+<td style="text-align: left;">Unique name of the upstream dataset.</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>inputFields[].field</code></td>
+<td style="text-align: left;"><code>String</code></td>
+<td style="text-align: left;">Upstream column/field name.</td>
+<td style="text-align: left;">Yes</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>fields.&lt;col&gt;.transformationDescription</code></td>
+<td style="text-align: left;"><code>String</code></td>
+<td style="text-align: left;">Human-readable logic or exact SQL/DSL expression.</td>
+<td style="text-align: left;">No</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>fields.&lt;col&gt;.transformationType</code></td>
+<td style="text-align: left;"><code>String</code></td>
+<td style="text-align: left;">Enum: <code>IDENTITY</code>, <code>TRANSFORMATION</code>, <code>AGGREGATION</code>, <code>MASK</code>.</td>
+<td style="text-align: left;">No</td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 Transformation Types Taxonomy</h3>
+<pre><code>+-------------------+------------------------------------------------------------------------+
+| Transformation    | Meaning &amp; Invariant Expectations                                       |
++-------------------+------------------------------------------------------------------------+
+| IDENTITY          | 1-to-1 exact mapping (renaming allowed, no data manipulation).          |
+|                   | inputFields.length MUST equal 1.                                       |
++-------------------+------------------------------------------------------------------------+
+| TRANSFORMATION    | Deterministic scalar transform (e.g., CAST, UPPER, CASE, REGEX_REPLACE).|
+|                   | inputFields.length &gt;= 1.                                               |
++-------------------+------------------------------------------------------------------------+
+| AGGREGATION       | Collapse of cardinality over GROUP BY (e.g., SUM, COUNT, AVG, MAX).   |
+|                   | Upstream changes impact aggregated statistical bounds.                |
++-------------------+------------------------------------------------------------------------+
+| MASK              | Cryptographic hashing, tokenization, or redaction (e.g., SHA256, PII). |
+|                   | Downstream column retains lineage, drops compliance classification.   |
++-------------------+------------------------------------------------------------------------+
+</code></pre>
+<hr />
+<h2>4. Custom Production Facets Implementation</h2>
+<p>Standard facets cover basic metadata. Enterprise metadata engines require custom facets to track governance controls, data classification, and compute resource allocation (FinOps).</p>
+<h3>4.1 Custom Facet Architectural Requirements</h3>
+<ol>
+<li>Must extend standard <code>RunFacet</code>, <code>JobFacet</code>, or <code>DatasetFacet</code>.</li>
+<li>Must contain canonical fields: <code>_producer</code> (URI) and <code>_schemaURL</code> (resolvable or version-controlled JSON schema reference).</li>
+<li>Payload schema must not mutate unexpectedly; backwards-incompatible shifts require minor or major version bumps within the schema URL path.</li>
+</ol>
+<h3>4.2 Production Schema: <code>FinOpsCostRunFacet</code></h3>
+<p>Create the formal JSON schema: <code>https://company.internal/schemas/facets/v1-0-0/FinOpsCostRunFacet.json</code>.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+  &quot;$id&quot;: &quot;https://company.internal/schemas/facets/v1-0-0/FinOpsCostRunFacet.json&quot;,
+  &quot;title&quot;: &quot;FinOpsCostRunFacet&quot;,
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;properties&quot;: {
+    &quot;_producer&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;format&quot;: &quot;uri&quot; },
+    &quot;_schemaURL&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;format&quot;: &quot;uri&quot; },
+    &quot;cloudProvider&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;AWS&quot;, &quot;GCP&quot;, &quot;AZURE&quot;] },
+    &quot;clusterId&quot;: { &quot;type&quot;: &quot;string&quot; },
+    &quot;instanceType&quot;: { &quot;type&quot;: &quot;string&quot; },
+    &quot;allocatedCores&quot;: { &quot;type&quot;: &quot;integer&quot;, &quot;minimum&quot;: 1 },
+    &quot;allocatedMemoryGb&quot;: { &quot;type&quot;: &quot;number&quot;, &quot;minimum&quot;: 0.1 },
+    &quot;estimatedRunCostUsd&quot;: { &quot;type&quot;: &quot;number&quot;, &quot;minimum&quot;: 0.0 },
+    &quot;costCenter&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;pattern&quot;: &quot;^CC-[0-9]{4}-[A-Z]{2}$&quot; }
+  },
+  &quot;required&quot;: [&quot;_producer&quot;, &quot;_schemaURL&quot;, &quot;cloudProvider&quot;, &quot;estimatedRunCostUsd&quot;, &quot;costCenter&quot;],
+  &quot;additionalProperties&quot;: false
+}
+</code></pre>
+<h3>4.3 Production Schema: <code>DataGovernanceDatasetFacet</code></h3>
+<p>Create the formal JSON schema: <code>https://company.internal/schemas/facets/v1-0-0/DataGovernanceDatasetFacet.json</code>.</p>
+<pre><code class="language-json">{
+  &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+  &quot;$id&quot;: &quot;https://company.internal/schemas/facets/v1-0-0/DataGovernanceDatasetFacet.json&quot;,
+  &quot;title&quot;: &quot;DataGovernanceDatasetFacet&quot;,
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;properties&quot;: {
+    &quot;_producer&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;format&quot;: &quot;uri&quot; },
+    &quot;_schemaURL&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;format&quot;: &quot;uri&quot; },
+    &quot;dataClassification&quot;: { 
+      &quot;type&quot;: &quot;string&quot;, 
+      &quot;enum&quot;: [&quot;PUBLIC&quot;, &quot;INTERNAL&quot;, &quot;CONFIDENTIAL&quot;, &quot;RESTRICTED&quot;] 
+    },
+    &quot;piiContained&quot;: { &quot;type&quot;: &quot;boolean&quot; },
+    &quot;retentionPolicyDays&quot;: { &quot;type&quot;: &quot;integer&quot;, &quot;minimum&quot;: 1 },
+    &quot;complianceFrameworks&quot;: {
+      &quot;type&quot;: &quot;array&quot;,
+      &quot;items&quot;: { &quot;type&quot;: &quot;string&quot;, &quot;enum&quot;: [&quot;GDPR&quot;, &quot;HIPAA&quot;, &quot;CCPA&quot;, &quot;SOX&quot;] }
+    },
+    &quot;ownerTeam&quot;: { &quot;type&quot;: &quot;string&quot; }
+  },
+  &quot;required&quot;: [
+    &quot;_producer&quot;, 
+    &quot;_schemaURL&quot;, 
+    &quot;dataClassification&quot;, 
+    &quot;piiContained&quot;, 
+    &quot;retentionPolicyDays&quot;, 
+    &quot;ownerTeam&quot;
+  ],
+  &quot;additionalProperties&quot;: false
+}
+</code></pre>
+<h3>4.4 Python Emitter Engine for Custom Facets</h3>
+<p>This production script dynamically constructs compliant OpenLineage events enriched with Custom Facets and Column-Level Lineage, then posts them directly to an OpenLineage backend.</p>
+<p>```python
+"""
+OpenLineage Custom Facet Builder &amp; Emitter Engine
+File: lineage_emitter.py
+"""</p>
+<p>from <strong>future</strong> import annotations
+import os
+import sys
+import uuid
+import logging
+from datetime import datetime, timezone
+from typing import List, Dict, Any, Optional
+import requests
+from pydantic import BaseModel, Field, HttpUrl</p>
+<p>logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("LineageEmitter")</p>
+<h1>--- CUSTOM FACET MODELS ---</h1>
+<p>class BaseFacet(BaseModel):
+    producer: str = Field(..., alias="_producer")
+    schemaURL: str = Field(..., alias="_schemaURL")</p>
+<pre><code>class Config:
+    populate_by_name = True
+</code></pre>
+<p>class FinOpsCostRunFacet(BaseFacet):
+    cloudProvider: str
+    clusterId: str
+    instanceType: str
+    allocatedCores: int
+    allocatedMemoryGb: float
+    estimatedRunCostUsd: float
+    costCenter: str</p>
+<p>class DataGovernanceDatasetFacet(BaseFacet):
+    dataClassification: str
+    piiContained: bool
+    retentionPolicyDays: int
+    complianceFrameworks: List[str]
+    ownerTeam: str</p>
+<h1>--- OPENLINEAGE CORE BUILDER ---</h1>
+<p>class ColumnInputField(BaseModel):
+    namespace: str
+    name: str
+    field: str</p>
+<p>class ColumnLineageField(BaseModel):
+    inputFields: List[ColumnInputField]
+    transformationDescription: Optional[str] = None
+    transformationType: Optional[str] = None</p>
+<p>class OpenLineageEngine:
+    def <strong>init</strong>(self, endpoint_url: str, api_key: Optional[str] = None):
+        self.endpoint_url = endpoint_url.rstrip("/") + "/api/v1/lineage"
+        self.headers = {"Content-Type": "application/json"}
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"</p>
+<pre><code>def emit_event(
+    self,
+    event_type: str,
+    job_namespace: str,
+    job_name: str,
+    run_id: str,
+    inputs: List[Dict[str, Any]],
+    outputs: List[Dict[str, Any]],
+    run_facets: Optional[Dict[str, Any]] = None,
+    job_facets: Optional[Dict[str, Any]] = None
+) -&gt; requests.Response:
+    """Emits a strictly structured OpenLineage 1.x event payload."""
+    event_payload = {
+      "eventType": event_type,
+      "eventTime": datetime.now(timezone.utc).isoformat(),
+      "run": {
+        "runId": run_id,
+        "facets": run_facets or {}
+      },
+      "job": {
+        "namespace": job_namespace,
+        "name": job_name,
+        "facets": job_facets or {}
+      },
+      "inputs": inputs,
+      "outputs": outputs,
+      "producer": "https://github.com/company/internal-lineage-emitter/v1"
+    }
+
+    logger.info(f"Emitting {event_type} for job '{job_namespace}/{job_name}' [Run: {run_id}]")
+    response = requests.post(
+        self.endpoint_url,
+        headers=self.headers,
+        json=event_payload,
+        timeout=10
+    )
+    if response.status_code not in (200, 201):
+        logger.error(f"Failed emission [{response.status_code}]: {response.text}")
+        response.raise_for_status()
+    return response
+</code></pre>
+<h1>--- EXECUTION DEMO ---</h1>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    MARQUEZ_URL = os.getenv("OPENLINEAGE_URL", "http://localhost:5000")
+    engine = OpenLineageEngine(endpoint_url=MARQUEZ_URL)
+    current_run_id = str(uuid.uuid4())</p>
+<pre><code># 1. Instantiate Custom Run Facet (FinOps)
+finops_facet = FinOpsCostRunFacet(
+    _producer="https://company.internal/tools/finops-tracker",
+    _schemaURL="https://company.internal/schemas/facets/v1-0-0/FinOpsCostRunFacet.json",
+    cloudProvider="AWS",
+    clusterId="j-89234KLMSDF9",
+    instanceType="r5.4xlarge",
+    allocatedCores=16,
+    allocatedMemoryGb=128.0,
+    estimatedRunCostUsd=14.82,
+    costCenter="CC-8492-EU"
+)
+
+# 2. Instantiate Custom Dataset Facet (Data Governance)
+gov_facet = DataGovernanceDatasetFacet(
+    _producer="https://company.internal/tools/gov-crawler",
+    _schemaURL="https://company.internal/schemas/facets/v1-0-0/DataGovernanceDatasetFacet.json",
+    dataClassification="RESTRICTED",
+    piiContained=True,
+    retentionPolicyDays=365,
+    complianceFrameworks=["GDPR", "SOX"],
+    ownerTeam="Platform Data Security"
+)
+
+# 3. Construct Datasets with Column Lineage
+inputs = [
+    {
+        "namespace": "s3://raw-landing-zone",
+        "name": "customer_registrations",
+        "facets": {
+            "schema": {
+                "_producer": "https://company.internal",
+                "_schemaURL": "https://openlineage.io/spec/facets/1-1-1/SchemaDatasetFacet.json",
+                "fields": [
+                    {"name": "raw_user_id", "type": "STRING"},
+                    {"name": "raw_email", "type": "STRING"}
+                ]
+            }
+        }
+    }
+]
+
+outputs = [
+    {
+        "namespace": "snowflake://eu_west_1.snowflakecomputing.com/ANALYTICS",
+        "name": "DIM_CUSTOMERS",
+        "facets": {
+            "custom_data_governance": gov_facet.model_dump(by_alias=True),
+            "columnLineage": {
+                "_producer": "https://company.internal",
+                "_schemaURL": "https://openlineage.io/spec/facets/1-0-1/ColumnLineageDatasetFacet.json",
+                "fields": {
+                    "USER_ID": {
+                        "inputFields": [{"namespace": "s3://raw-landing-zone", "name": "customer_registrations", "field": "raw_user_id"}],
+                        "transformationType": "IDENTITY",
+                        "transformationDescription": "Direct ID mapping"
+                    },
+                    "MASKED_EMAIL": {
+                        "inputFields": [{"namespace": "s3://raw-landing-zone", "name": "customer_registrations", "field": "raw_email"}],
+                        "transformationType": "MASK",
+                        "transformationDescription": "SHA-256 hash applied over raw email field"
+                    }
+                }
+            }
+        }
+    }
+]
+
+# 4. Emit Events (START -&gt; COMPLETE)
+engine.emit_event(
+    event_type="START",
+    job_namespace="security-anonymization",
+    job_name="mask_customer_data_job",
+    run_id=current_run_id,
+    inputs=inputs,
+    outputs=[],
+    run_facets={"finops_cost": finops_facet.model_dump(by_alias=True)}
+)
+
+engine.emit_event(
+    event_type="COMPLETE",
+    job_namespace="security-anonymization",
+    job_name="mask_customer_data_job",
+    run_id=current_run_id,
+    inputs=inputs,
+    outputs=outputs,
+    run_facets={"finops_cost": finops_facet.model_dump(by_alias=True)}
+</code></pre>
+</body>
+</html>

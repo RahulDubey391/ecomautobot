@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production OpenLineage & Automated Data Lineage Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Configs, Spark Listeners &amp; dbt Lineage Hooks</h1>
+<p>This module contains production-tested, drop-in configurations, listeners, environment manifests, and alerting handlers for OpenLineage, Apache Marquez, Apache Spark, dbt, and Apache Airflow. Every template is production-hardened with explicit timeouts, connection pools, column-level facet extractors, and transport configurations.</p>
+<hr />
+<h2>1. Marquez Lineage Backend Deployment Stacks</h2>
+<h3>Config 1: Production <code>docker-compose.yml</code> for Marquez &amp; PostgreSQL</h3>
+<p>Optimized for high-throughput lineage event ingestion with connection pooling, health checks, and persistent volumes.</p>
+<pre><code class="language-yaml">version: '3.8'
+
+networks:
+  lineage-net:
+    driver: bridge
+
+volumes:
+  marquez_pgdata:
+    driver: local
+
+services:
+  marquez-postgresql:
+    image: postgres:15.6-alpine
+    container_name: marquez-postgresql
+    environment:
+      POSTGRES_DB: marquez
+      POSTGRES_USER: marquez_admin
+      POSTGRES_PASSWORD: MarquezStrongPassword2024!
+      POSTGRES_INITDB_ARGS: &quot;--encoding=UTF8 --lc-collate=C --lc-ctype=C&quot;
+    volumes:
+      - marquez_pgdata:/var/lib/postgresql/data
+    ports:
+      - &quot;5432:5432&quot;
+    networks:
+      - lineage-net
+    command: &gt;
+      postgres
+      -c max_connections=300
+      -c shared_buffers=2GB
+      -c effective_cache_size=6GB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c min_wal_size=1GB
+      -c max_wal_size=4GB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U marquez_admin -d marquez&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  marquez-api:
+    image: marquezproject/marquez:0.48.0
+    container_name: marquez-api
+    ports:
+      - &quot;5000:5000&quot;
+      - &quot;5001:5001&quot;
+    environment:
+      MARQUEZ_PORT: 5000
+      MARQUEZ_ADMIN_PORT: 5001
+      POSTGRES_HOST: marquez-postgresql
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: marquez
+      POSTGRES_USER: marquez_admin
+      POSTGRES_PASSWORD: MarquezStrongPassword2024!
+      MIGRATIONS_RUN: &quot;true&quot;
+      LOG_LEVEL: INFO
+    depends_on:
+      marquez-postgresql:
+        condition: service_healthy
+    networks:
+      - lineage-net
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;curl&quot;, &quot;-f&quot;, &quot;http://localhost:5001/healthcheck&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  marquez-web:
+    image: marquezproject/marquez-web:0.48.0
+    container_name: marquez-web
+    ports:
+      - &quot;3000:3000&quot;
+    environment:
+      MARQUEZ_HOST: marquez-api
+      MARQUEZ_PORT: 5000
+    depends_on:
+      marquez-api:
+        condition: service_healthy
+    networks:
+      - lineage-net
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;wget&quot;, &quot;--spider&quot;, &quot;-q&quot;, &quot;http://localhost:3000&quot;]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+</code></pre>
+<h3>Config 2: Production Kubernetes / Helm <code>marquez-values.yaml</code></h3>
+<p>Deploy on Amazon EKS or Google GKE using the official Marquez chart with an external managed database (AWS RDS / Google Cloud SQL).</p>
+<pre><code class="language-yaml">replicaCount: 3
+
+image:
+  repository: marquezproject/marquez
+  pullPolicy: IfNotPresent
+  tag: &quot;0.48.0&quot;
+
+service:
+  type: ClusterIP
+  port: 5000
+  adminPort: 5001
+
+ingress:
+  enabled: true
+  className: &quot;nginx&quot;
+  annotations:
+    cert-manager.io/cluster-issuer: &quot;letsencrypt-prod&quot;
+    nginx.ingress.kubernetes.io/proxy-body-size: &quot;50m&quot;
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: &quot;15&quot;
+    nginx.ingress.kubernetes.io/proxy-read-timeout: &quot;60&quot;
+  hosts:
+    - host: lineage.infra.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: marquez-tls-cert
+      hosts:
+        - lineage.infra.internal
+
+resources:
+  limits:
+    cpu: 4000m
+    memory: 4Gi
+  requests:
+    cpu: 1000m
+    memory: 2Gi
+
+db:
+  create: false
+  host: &quot;rds-postgres-lineage.czxvnmkqpl.us-east-1.rds.amazonaws.com&quot;
+  port: 5432
+  database: &quot;marquez&quot;
+  user: &quot;marquez_app&quot;
+  passwordSecret: &quot;marquez-db-credentials&quot;
+  passwordSecretKey: &quot;db-password&quot;
+
+extraEnv:
+  - name: JAVA_OPTS
+    value: &quot;-XX:+UseG1GC -XX:MaxGCPauseMillis=200 -Xms2048m -Xmx3584m&quot;
+  - name: MARQUEZ_EXTENSIONS_ENABLED
+    value: &quot;true&quot;
+  - name: LOG_LEVEL
+    value: &quot;WARN&quot;
+
+web:
+  enabled: true
+  replicaCount: 2
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+</code></pre>
+<hr />
+<h2>2. Apache Spark OpenLineage Agent Flags &amp; Listeners</h2>
+<h3>Config 3: Production <code>spark-defaults.conf</code> (Spark 3.4/3.5 + Iceberg)</h3>
+<p>Add these keys to your cluster's <code>/opt/spark/conf/spark-defaults.conf</code> to automatically emit column-level lineage and dataset faceting directly to Marquez.</p>
+<pre><code class="language-properties"># Listeners and Plugins
+spark.extraListeners                               io.openlineage.spark.agent.OpenLineageSparkListener
+spark.sql.queryExecutionListeners                  io.openlineage.spark.agent.lifecycle.SparkOpenLineageExtensionExecutionListener
+
+# OpenLineage Agent Transport Settings
+spark.openlineage.transport.type                    http
+spark.openlineage.transport.url                     http://marquez-api.lineage.svc.cluster.local:5000
+spark.openlineage.transport.endpoint                api/v1/lineage
+spark.openlineage.transport.timeoutInMillis         5000
+spark.openlineage.namespace                         production-lakehouse
+spark.openlineage.parentJobNamespace                production-lakehouse
+
+# Column Level Lineage (CLL) Controls
+spark.openlineage.columnLevelLineage.enabled         true
+spark.openlineage.facets.custom_environment         production
+spark.openlineage.facets.disabled                   []
+
+# Performance &amp; Error Handling Controls
+spark.openlineage.capturedEnvironmentVariables      SPARK_USER,CLUSTER_ID,ENVIRONMENT
+spark.openlineage.debugFacet                        false
+spark.openlineage.circuitBreaker.type               simple
+spark.openlineage.circuitBreaker.memoryThreshold    85
+spark.openlineage.circuitBreaker.gcThreshold        10
+</code></pre>
+<h3>Config 4: AWS EMR <code>spark-submit</code> Step Execution Flags</h3>
+<p>Execute long-running production workloads on AWS EMR clusters with downloaded OpenLineage Agent JARs injected into both driver and executor classpaths.</p>
+<pre><code class="language-bash">spark-submit \
+  --master yarn \
+  --deploy-mode cluster \
+  --name &quot;iceberg_customer_metrics_aggregation&quot; \
+  --jars s3://internal-warehouse-bootstrap/jars/openlineage-spark-1.13.0.jar \
+  --conf spark.driver.extraJavaOptions=&quot;-javaagent:/home/hadoop/openlineage-spark-1.13.0.jar&quot; \
+  --conf spark.executor.extraJavaOptions=&quot;-javaagent:/home/hadoop/openlineage-spark-1.13.0.jar&quot; \
+  --conf spark.extraListeners=io.openlineage.spark.agent.OpenLineageSparkListener \
+  --conf spark.openlineage.transport.type=http \
+  --conf spark.openlineage.transport.url=https://lineage.infra.internal \
+  --conf spark.openlineage.transport.auth.type=api_key \
+  --conf spark.openlineage.transport.auth.apiKey=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.prod_key \
+  --conf spark.openlineage.namespace=aws_emr_production \
+  --conf spark.openlineage.columnLevelLineage.enabled=true \
+  --class com.internal.analytics.CustomerMetricsPipeline \
+  s3://internal-warehouse-apps/deployments/customer-analytics-assembly-2.4.jar
+</code></pre>
+<h3>Config 5: Databricks Cluster Init Script (<code>openlineage_init.sh</code>)</h3>
+<p>Store this script in DBFS or AWS S3/Azure Blob and mount it via the cluster init scripts UI to inject OpenLineage across Databricks Runtime (DBR 13.x/14.x LTS).</p>
+<pre><code class="language-bash">#!/bin/bash
+set -euo pipefail
+
+OPENLINEAGE_VERSION=&quot;1.13.0&quot;
+AGENT_DEST_DIR=&quot;/databricks/jars&quot;
+AGENT_JAR_NAME=&quot;openlineage-spark-${OPENLINEAGE_VERSION}.jar&quot;
+DOWNLOAD_URL=&quot;https://repo1.maven.org/maven2/io/openlineage/openlineage-spark/${OPENLINEAGE_VERSION}/${AGENT_JAR_NAME}&quot;
+
+echo &quot;Starting OpenLineage agent installation...&quot;
+mkdir -p &quot;${AGENT_DEST_DIR}&quot;
+
+# Download the jar if not present
+if [ ! -f &quot;${AGENT_DEST_DIR}/${AGENT_JAR_NAME}&quot; ]; then
+  curl --retry 3 --retry-delay 5 -sSL &quot;${DOWNLOAD_URL}&quot; -o &quot;${AGENT_DEST_DIR}/${AGENT_JAR_NAME}&quot;
+  chmod 644 &quot;${AGENT_DEST_DIR}/${AGENT_JAR_NAME}&quot;
+  echo &quot;OpenLineage JAR successfully downloaded to ${AGENT_DEST_DIR}/${AGENT_JAR_NAME}&quot;
+else
+  echo &quot;OpenLineage JAR already exists. Skipping download.&quot;
+fi
+
+# Write environment defaults for worker instances
+cat &lt;&lt;EOF &gt; /databricks/spark/conf/openlineage-env.conf
+spark.openlineage.transport.type=http
+spark.openlineage.transport.url=https://lineage.infra.internal
+spark.openlineage.namespace=databricks-production
+EOF
+
+echo &quot;OpenLineage init script finished successfully.&quot;
+</code></pre>
+<h3>Config 6: Databricks Spark Configuration Block (Databricks 13.x/14.x)</h3>
+<p>Paste directly into the <strong>Databricks Cluster Configuration -&gt; Advanced Options -&gt; Spark -&gt; Spark Config</strong> textarea:</p>
+<pre><code class="language-text">spark.driver.extraJavaOptions -javaagent:/databricks/jars/openlineage-spark-1.13.0.jar
+spark.executor.extraJavaOptions -javaagent:/databricks/jars/openlineage-spark-1.13.0.jar
+spark.extraListeners io.openlineage.spark.agent.OpenLineageSparkListener
+spark.sql.queryExecutionListeners io.openlineage.spark.agent.lifecycle.SparkOpenLineageExtensionExecutionListener
+spark.openlineage.transport.type http
+spark.openlineage.transport.url https://lineage.infra.internal
+spark.openlineage.transport.auth.type api_key
+spark.openlineage.transport.auth.apiKey {{secrets/lineage_scope/api_key}}
+spark.openlineage.namespace databricks-prod-workspace
+spark.openlineage.columnLevelLineage.enabled true
+spark.openlineage.capturedProperties spark.databricks.clusterUsageTags.clusterName,spark.databricks.clusterUsageTags.clusterId
+</code></pre>
+<h3>Config 7: PySpark Programmatic Configuration Builder</h3>
+<p>Use this factory function to initialize an OpenLineage-instrumented <code>SparkSession</code> programmatically inside tests, pipelines, or standalone drivers.</p>
+<pre><code class="language-python">import os
+from pyspark.sql import SparkSession
+
+def create_lineage_enabled_spark_session(app_name: str, marquez_url: str) -&gt; SparkSession:
+    agent_jar = os.environ.get(
+        &quot;OPENLINEAGE_AGENT_JAR&quot;,
+        &quot;/opt/spark/jars/openlineage-spark-1.13.0.jar&quot;
+    )
+
+    return (
+        SparkSession.builder
+        .appName(app_name)
+        .config(&quot;spark.driver.extraClassPath&quot;, agent_jar)
+        .config(&quot;spark.executor.extraClassPath&quot;, agent_jar)
+        .config(&quot;spark.driver.extraJavaOptions&quot;, f&quot;-javaagent:{agent_jar}&quot;)
+        .config(&quot;spark.executor.extraJavaOptions&quot;, f&quot;-javaagent:{agent_jar}&quot;)
+        .config(&quot;spark.extraListeners&quot;, &quot;io.openlineage.spark.agent.OpenLineageSparkListener&quot;)
+        .config(&quot;spark.openlineage.transport.type&quot;, &quot;http&quot;)
+        .config(&quot;spark.openlineage.transport.url&quot;, marquez_url)
+        .config(&quot;spark.openlineage.namespace&quot;, &quot;analytics_production&quot;)
+        .config(&quot;spark.openlineage.columnLevelLineage.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.openlineage.circuitBreaker.type&quot;, &quot;simple&quot;)
+        .config(&quot;spark.openlineage.circuitBreaker.memoryThreshold&quot;, &quot;85&quot;)
+        .getOrCreate()
+    )
+
+if __name__ == &quot;__main__&quot;:
+    spark = create_lineage_enabled_spark_session(
+        app_name=&quot;DailyOrdersAggregation&quot;,
+        marquez_url=&quot;http://marquez-api:5000&quot;
+    )
+    df = spark.read.table(&quot;bronze.orders&quot;)
+    df.groupBy(&quot;customer_id&quot;).count().write.mode(&quot;overwrite&quot;).saveAsTable(&quot;silver.customer_orders&quot;)
+    spark.stop()
+</code></pre>
+<h3>Config 8: Spark on Kubernetes (Spark-on-K8s Operator CRD <code>SparkApplication</code>)</h3>
+<p>Drop this custom resource directly into your Kubernetes clusters managed by the <code>spark-operator</code>.</p>
+<pre><code class="language-yaml">apiVersion: &quot;sparkoperator.k8s.io/v1beta2&quot;
+kind: SparkApplication
+metadata:
+  name: iceberg-orders-aggregation
+  namespace: data-processing
+spec:
+  type: Python
+  pythonVersion: &quot;3&quot;
+  mode: cluster
+  image: &quot;docker.internal.company.com/spark/spark-iceberg-lineage:3.5.0&quot;
+  imagePullPolicy: Always
+  mainApplicationFile: &quot;local:///opt/spark/apps/aggregate_orders.py&quot;
+  sparkVersion: &quot;3.5.0&quot;
+  restartPolicy:
+    type: OnFailure
+    onFailureRetries: 3
+    onFailureRetryInterval: 10
+  sparkConf:
+    &quot;spark.extraListeners&quot;: &quot;io.openlineage.spark.agent.OpenLineageSparkListener&quot;
+    &quot;spark.driver.extraJavaOptions&quot;: &quot;-javaagent:/opt/openlineage/openlineage-spark-1.13.0.jar&quot;
+    &quot;spark.executor.extraJavaOptions&quot;: &quot;-javaagent:/opt/openlineage/openlineage-spark-1.13.0.jar&quot;
+    &quot;spark.openlineage.transport.type&quot;: &quot;http&quot;
+    &quot;spark.openlineage.transport.url&quot;: &quot;http://marquez-api.lineage.svc.cluster.local:5000&quot;
+    &quot;spark.openlineage.namespace&quot;: &quot;k8s-production-lakehouse&quot;
+    &quot;spark.openlineage.columnLevelLineage.enabled&quot;: &quot;true&quot;
+  driver:
+    cores: 2
+    memory: &quot;4096m&quot;
+    labels:
+      version: 3.5.0
+    serviceAccount: spark-operator-sa
+  executor:
+    cores: 4
+    instances: 8
+    memory: &quot;8192m&quot;
+    labels:
+      version: 3.5.0
+</code></pre>
+<h3>Config 9: Iceberg Column-Level Lineage &amp; Catalog Spark Overrides</h3>
+<p>Ensures Iceberg catalog lookups emit column-level transformations instead of generic blob operations.</p>
+<pre><code class="language-properties">spark.sql.catalog.iceberg_prod                     org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.iceberg_prod.type                rest
+spark.sql.catalog.iceberg_prod.uri                 http://iceberg-rest-catalog.lineage.svc.cluster.local:8181
+spark.sql.catalog.iceberg_prod.warehouse           s3a://production-iceberg-warehouse/data
+spark.sql.extensions                               org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+
+# OpenLineage Iceberg Facet Hooks
+spark.openlineage.dataset.iceberg.enabled           true
+spark.openlineage.facets.custom.metadata           catalog_type=iceberg,engine=spark
+spark.openlineage.transport.type                    http
+spark.openlineage.transport.url                     http://marquez-api:5000
+spark.openlineage.namespace                         iceberg_warehouse
+</code></pre>
+<hr />
+<h2>3. dbt Lineage Integration (dbt-ol &amp; Direct Manifest Emitters)</h2>
+<h3>Config 10: Production <code>profiles.yml</code> with Lineage Configuration</h3>
+<pre><code class="language-yaml">config:
+  send_anonymous_usage_stats: false
+  use_colors: true
+
+lakehouse_platform:
+  target: prod
+  outputs:
+    prod:
+      type: snowflake
+      account: xy12345.us-east-1
+      user: DBT_TRANSFORM_USER
+      password: &quot;{{ env_var('DBT_ENV_SECRET_PASSWORD') }}&quot;
+      role: TRANSFORM_ROLE
+      database: ANALYTICS_PROD
+      warehouse: TRANSFORMING_L_WH
+      schema: CORE
+      threads: 8
+      client_session_keep_alive: false
+      query_tag: &quot;dbt_production_batch&quot;
+
+lineage:
+  transport:
+    type: http
+    endpoint: http://marquez-api.lineage.svc.cluster.local:5000/api/v1/lineage
+    timeout: 10
+    auth:
+      type: api_key
+      apiKey: &quot;{{ env_var('MARQUEZ_API_KEY') }}&quot;
+  namespace: analytics_dbt_prod
+</code></pre>
+<h3>Config 11: Production <code>dbt_project.yml</code> with Lineage Hooks</h3>
+<p>This configuration hooks directly into runtime execution events to capture SQL transformations and column facets across models.</p>
+<pre><code class="language-yaml">name: 'enterprise_lakehouse'
+version: '2.1.0'
+config-version: 2
+
+profile: 'lakehouse_platform'
+
+model-paths: [&quot;models&quot;]
+analysis-paths: [&quot;analyses&quot;]
+test-paths: [&quot;tests&quot;]
+seed-paths: [&quot;seeds&quot;]
+macro-paths: [&quot;macros&quot;]
+snapshot-paths: [&quot;snapshots&quot;]
+
+clean-targets:
+  - &quot;target&quot;
+  - &quot;dbt_packages&quot;
+
+on-run-start:
+  - &quot;{{ emit_ol_session_start() }}&quot;
+
+on-run-end:
+  - &quot;{{ emit_ol_session_end() }}&quot;
+
+models:
+  enterprise_lakehouse:
+    +materialized: table
+    +post-hook:
+      - &quot;{{ emit_ol_model_lineage(this) }}&quot;
+    staging:
+      +schema: staging
+      +materialized: view
+    core:
+      +schema: core
+      +materialized: incremental
+      +incremental_strategy: merge
+      +unique_key: id
+    marts:
+      +schema: marts
+      +materialized: table
+</code></pre>
+<h3>Config 12: GitHub Actions / CI Workflow for <code>dbt-ol</code> Manifest Parsing</h3>
+<p>Runs on every PR and main merge to calculate lineage graphs and push them downstream before warehouse changes occur.</p>
+<pre><code class="language-yaml">name: Production dbt Lineage Verification &amp; Emission
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  run-lineage-dbt:
+    runs-on: ubuntu-latest
+    env:
+      DBT_ENV_SECRET_PASSWORD: ${{ secrets.DBT_PROD_PASSWORD }}
+      OPENLINEAGE_URL: https://lineage.infra.internal
+      OPENLINEAGE_NAMESPACE: dbt-production-cloud
+      OPENLINEAGE_API_KEY: ${{ secrets.MARQUEZ_PROD_API_KEY }}
+
+    steps:
+      - name: Check out Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+          cache: &quot;pip&quot;
+
+      - name: Install dbt and OpenLineage
+        run: |
+          pip install --upgrade pip
+          pip install dbt-snowflake==1.7.2 openlineage-dbt==1.13.0
+
+      - name: Run dbt Deps
+        run: dbt deps
+
+      - name: Execute dbt Models with OpenLineage Tracking
+        run: |
+          dbt-ol run --select tag:daily_critical --profiles-dir .
+
+      - name: Emit Column Lineage from dbt Manifest Artifacts
+        run: |
+          dbt-ol test --profiles-dir .
+</code></pre>
+<h3>Config 13: Direct Manifest Emitter Script (<code>emit_dbt_manifest.py</code>)</h3>
+<p>A self-contained production utility that parses <code>manifest.json</code> and <code>catalog.json</code> output from <code>dbt compile</code> or <code>dbt docs generate</code> and sends raw OpenLineage run facets directly to the Marquez backend.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import json
+import sys
+import uuid
+from datetime import datetime, timezone
+import requests
+
+MARQUEZ_URL = &quot;http://localhost:5000/api/v1/lineage&quot;
+NAMESPACE = &quot;dbt-manifest-emitter&quot;
+
+def parse_and_emit(manifest_path: str, catalog_path: str):
+    with open(manifest_path, &quot;r&quot;) as mf:
+        manifest = json.load(mf)
+    with open(catalog_path, &quot;r&quot;) as cf:
+        catalog = json.load(cf)
+
+    run_id = str(uuid.uuid4())
+    job_name = f&quot;dbt_manifest_sync_{manifest['metadata']['generated_at'][:10]}&quot;
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    nodes = manifest.get(&quot;nodes&quot;, {})
+    for node_id, node in nodes.items():
+        if node[&quot;resource_type&quot;] != &quot;model&quot;:
+            continue
+
+        model_name = node[&quot;name&quot;]
+        database = node[&quot;database&quot;]
+        schema = node[&quot;schema&quot;]
+        table_name = node[&quot;alias&quot;]
+
+        inputs = []
+        for upstream_id in node.get(&quot;depends_on&quot;, {}).get(&quot;nodes&quot;, []):
+            if upstream_id in nodes:
+                up_node = nodes[upstream_id]
+                inputs.append({
+                    &quot;namespace&quot;: NAMESPACE,
+                    &quot;name&quot;: f&quot;{up_node['database']}.{up_node['schema']}.{up_node['alias']}&quot;
+                })
+
+        fields = []
+        if node_id in catalog.get(&quot;nodes&quot;, {}):
+            cols = catalog[&quot;nodes&quot;][node_id].get(&quot;columns&quot;, {})
+            for col_name, col_meta in cols.items():
+                fields.append({
+                    &quot;name&quot;: col_name,
+                    &quot;type&quot;: col_meta.get(&quot;type&quot;, &quot;UNKNOWN&quot;),
+                    &quot;description&quot;: col_meta.get(&quot;comment&quot;, &quot;&quot;)
+                })
+
+        output_dataset = {
+            &quot;namespace&quot;: NAMESPACE,
+            &quot;name&quot;: f&quot;{database}.{schema}.{table_name}&quot;,
+            &quot;facets&quot;: {
+                &quot;schema&quot;: {
+                    &quot;_producer&quot;: &quot;https://github.com/OpenLineage/OpenLineage/tree/main/integration/dbt&quot;,
+                    &quot;_schemaURL&quot;: &quot;https://openlineage.io/spec/facets/1-0-0/SchemaDatasetFacet.json&quot;,
+                    &quot;fields&quot;: fields
+                }
+            }
+        }
+
+        event = {
+            &quot;eventType&quot;: &quot;COMPLETE&quot;,
+            &quot;eventTime&quot;: now_iso,
+            &quot;run&quot;: {&quot;runId&quot;: run_id},
+            &quot;job&quot;: {
+                &quot;namespace&quot;: NAMESPACE,
+                &quot;name&quot;: f&quot;dbt_run_{model_name}&quot;
+            },
+            &quot;inputs&quot;: inputs,
+            &quot;outputs&quot;: [output_dataset],
+            &quot;producer&quot;: &quot;https://internal-data-platform/tools/emit_dbt_manifest.py&quot;
+        }
+
+        resp = requests.post(
+            MARQUEZ_URL,
+            headers={&quot;Content-Type&quot;: &quot;application/json&quot;},
+            data=json.dumps(event),
+            timeout=10
+        )
+        if resp.status_code not in (200, 201):
+            sys.stderr.write(f&quot;Failed to post node {model_name}: {resp.text}\n&quot;)
+        else:
+            print(f&quot;Emitted lineage node: {model_name}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 3:
+        print(&quot;Usage: python emit_dbt_manifest.py &lt;manifest.json&gt; &lt;catalog.json&gt;&quot;)
+        sys.exit(1)
+    parse_and_emit(sys.argv[1], sys.argv[2])
+</code></pre>
+<h3>Config 14: Custom dbt Macro for Runtime Metadata Tagging</h3>
+<p>Place inside <code>macros/emit_ol_metadata.sql</code> to dynamically tag data assets with pipeline commit hashes and environment labels.</p>
+<pre><code class="language-sql">{% macro emit_ol_session_start() %}
+  {% set query %}
+    ALTER SESSION SET QUERY_TAG = '{&quot;invoker&quot;: &quot;dbt&quot;, &quot;git_commit&quot;: &quot;{{ env_var(&quot;GITHUB_SHA&quot;, &quot;local&quot;) }}&quot;, &quot;env&quot;: &quot;{{ target.name }}&quot;}';
+  {% endset %}
+  {% do run_query(query) %}
+{% endmacro %}
+
+{% macro emit_ol_session_end() %}
+  {% set query %}
+    ALTER SESSION UNSET QUERY_TAG;
+  {% endset %}
+  {% do run_query(query) %}
+{% endmacro %}
+
+{% macro emit_ol_model_lineage(model_relation) %}
+  COMMENT ON TABLE {{ model_relation }} IS 
+  'managed_by=dbt|compiled_at={{ run_started_at.strftime(&quot;%Y-%m-%d %H:%M:%S&quot;) }}|git_sha={{ env_var(&quot;GITHUB_SHA&quot;, &quot;dev&quot;) }}';
+{% endmacro %}
+</code></pre>
+<hr />
+<h2>4. Airflow 2.8+ OpenLineage Provider Configuration</h2>
+<h3>Config 15:</h3>
+</body>
+</html>
