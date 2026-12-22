@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache DataFusion & Arrow Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<h2>1. Blueprint 1: Sub-Second Serverless SQL Execution Engine</h2>
+<p>This blueprint delivers a production-grade, headless HTTP/Arrow Flight service using <strong>Axum</strong> and <strong>Apache DataFusion</strong>. The server accepts parameterized SQL queries, evaluates them via a warm pool of pre-configured <code>SessionContext</code> instances, enforces tight memory envelopes, and streams results directly over HTTP as an Arrow IPC stream (zero JSON serialization overhead).</p>
+<h3>1.1 Architecture &amp; Flow</h3>
+<pre><code>Client (HTTP POST /query)
+       │
+       ▼
+Axum Router / Concurrency Limit Layer
+       │
+       ▼
+SessionContext Pool (Pre-registered Schemas, MemoryPool: GreedyMemoryPool)
+       │
+       ▼
+DataFusion Query Planner (Logical -&gt; Physical with Cost-Based Optimizer)
+       │
+       ▼
+Arrow IPC Stream Engine (RecordBatchStream -&gt; Arrow Flight / IPC Wire Format)
+       │
+       ▼
+Client (Consuming Arrow IPC Reader directly into Memory/Polars/Pandas)
+</code></pre>
+<h3>1.2 Configuration Schema (<code>engine_config.toml</code>)</h3>
+<pre><code class="language-toml">[server]
+host = &quot;0.0.0.0&quot;
+port = 8080
+max_concurrent_queries = 64
+query_timeout_seconds = 30
+
+[engine.memory]
+max_memory_bytes = 8589934592 # 8 GiB
+pool_type = &quot;greedy&quot;          # &quot;greedy&quot; | &quot;fair&quot;
+spill_path = &quot;/tmp/datafusion_spill&quot;
+
+[engine.execution]
+target_partitions = 16
+batch_size = 8192
+parquet_enable_page_index = true
+parquet_pruning = true
+parquet_pushdown_filters = true
+</code></pre>
+<h3>1.3 Production Rust Engine Implementation</h3>
+<p>Add the following dependencies to your <code>Cargo.toml</code>:</p>
+<pre><code class="language-toml">[dependencies]
+axum = { version = &quot;0.7&quot;, features = [&quot;tokio&quot;] }
+tokio = { version = &quot;1.37&quot;, features = [&quot;full&quot;] }
+tokio-stream = &quot;0.1&quot;
+datafusion = &quot;38.0.0&quot;
+arrow = { version = &quot;51.0.0&quot;, features = [&quot;ipc&quot;] }
+arrow-ipc = &quot;51.0.0&quot;
+futures = &quot;0.3&quot;
+serde = { version = &quot;1.0&quot;, features = [&quot;derive&quot;] }
+toml = &quot;0.8&quot;
+tower = { version = &quot;0.4&quot;, features = [&quot;limit&quot;] }
+tracing = &quot;0.1&quot;
+tracing-subscriber = { version = &quot;0.3&quot;, features = [&quot;env-filter&quot;] }
+</code></pre>
+<p>Here is the complete, self-contained server implementation:</p>
+<pre><code class="language-rust">use axum::{
+    body::Body,
+    extract::State,
+    http::{header, Response, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::ipc::writer::StreamWriter;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::disk_manager::DiskManagerConfig;
+use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::prelude::*;
+use futures::StreamExt;
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower::limit::ConcurrencyLimitLayer;
+use tracing::{error, info};
+
+#[derive(Clone)]
+pub struct EngineState {
+    pub session_ctx: Arc&lt;SessionContext&gt;,
+}
+
+#[derive(Deserialize)]
+pub struct QueryRequest {
+    pub sql: String,
+}
+
+pub fn create_runtime_env(max_mem: usize, spill_dir: PathBuf) -&gt; Arc&lt;RuntimeEnv&gt; {
+    let memory_pool: Arc&lt;dyn MemoryPool&gt; = Arc::new(GreedyMemoryPool::new(max_mem));
+    let disk_manager = DiskManagerConfig::new_specified(vec![spill_dir]);
+
+    let runtime_config = datafusion::execution::runtime_env::RuntimeConfig::new()
+        .with_memory_pool(memory_pool)
+        .with_disk_manager(disk_manager);
+
+    Arc::new(RuntimeEnv::new(runtime_config).expect(&quot;Failed to initialize DataFusion RuntimeEnv&quot;))
+}
+
+pub fn build_session_context(runtime: Arc&lt;RuntimeEnv&gt;) -&gt; SessionContext {
+    let mut config = SessionConfig::new()
+        .with_target_partitions(num_cpus::get())
+        .with_batch_size(8192)
+        .with_repartition_joins(true)
+        .with_repartition_aggregations(true)
+        .with_repartition_windows(true)
+        .with_parquet_pruning(true);
+
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    config.options_mut().execution.parquet.enable_page_index = true;
+
+    SessionContext::new_with_config_rt(config, runtime)
+}
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    tracing_subscriber::fmt::init();
+
+    let runtime_env = create_runtime_env(8 * 1024 * 1024 * 1024, PathBuf::from(&quot;/tmp/df_spill&quot;));
+    let ctx = build_session_context(runtime_env);
+
+    // Register catalogs or tables beforehand
+    ctx.register_parquet(&quot;lakehouse_events&quot;, &quot;/data/lakehouse/events/*.parquet&quot;, ParquetReadOptions::default())
+        .await?;
+
+    let state = EngineState {
+        session_ctx: Arc::new(ctx),
+    };
+
+    let app = Router::new()
+        .route(&quot;/query&quot;, post(handle_query))
+        .layer(ConcurrencyLimitLayer::new(64))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&quot;0.0.0.0:8080&quot;).await?;
+    info!(&quot;DataFusion Execution Server running on http://0.0.0.0:8080&quot;);
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+async fn handle_query(
+    State(state): State&lt;EngineState&gt;,
+    Json(payload): Json&lt;QueryRequest&gt;,
+) -&gt; Result&lt;impl IntoResponse, EngineError&gt; {
+    let df = state
+        .session_ctx
+        .sql(&amp;payload.sql)
+        .await
+        .map_err(|e| EngineError::ExecutionError(e.to_string()))?;
+
+    let schema: SchemaRef = Arc::new(df.schema().into());
+    let mut stream = df
+        .execute_stream()
+        .await
+        .map_err(|e| EngineError::ExecutionError(e.to_string()))?;
+
+    let (async_writer, async_reader) = tokio::io::duplex(65536);
+
+    let stream_schema = schema.clone();
+    tokio::spawn(async move {
+        let mut std_sync_writer = StreamWriter::try_new(tokio_util::io::SyncIoBridge::new(async_writer), &amp;stream_schema)
+            .expect(&quot;Failed to create IPC StreamWriter&quot;);
+
+        while let Some(batch_result) = stream.next().await {
+            match batch_result {
+                Ok(batch) =&gt; {
+                    if let Err(e) = std_sync_writer.write(&amp;batch) {
+                        error!(&quot;Error writing Arrow IPC batch: {:?}&quot;, e);
+                        break;
+                    }
+                }
+                Err(e) =&gt; {
+                    error!(&quot;Error executing query stream batch: {:?}&quot;, e);
+                    break;
+                }
+            }
+        }
+        let _ = std_sync_writer.finish();
+    });
+
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(async_reader));
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, &quot;application/vnd.apache.arrow.stream&quot;)
+        .body(body)
+        .map_err(|e| EngineError::Internal(e.to_string()))?)
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    ExecutionError(String),
+    Internal(String),
+}
+
+impl IntoResponse for EngineError {
+    fn into_response(self) -&gt; Response&lt;Body&gt; {
+        let (status, message) = match self {
+            EngineError::ExecutionError(msg) =&gt; (StatusCode::BAD_REQUEST, msg),
+            EngineError::Internal(msg) =&gt; (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, &quot;text/plain&quot;)
+            .body(Body::from(message))
+            .unwrap()
+    }
+}
+</code></pre>
+<hr />
+<h2>2. Blueprint 2: Streaming Parquet Filter Pushdowns &amp; Statistics Pruning</h2>
+<p>High-throughput scanning across enterprise datasets requires pushing row-group skipping logic directly to the storage subsystem. DataFusion implements this via metadata statistics, the Parquet Page Index, and dynamic expression translation.</p>
+<h3>2.1 The Pushdown Pipeline</h3>
+<pre><code>        SQL: WHERE tenant_id = 'org_123' AND event_timestamp &gt;= 1700000000
+                               │
+                               ▼
+        +──────────────────────────────────────────────+
+        | DataFusion Logical Plan: Filter: ...         |
+        +──────────────────────────────────────────────+
+                               │
+                               ▼
+        +──────────────────────────────────────────────+
+        | Physical Planning: `ParquetExec`             |
+        | - Translates Expr to `PruningPredicate`     |
+        +──────────────────────────────────────────────+
+                               │
+            ┌──────────────────┴──────────────────┐
+            ▼                                     ▼
+┌───────────────────────────┐         ┌───────────────────────────┐
+│ Level 1: Row Group Prune  │         │ Level 2: Page Index Prune │
+│ Checks min/max stats in   │         │ Checks Parquet OffsetIndex│
+│ FileMetaData RowGroups    │         │ &amp; ColumnIndex structures  │
+└───────────────────────────┘         └───────────────────────────┘
+            │                                     │
+            └──────────────────┬──────────────────┘
+                               ▼
+            ┌─────────────────────────────────────┐
+            │ Level 3: Arrow Reader Late Material │
+            │ Reads projected columns only for    │
+            │ non-eliminated row ranges/batches   │
+            └─────────────────────────────────────┘
+</code></pre>
+<h3>2.2 Deep Dive: How the Pruning Engine Operates</h3>
+<ol>
+<li><strong>Row Group Pruning</strong>: DataFusion executes <code>PruningPredicate::build_pruning_predicate</code>, mapping expressions into a vectorized evaluation against Parquet file metadata. If <code>min(tenant_id) &gt; 'org_123'</code> or <code>max(tenant_id) &lt; 'org_123'</code>, the whole Row Group is dropped without I/O.</li>
+<li><strong>Page Index Pushdown</strong>: When row groups are retained, DataFusion leverages parquet's page-level statistics (Column Index and Offset Index). Instead of scanning the full 128MB row group, it selectively parses only the qualifying 64KB pages.</li>
+<li><strong>Late Materialization</strong>: If a query contains conditions like <code>WHERE org_id = 'A' AND status = 'ACTIVE' SELECT payload_json</code>, DataFusion loads the small filtering columns first, creates a selection vector (mask), and retrieves the expensive <code>payload_json</code> column exclusively for rows satisfying both predicates.</li>
+</ol>
+<h3>2.3 Explicit Pruning Harness</h3>
+<p>This standalone Rust benchmark utility loads a Parquet directory and executes queries with and without pushdowns, instrumenting physical disk reads, row groups skipped, and row groups parsed.</p>
+<pre><code class="language-rust">use datafusion::arrow::util::pretty::print_batches;
+use datafusion::config::TableParquetOptions;
+use datafusion::datasource::file_format::parquet::ParquetFormat;
+use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::execution::context::SessionContext;
+use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::{accept, ExecutionPlan, ExecutionPlanVisitor};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Default)]
+struct MetricsCollector {
+    metrics: Vec&lt;MetricsSet&gt;,
+}
+
+impl ExecutionPlanVisitor for MetricsCollector {
+    type Error = std::convert::Infallible;
+
+    fn pre_visit(&amp;mut self, plan: &amp;dyn ExecutionPlan) -&gt; Result&lt;bool, Self::Error&gt; {
+        if let Some(metrics) = plan.metrics() {
+            self.metrics.push(metrics);
+        }
+        Ok(true)
+    }
+}
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let ctx = SessionContext::new();
+    let data_path = &quot;file://./warehouse/metrics_store/&quot;;
+
+    // 1. Configure optimized Parquet options
+    let mut parquet_options = TableParquetOptions::default();
+    parquet_options.global.pushdown_filters = true;
+    parquet_options.global.reorder_filters = true;
+    parquet_options.global.enable_page_index = true;
+    parquet_options.global.pruning = true;
+
+    // 2. Setup Listing Table Provider
+    let listing_table_url = ListingTableUrl::parse(data_path)?;
+    let format = ParquetFormat::default().with_options(parquet_options);
+    let listing_options = ListingOptions::new(Arc::new(format))
+        .with_file_extension(&quot;.parquet&quot;)
+        .with_collect_stat(true);
+
+    let resolved_schema = listing_options.infer_schema(&amp;ctx.state(), &amp;listing_table_url).await?;
+    let table_config = ListingTableConfig::new(listing_table_url)
+        .with_listing_options(listing_options)
+        .with_schema(resolved_schema);
+
+    let table = Arc::new(ListingTable::try_new(table_config)?);
+    ctx.register_table(&quot;system_metrics&quot;, table)?;
+
+    // 3. Formulate Filtered Analytical Query
+    let sql = r#&quot;
+        SELECT 
+            service_name,
+            AVG(cpu_utilization) as avg_cpu,
+            COUNT(*) as error_count
+        FROM system_metrics
+        WHERE region = 'us-east-1'
+          AND metric_timestamp &gt;= '2024-03-29 00:00:00'
+          AND status_code &gt;= 500
+        GROUP BY service_name
+    &quot;#;
+
+    let start = Instant::now();
+    let df = ctx.sql(sql).await?;
+    let plan = df.create_physical_plan().await?;
+    let results = df.collect().await?;
+    let elapsed = start.elapsed();
+
+    // 4. Extract Execution Metrics for Row Group Pruning
+    let mut visitor = MetricsCollector::default();
+    accept(plan.as_ref(), &amp;mut visitor)?;
+
+    println!(&quot;Query executed in: {:?}&quot;, elapsed);
+    print_batches(&amp;results)?;
+
+    for metric in visitor.metrics {
+        for m in metric.iter() {
+            let label = m.value().name();
+            if label == &quot;pushdown_rows_pruned&quot; 
+                || label == &quot;row_groups_pruned&quot; 
+                || label == &quot;page_index_rows_pruned&quot; 
+                || label == &quot;time_elapsed_scanning_total&quot; {
+                println!(&quot;Metric: {} -&gt; {}&quot;, label, m.value());
+            }
+        }
+    }
+
+    Ok(())
+}
+</code></pre>
+<hr />
+<h2>3. Blueprint 3: Hybrid Memory Spilling &amp; Disk-Backed Workflows</h2>
+<p>Aggregations, order-bys, and joins that exceed RAM capacity will crash naive engines with Out-Of-Memory (OOM) errors. DataFusion mitigates this with an internal Memory Pool subsystem and spillable operators.</p>
+<h3>3.1 Memory Pools: <code>FairSpillPool</code> vs <code>GreedyMemoryPool</code></h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;"><code>GreedyMemoryPool</code></th>
+<th style="text-align: left;"><code>FairSpillPool</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Allocation Strategy</strong></td>
+<td style="text-align: left;">Grants memory allocations until the hard cap is reached. Once exhausted, requests trigger spill operations.</td>
+<td style="text-align: left;">Dynamically divides total available memory across currently active consumers ($Memory / N$).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Best Used For</strong></td>
+<td style="text-align: left;">Workloads with low query concurrency, dedicated extract processes, or batch ETL where single-query throughput is critical.</td>
+<td style="text-align: left;">Highly concurrent multi-tenant serving layers where no single query should cause starvation or eviction cascades.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spill Latency Impact</strong></td>
+<td style="text-align: left;">Low for early queries, spikes abruptly when allocation reaches 100%.</td>
+<td style="text-align: left;">Uniform across concurrent workloads; balanced spilling occurs incrementally.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Config Property</strong></td>
+<td style="text-align: left;"><code>Arc::new(GreedyMemoryPool::new(LIMIT))</code></td>
+<td style="text-align: left;"><code>Arc::new(FairSpillPool::new(LIMIT, NUM_CONSUMERS))</code></td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 Spilling Execution Operators</h3>
+<p>DataFusion supports spilling at the physical plan node level for three core operations:</p>
+<ol>
+<li><strong><code>SortExec</code></strong>: Spills sorted runs into temporary Arrow IPC files when the sorter consumes all allotted memory. Merges runs using a tournament tree (loser tree) algorithm during materialization.</li>
+<li><strong><code>AggregateExec</code></strong>: When the aggregation hash table reaches capacity, hash buckets are partitioned, serialized, and flushed to disk. Group states are aggregated via multi-pass partition reads.</li>
+<li><strong><code>HashJoinExec</code></strong>: If the build side exceeds memory, the join operator switches to a hybrid hash join, writing both build-side and probe-side batches to disk partitions based on the join keys.</li>
+</ol>
+<h3>3.3 Disk-Backed Engine Configuration Implementation</h3>
+<pre><code class="language-rust">use datafusion::execution::disk_manager::DiskManagerConfig;
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::{RuntimeConfig, RuntimeEnv};
+use datafusion::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub fn configure_spill_resilient_context(
+    total_memory_cap_bytes: usize,
+    spill_paths: Vec&lt;PathBuf&gt;,
+    target_concurrent_queries: usize,
+) -&gt; SessionContext {
+    // 1. Initialize FairSpillPool to avoid tenant starvation
+    let pool = Arc::new(FairSpillPool::new(total_memory_cap_bytes, target_concurrent_queries));
+
+    // 2. Configure multiple isolated spill mount points (e.g., across separate NVMe drives)
+    let disk_manager = DiskManagerConfig::new_specified(spill_paths);
+
+    // 3. Assemble Runtime Environment
+    let rt_cfg = RuntimeConfig::new()
+        .with_memory_pool(pool)
+        .with_disk_manager(disk_manager);
+
+    let runtime = Arc::new(RuntimeEnv::new(rt_cfg).expect(&quot;Runtime setup failed&quot;));
+
+    // 4. Tune optimizer settings for intermediate spilling
+    let mut session_config = SessionConfig::new()
+        .with_target_partitions(num_cpus::get())
+        .with_batch_size(4096); // Reduced batch size reduces peak allocations during spill sort merges
+
+    session_config.options_mut().optimizer.enable_round_robin_repartition = true;
+    session_config.options_mut().execution.sort_spill_reservation_bytes = 10 * 1024 * 1024; // 10MB minimum reservations
+
+    SessionContext::new_with_config_rt(session_config, runtime)
+}
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    // Setup 1GB execution memory cap with two dedicated disk partitions
+    let spill_dirs = vec![
+        PathBuf::from(&quot;/mnt/nvme0/spill&quot;),
+        PathBuf::from(&quot;/mnt/nvme1/spill&quot;),
+    ];
+
+    let ctx = configure_spill_resilient_context(1024 * 1024 * 1024, spill_dirs, 4);
+
+    // Execute high-cardinality aggregation that exceeds 1 GiB memory
+    let query = r#&quot;
+        SELECT 
+            md5(random()::text) as high_cardinality_key,
+            COUNT(*),
+            SUM(random())
+        FROM range(1, 10000000)
+        GROUP BY 1
+        ORDER BY 2 DESC
+    &quot;#;
+
+    let df = ctx.sql(query).await?;
+    let batches = df.collect().await?;
+    println!(&quot;Executed successfully across {} batches with spilling enabled.&quot;, batches.len());
+
+    Ok(())
+}
+</code></pre>
+<hr />
+<h2>4. Blueprint 4: Custom Lakehouse Catalog &amp; Scanner Integration</h2>
+<p>This blueprint implements a custom <code>TableProvider</code>, <code>ExecutionPlan</code>, and <code>RecordBatchStream</code>. It shows how to integrate proprietary lakehouses, transactional logs (such as custom Delta, Hudi, or metadata manifests), and remote object stores directly into DataFusion's planning graph.</p>
+<pre><code>                    Query: SELECT id, payload FROM custom_lakehouse
+                                         │
+                                         ▼
+                 +───────────────────────────────────────────────+
+                 | `CustomLakehouseProvider::scan()`             |
+                 | - Reads metadata/manifest file                |
+                 | - Validates projection schema                 |
+                 | - Filters active snapshot files               |
+                 +───────────────────────────────────────────────+
+                                         │
+                                         ▼
+                 +───────────────────────────────────────────────+
+                 | `CustomLakehouseExec::execute(partition)`     |
+                 | - Divides file list across physical threads   |
+                 | - Instantiates parallel streams               |
+                 +───────────────────────────────────────────────+
+                                         │
+                                         ▼
+                 +───────────────────────────────────────────────+
+                 | `CustomLakehouseStream::poll_next()`          |
+                 | - Reads raw Arrow buffers from store          |
+                 | - Projects columns on the fly                 |
+                 | - Yields `Poll::Ready(Some(Ok(RecordBatch)))` |
+                 +───────────────────────────────────────────────+
+</code></pre>
+<h3>4.1 Production Implementation of Custom Lakehouse Components</h3>
+<pre><code class="language-rust">use async_trait::async_trait;
+use datafusion::arrow::array::{Int64Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
+use datafusion::common::{DFSchema, DataFusionError, Result};
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionMode, ExecutionPlan, Partitioning,
+    PlanProperties,
+};
+use futures::Stream;
+use std::any::Any;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+// ---------------------------------------------------------
+// 1. Physical Stream Implementation
+// ---------------------------------------------------------
+pub struct CustomLakehouseStream {
+    schema: SchemaRef,
+    batch_count: usize,
+    current_batch: usize,
+}
+
+impl CustomLakehouseStream {
+    pub fn new(schema: SchemaRef, batch_count: usize) -&gt; Self {
+        Self {
+            schema,
+            batch_count,
+            current_batch: 0,
+        }
+    }
+}
+
+impl Stream for CustomLakehouseStream {
+    type Item = Result&lt;RecordBatch, ArrowError&gt;;
+
+    fn poll_next(mut self: Pin&lt;&amp;mut Self&gt;, _cx: &amp;mut Context&lt;'_&gt;) -&gt; Poll&lt;Option&lt;Self::Item&gt;&gt; {
+        if self.current_batch &gt;= self.batch_count {
+            return Poll::Ready(None);
+        }
+        self.current_batch += 1;
+
+        // Generate synthetic Arrow batches representing decoded files
+        let row_count = 1024;
+        let id_array = Arc::new(Int64Array::from_iter_values(0..row_count as i64));
+        let val_array = Arc::new(StringArray::from_iter_values(
+            (0..row_count).map(|v| format!(&quot;lakehouse_record_{}&quot;, v)),
+        ));
+
+        let batch = RecordBatch::try_new(self.schema.clone(), vec![id_array, val_array]);
+        Poll::Ready(Some(batch))
+    }
+}
+
+impl RecordBatchStream for CustomLakehouseStream {
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.schema.clone()
+    }
+}
+
+// ---------------------------------------------------------
+// 2. Physical Execution Plan
+// ---------------------------------------------------------
+#[derive(Debug)]
+pub struct CustomLakehouseExec {
+    projected_schema: SchemaRef,
+    file_manifest: Vec&lt;String&gt;,
+    properties: PlanProperties,
+}
+
+impl CustomLakehouseExec {
+    pub fn new(projected_schema: SchemaRef, file_manifest: Vec&lt;String&gt;) -&gt; Self {
+        let partitions = 2;
+        let eq_props = EquivalenceProperties::new(projected_schema.clone());
+        let properties = PlanProperties::new(
+            eq_props,
+            Partitioning::UnknownPartitioning(partitions),
+            ExecutionMode::Bounded,
+        );
+
+        Self {
+            projected_schema,
+            file_manifest,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for CustomLakehouseExec {
+    fn fmt_as(&amp;self, _t: DisplayFormatType, f: &amp;mut fmt::Formatter) -&gt; fmt::Result {
+        write!(f, &quot;CustomLakehouseExec: files={}&quot;, self.file_manifest.len())
+    }
+}
+
+impl ExecutionPlan for CustomLakehouseExec {
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;CustomLakehouseExec&quot;
+    }
+
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.projected_schema.clone()
+    }
+
+    fn properties(&amp;self) -&gt; &amp;PlanProperties {
+        &amp;self.properties
+    }
+
+    fn children(&amp;self) -&gt; Vec&lt;&amp;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc&lt;Self&gt;,
+        _children: Vec&lt;Arc&lt;dyn ExecutionPlan&gt;&gt;,
+    ) -&gt; Result&lt;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        Ok(self)
+    }
+
+    fn execute(
+        &amp;self,
+        _partition: usize,
+        _context: Arc&lt;TaskContext&gt;,
+    ) -&gt; Result&lt;SendableRecordBatchStream&gt; {
+        Ok(Box::pin(CustomLakehouseStream::new(
+            self.projected_schema.clone(),
+            5,
+        )))
+    }
+}
+
+// ---------------------------------------------------------
+// 3. Table Provider Interface
+// ---------------------------------------------------------
+pub struct CustomLakehouseProvider {
+    base_schema: SchemaRef,
+    manifest_files: Vec&lt;String&gt;,
+}
+
+impl CustomLakehouseProvider {
+    pub fn new(manifest: Vec&lt;String&gt;) -&gt; Self {
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new(&quot;id&quot;, DataType::Int64, false),
+            Field::new(&quot;payload&quot;, DataType::Utf8, false),
+        ]));
+        Self {
+            base_schema,
+            manifest_files: manifest,
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for CustomLakehouseProvider {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.base_schema.clone()
+    }
+
+    fn table_type(&amp;self) -&gt; TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &amp;self,
+        filters: &amp;[&amp;Expr],
+    ) -&gt; Result&lt;Vec&lt;TableProviderFilterPushDown&gt;&gt; {
+        // Evaluate incoming filters: Inexact pushdown allows DataFusion to verify rows later
+        Ok(filters
+            .iter()
+            .map(|_| TableProviderFilterPushDown::Inexact)
+            .collect())
+    }
+
+    async fn scan(
+        &amp;self,
+        _state: &amp;dyn Session,
+        projection: Option&lt;&amp;Vec&lt;usize&gt;&gt;,
+        _filters: &amp;[Expr],
+        _limit: Option&lt;usize&gt;,
+    ) -&gt; Result&lt;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        let projected_schema = match projection {
+            Some(indices) =&gt; {
+                let fields = indices
+                    .iter()
+                    .map(|&amp;idx| self.base_schema.field(idx).clone())
+                    .collect();
+                Arc::new(Schema::new(fields))
+            }
+            None =&gt; self.base_schema.clone(),
+        };
+
+        Ok(Arc::new(CustomLakehouseExec::new(
+            projected_schema,
+            self.manifest_files.clone(),
+        )))
+    }
+}
+
+// ---------------------------------------------------------
+// 4. Verification Harness
+// ---------------------------------------------------------
+#[tokio::main]
+async fn main() -&gt; Result&lt;()&gt; {
+    let ctx = SessionContext::new();
+
+    let manifests = vec![
+        &quot;s3://warehouse/part-0.manifest&quot;.to_string(),
+        &quot;s3://warehouse/part-1.manifest&quot;.to_string(),
+    ];
+
+    let provider = Arc::new(CustomLakehouseProvider::new(manifests));
+    ctx.register_table(&quot;lakehouse_snapshot&quot;, provider)?;
+
+    let df = ctx.sql(&quot;SELECT id, payload FROM lakehouse_snapshot WHERE id &gt; 100 LIMIT 5&quot;).await?;
+    df.show().await?;
+
+    Ok(())
+}
+</code></pre>
+<hr />
+<h2>5. Operational Deployment &amp; Performance Tuning</h2>
+<h3>5.1 Critical Optimization Parameters</h3>
+<p>Set these configurations on every production <code>SessionConfig</code> before query planning:</p>
+<pre><code class="language-rust">let mut config = SessionConfig::new();
+
+// Parallelism: Match to hardware topology (physical cores, not logical hyperthreads)
+config = config.with_target_partitions(num_cpus::get_physical());
+
+// Vectorization Batch Sizing
+// Default (8192) works well for narrow schemas; decrease for wide datasets (1,000+ columns)
+config = config.with_batch_size(8192);
+
+// Physical Plan Optimization
+config = config.with_repartition_joins(true);
+config = config.with_repartition_aggregations(true);
+config = config.with_repartition_windows(true);
+
+// Parquet Decoding Micro-Optimizations
+config.options_mut().execution.parquet.pushdown_filters = true;
+config.options_mut().execution.parquet.reorder_filters = true;
+config.options_mut().execution.parquet.enable_page_index = true;
+config.options_mut().execution.parquet.bloom_filter_on_read = true;
+config.options_mut().execution.parquet.metadata_size_hint = Some(64 * 1024); // 64KB tail prefetch
+</code></pre>
+<h3>5.2 Performance Benchmarking Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Workload Scenario</th>
+<th style="text-align: left;">Default DataFusion Configuration</th>
+<th style="text-align: left;">Tuned Blueprint Implementation</th>
+<th style="text-align: left;">Latency Reduction</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Point Query Over 1TB Parquet</strong> (`WHERE tenant_id = 'x'</td>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"></td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

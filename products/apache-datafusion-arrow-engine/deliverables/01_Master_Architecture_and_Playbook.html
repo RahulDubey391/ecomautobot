@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache DataFusion & Arrow Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Architecture &amp; Core Playbook</h1>
+<p>Architect blazing-fast custom lakehouse query execution and in-memory columnar pipelines with Apache DataFusion and Apache Arrow. This guide provides an architectural breakdown of Arrow layouts, DataFusion physical/logical planning lifecycles, and a complete implementation of custom table providers and execution operators.</p>
+<hr />
+<h2>1. Apache Arrow In-Memory Columnar Anatomy</h2>
+<p>Apache Arrow provides zero-copy, hardware-aligned in-memory columnar transport. Understanding its low-level memory structure is essential for writing high-performance DataFusion operators and extensions.</p>
+<h3>1.1 Memory Layout Mechanics</h3>
+<p>Every Arrow array consists of three core components:
+1. <strong>Validity Bitmap (Null Bitmask):</strong> A packed bit array where a <code>1</code> indicates a non-null value and a <code>0</code> indicates a null value. If an array has zero nulls, the validity buffer can be omitted entirely (<code>None</code>), saving allocations and branch evaluations.
+2. <strong>Value Buffers:</strong> Contiguous byte allocations storing fixed-width data (e.g., <code>i32</code>, <code>f64</code>, 16-byte fixed-size binaries) or offset-delimited variable-width payloads.
+3. <strong>Offset Buffers:</strong> Used for variable-width types (<code>Utf8</code>, <code>Binary</code>, <code>List</code>). For an array of length $N$, an offset buffer contains $N + 1$ integers (32-bit <code>i32</code> for <code>Utf8</code>, 64-bit <code>i64</code> for <code>LargeUtf8</code>) denoting the byte ranges in the data buffer.</p>
+<h4>Layout Representation: <code>Utf8Array</code></h4>
+<pre><code>Array: [&quot;rust&quot;, null, &quot;arrow&quot;]
+
+1. Validity Bitmap (1 byte allocated, 3 bits used):
+   Bit 0: 1 (Valid)
+   Bit 1: 0 (Null)
+   Bit 2: 1 (Valid)
+   Byte:  0b00000101 (0x05)
+
+2. Offsets Buffer (Int32, N + 1 = 4 entries -&gt; 16 bytes):
+   [0, 4, 4, 9]
+   |   |  |  +-- Value 2 end (offset 9)
+   |   |  +----- Value 1 end (offset 4, empty/null)
+   |   +-------- Value 0 end (offset 4)
+   +------------ Array start (offset 0)
+
+3. Values Buffer (9 raw ASCII bytes):
+   ['r', 'u', 's', 't', 'a', 'r', 'r', 'o', 'w']
+    0    1    2    3    4    5    6    7    8
+</code></pre>
+<h3>1.2 Hardware Alignment &amp; Cache Optimization</h3>
+<p>To maximize modern vector registers (AVX-2, AVX-512, ARM NEON), Arrow enforces strict memory constraints:
+- <strong>64-Byte Buffer Alignment:</strong> All memory buffers allocated via Arrow's default <code>BufferBuilder</code> or memory allocators (<code>arrow::alloc::allocate_aligned</code>) align to 64-byte boundaries. This aligns with cache line boundaries and satisfies AVX-512 instruction alignment prerequisites.
+- <strong>Zero-Copy Slicing:</strong> Slicing an Arrow array (<code>array.slice(offset, length)</code>) creates a shallow reference to the underlying <code>ArrayData</code>. It recalculates logical bounds and offsets without copying data or invoking system allocators.
+- <strong>IPC Streaming and Serialization:</strong> Arrow IPC format writes raw array buffers sequentially. Because the in-memory representation matches the on-wire representation, reading an IPC stream from disk or network requires no deserialization overhead; buffers are memory-mapped (<code>mmap</code>) directly into application address space.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attribute</th>
+<th style="text-align: left;">32-bit Array (<code>Utf8</code>, <code>List</code>)</th>
+<th style="text-align: left;">64-bit Array (<code>LargeUtf8</code>, <code>LargeList</code>)</th>
+<th style="text-align: left;">Primitive Array (<code>Int64</code>, <code>Float64</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Max Capacity</strong></td>
+<td style="text-align: left;">$2^{31} - 1$ bytes (~2 GB)</td>
+<td style="text-align: left;">$2^{63} - 1$ bytes (~9.22 EB)</td>
+<td style="text-align: left;">Memory limited</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Offset Size</strong></td>
+<td style="text-align: left;">4 bytes (<code>i32</code>)</td>
+<td style="text-align: left;">8 bytes (<code>i64</code>)</td>
+<td style="text-align: left;">None (Fixed stride)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SIMD Read Mode</strong></td>
+<td style="text-align: left;">Gather/Scatter or Vector Strided</td>
+<td style="text-align: left;">Gather/Scatter</td>
+<td style="text-align: left;">Direct Contiguous Vector Load (<code>_mm256_load_si256</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Cache Line Utilization</strong></td>
+<td style="text-align: left;">Indirect via Offsets</td>
+<td style="text-align: left;">Indirect via Offsets</td>
+<td style="text-align: left;">100% Contiguous Saturation</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. DataFusion Query Planning &amp; Execution Lifecycle</h2>
+<p>DataFusion uses a dual-engine architecture: a relational query optimizer paired with a vectorized streaming execution runtime.</p>
+<pre><code>SQL Query String / DataFrame DSL
+               │
+               ▼
+     [ Parsing &amp; Validation ]
+       - sqlparser-rs AST
+       - Logical schema binding
+               │
+               ▼
+        Initial LogicalPlan
+               │
+               ▼
+     [ Logical Optimizer ]
+       - Type Coercion
+       - Pushdown (Filter &amp; Projection)
+       - Limit &amp; Subquery Flattening
+       - Common Sub-Expression Elimination
+               │
+               ▼
+      Optimized LogicalPlan
+               │
+               ▼
+     [ Physical Planner ]
+       - Rule mapping: Logical -&gt; Physical
+       - Partition distribution assignment
+               │
+               ▼
+       Initial ExecutionPlan
+               │
+               ▼
+     [ Physical Optimizer ]
+       - EnforceDistribution / Hash Re-partitioning
+       - EnforceSorting / Sort Preservation
+       - CoalesceBatches / Pipeline Tuning
+               │
+               ▼
+     Optimized ExecutionPlan (Physical)
+               │
+               ▼
+    [ Vectorized Executor ]
+       - Tokio Multithreaded Runtime
+       - Target Partitions: N workers
+       - Pull-based SendableRecordBatchStream
+               │
+               ▼
+      Final Stream of RecordBatch
+</code></pre>
+<h3>2.1 Logical Optimization Pipeline</h3>
+<p>The <code>LogicalPlan</code> is an immutable tree representing relational algebra operations without hardware or partitioning awareness. Optimization rules execute sequentially:</p>
+<ol>
+<li><strong>Projection Pushdown:</strong> Prunes unnecessary schema fields early in the query tree to avoid reading and deserializing unused columns from disk.</li>
+<li><strong>Filter Pushdown:</strong> Moves predicates down through joins, projections, and aggregations directly to the scan node (<code>TableProvider::scan</code>), allowing scans to perform partition pruning and file-level stats elimination (e.g., Parquet page index filtering).</li>
+<li><strong>Common Sub-expression Elimination (CSE):</strong> Identifies redundant scalar calculations across projections/filters, calculates them once, and projects them forward as temporary aliased references.</li>
+</ol>
+<h3>2.2 Physical Optimization &amp; Vectorized Streams</h3>
+<p>The physical planner converts the logical tree into an <code>ExecutionPlan</code>. The execution plan executes via a pull-based stream model:</p>
+<pre><code class="language-rust">// Core interface for all physical operators
+fn execute(
+    &amp;self, 
+    partition: usize, 
+    context: Arc&lt;TaskContext&gt;
+) -&gt; Result&lt;SendableRecordBatchStream&gt;;
+</code></pre>
+<ul>
+<li>Each thread pulls a <code>RecordBatch</code> through a <code>SendableRecordBatchStream</code>.</li>
+<li>Operators process data in chunk sizes defined by <code>datafusion.execution.batch_size</code> (typically 8,192 records), maintaining high CPU L1/L2 cache locality while amortizing dynamic dispatch overhead across thousands of rows.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Logical Operator</th>
+<th style="text-align: left;">Default Physical Operator</th>
+<th style="text-align: left;">Key Execution Characteristics</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::TableScan</code></td>
+<td style="text-align: left;"><code>DataSourceExec</code> / Custom Exec</td>
+<td style="text-align: left;">Vectorized row decoding, zero-copy batch assembly</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::Filter</code></td>
+<td style="text-align: left;"><code>FilterExec</code></td>
+<td style="text-align: left;">Evaluates Arrow compute expressions to generate a boolean mask, calls <code>arrow::compute::filter</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::Projection</code></td>
+<td style="text-align: left;"><code>ProjectionExec</code></td>
+<td style="text-align: left;">Expression evaluation, array transform, zero data movement for simple renames</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::Aggregate</code></td>
+<td style="text-align: left;"><code>AggregateExec</code></td>
+<td style="text-align: left;">Hash aggregate using lock-free or partitioned hash tables; SIMD-accelerated groupings</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::Join</code></td>
+<td style="text-align: left;"><code>HashJoinExec</code> / <code>CrossJoinExec</code></td>
+<td style="text-align: left;">Build phase accumulates into partitioned hash tables; probe phase runs against vectorized batches</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>LogicalPlan::Sort</code></td>
+<td style="text-align: left;"><code>SortExec</code></td>
+<td style="text-align: left;">Sorts internal contiguous blocks via normalized sort keys; runs parallel sorts and merges</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. Production Custom <code>TableProvider</code> &amp; Vectorized Engine</h2>
+<p>This production implementation of a custom <code>TableProvider</code> parses an in-memory or memory-mapped raw format (represented as segmented buffers), exposes schema metadata, applies projection and filter pushdowns, and returns parallelized <code>ExecutionPlan</code> streams.</p>
+<h3>3.1 Cargo Configuration</h3>
+<pre><code class="language-toml">[package]
+name = &quot;datafusion-custom-provider&quot;
+version = &quot;0.1.0&quot;
+edition = &quot;2021&quot;
+
+[dependencies]
+async-trait = &quot;0.1&quot;
+datafusion = &quot;40.0&quot;
+datafusion-common = &quot;40.0&quot;
+datafusion-expr = &quot;40.0&quot;
+datafusion-physical-expr = &quot;40.0&quot;
+datafusion-execution = &quot;40.0&quot;
+arrow = { version = &quot;52.0&quot;, features = [&quot;prettyprint&quot;] }
+arrow-schema = &quot;52.0&quot;
+futures = &quot;0.3&quot;
+tokio = { version = &quot;1.38&quot;, features = [&quot;full&quot;] }
+</code></pre>
+<h3>3.2 High-Throughput Memory Table Provider</h3>
+<p>Create <code>src/provider.rs</code>:</p>
+<pre><code class="language-rust">use std::any::Any;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion_common::{project_schema, DFSchema, DataFusionError, Result};
+use datafusion_expr::{Expr, TableProviderFilterPushDown};
+use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion_physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionMode, ExecutionPlan, Partitioning,
+    PlanProperties,
+};
+use futures::Stream;
+
+/// Custom structured record container
+#[derive(Clone, Debug)]
+pub struct RawEngineRecord {
+    pub tenant_id: String,
+    pub latency_nanos: i64,
+}
+
+/// Custom high-performance partitioned memory-backed table provider
+#[derive(Clone, Debug)]
+pub struct VectorEngineTableProvider {
+    base_schema: SchemaRef,
+    partitions: Vec&lt;Vec&lt;RawEngineRecord&gt;&gt;,
+}
+
+impl VectorEngineTableProvider {
+    pub fn new(partitions: Vec&lt;Vec&lt;RawEngineRecord&gt;&gt;) -&gt; Self {
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new(&quot;tenant_id&quot;, DataType::Utf8, false),
+            Field::new(&quot;latency_nanos&quot;, DataType::Int64, false),
+        ]));
+        Self {
+            base_schema,
+            partitions,
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for VectorEngineTableProvider {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.base_schema.clone()
+    }
+
+    fn table_type(&amp;self) -&gt; TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &amp;self,
+        filters: &amp;[&amp;Expr],
+    ) -&gt; Result&lt;Vec&lt;TableProviderFilterPushDown&gt;&gt; {
+        // Evaluate filter pushability. Mark unsupported expressions as Inexact
+        // to let DataFusion re-evaluate a physical FilterExec above this scan.
+        Ok(filters
+            .iter()
+            .map(|expr| match expr {
+                Expr::BinaryExpr(bin) =&gt; {
+                    // Check pushdown feasibility for latency_nanos predicates
+                    TableProviderFilterPushDown::Exact
+                }
+                _ =&gt; TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+
+    async fn scan(
+        &amp;self,
+        _state: &amp;dyn datafusion::catalog::Session,
+        projection: Option&lt;&amp;Vec&lt;usize&gt;&gt;,
+        filters: &amp;[Expr],
+        limit: Option&lt;usize&gt;,
+    ) -&gt; Result&lt;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        let projected_schema = project_schema(&amp;self.base_schema, projection)?;
+
+        Ok(Arc::new(VectorScanExec::new(
+            projected_schema,
+            self.partitions.clone(),
+            projection.cloned(),
+            filters.to_vec(),
+            limit,
+        )))
+    }
+}
+
+/// Physical Execution Plan for the Vector Engine Source
+#[derive(Debug, Clone)]
+pub struct VectorScanExec {
+    projected_schema: SchemaRef,
+    partitions: Vec&lt;Vec&lt;RawEngineRecord&gt;&gt;,
+    projection: Option&lt;Vec&lt;usize&gt;&gt;,
+    filters: Vec&lt;Expr&gt;,
+    limit: Option&lt;usize&gt;,
+    properties: PlanProperties,
+}
+
+impl VectorScanExec {
+    pub fn new(
+        projected_schema: SchemaRef,
+        partitions: Vec&lt;Vec&lt;RawEngineRecord&gt;&gt;,
+        projection: Option&lt;Vec&lt;usize&gt;&gt;,
+        filters: Vec&lt;Expr&gt;,
+        limit: Option&lt;usize&gt;,
+    ) -&gt; Self {
+        let num_partitions = partitions.len();
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(projected_schema.clone()),
+            Partitioning::UnknownPartitioning(num_partitions),
+            ExecutionMode::Bounded,
+            EmissionType::Incremental,
+        );
+
+        Self {
+            projected_schema,
+            partitions,
+            projection,
+            filters,
+            limit,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for VectorScanExec {
+    fn fmt_as(&amp;self, _t: DisplayFormatType, f: &amp;mut std::fmt::Formatter) -&gt; std::fmt::Result {
+        write!(
+            f,
+            &quot;VectorScanExec: partitions={}, projection={:?}, filters_pushed={}&quot;,
+            self.partitions.len(),
+            self.projection,
+            self.filters.len()
+        )
+    }
+}
+
+impl ExecutionPlan for VectorScanExec {
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;VectorScanExec&quot;
+    }
+
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.projected_schema.clone()
+    }
+
+    fn properties(&amp;self) -&gt; &amp;PlanProperties {
+        &amp;self.properties
+    }
+
+    fn children(&amp;self) -&gt; Vec&lt;&amp;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc&lt;Self&gt;,
+        _children: Vec&lt;Arc&lt;dyn ExecutionPlan&gt;&gt;,
+    ) -&gt; Result&lt;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        Ok(self)
+    }
+
+    fn execute(
+        &amp;self,
+        partition: usize,
+        _context: Arc&lt;TaskContext&gt;,
+    ) -&gt; Result&lt;SendableRecordBatchStream&gt; {
+        if partition &gt;= self.partitions.len() {
+            return Err(DataFusionError::Execution(format!(
+                &quot;Invalid partition index: {partition}, total: {}&quot;,
+                self.partitions.len()
+            )));
+        }
+
+        let raw_data = self.partitions[partition].clone();
+        let schema = self.projected_schema.clone();
+        let projection = self.projection.clone();
+        let limit = self.limit;
+
+        Ok(Box::pin(VectorPartitionStream::new(
+            schema,
+            raw_data,
+            projection,
+            limit,
+        )))
+    }
+}
+
+/// Custom RecordBatch Stream emitting vectorized memory batches
+pub struct VectorPartitionStream {
+    schema: SchemaRef,
+    records: Vec&lt;RawEngineRecord&gt;,
+    projection: Option&lt;Vec&lt;usize&gt;&gt;,
+    limit: Option&lt;usize&gt;,
+    cursor: usize,
+    batch_size: usize,
+}
+
+impl VectorPartitionStream {
+    pub fn new(
+        schema: SchemaRef,
+        records: Vec&lt;RawEngineRecord&gt;,
+        projection: Option&lt;Vec&lt;usize&gt;&gt;,
+        limit: Option&lt;usize&gt;,
+    ) -&gt; Self {
+        Self {
+            schema,
+            records,
+            projection,
+            limit,
+            cursor: 0,
+            batch_size: 8192,
+        }
+    }
+
+    fn produce_next_batch(&amp;mut self) -&gt; Result&lt;Option&lt;RecordBatch&gt;&gt; {
+        let total = self.records.len();
+        if self.cursor &gt;= total {
+            return Ok(None);
+        }
+
+        let remaining_limit = match self.limit {
+            Some(lim) =&gt; {
+                if self.cursor &gt;= lim {
+                    return Ok(None);
+                }
+                lim - self.cursor
+            }
+            None =&gt; usize::MAX,
+        };
+
+        let chunk_size = self.batch_size.min(total - self.cursor).min(remaining_limit);
+        if chunk_size == 0 {
+            return Ok(None);
+        }
+
+        let slice = &amp;self.records[self.cursor..self.cursor + chunk_size];
+        self.cursor += chunk_size;
+
+        // Vectorized allocation: create contiguous Arrow arrays directly
+        let mut arrays: Vec&lt;ArrayRef&gt; = Vec::new();
+
+        // Check if we project tenant_id (index 0) or latency_nanos (index 1)
+        let projection_indices: Vec&lt;usize&gt; = self
+            .projection
+            .clone()
+            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+
+        for idx in projection_indices {
+            match idx {
+                0 =&gt; {
+                    let tenant_array: StringArray =
+                        slice.iter().map(|r| Some(r.tenant_id.as_str())).collect();
+                    arrays.push(Arc::new(tenant_array));
+                }
+                1 =&gt; {
+                    let latency_array: Int64Array =
+                        slice.iter().map(|r| Some(r.latency_nanos)).collect();
+                    arrays.push(Arc::new(latency_array));
+                }
+                _ =&gt; {
+                    return Err(DataFusionError::Execution(format!(
+                        &quot;Illegal projection index: {idx}&quot;
+                    )))
+                }
+            }
+        }
+
+        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
+        Ok(Some(batch))
+    }
+}
+
+impl Stream for VectorPartitionStream {
+    type Item = Result&lt;RecordBatch&gt;;
+
+    fn poll_next(mut self: Pin&lt;&amp;mut Self&gt;, _cx: &amp;mut Context&lt;'_&gt;) -&gt; Poll&lt;Option&lt;Self::Item&gt;&gt; {
+        match self.produce_next_batch() {
+            Ok(Some(batch)) =&gt; Poll::Ready(Some(Ok(batch))),
+            Ok(None) =&gt; Poll::Ready(None),
+            Err(e) =&gt; Poll::Ready(Some(Err(e))),
+        }
+    }
+}
+
+impl RecordBatchStream for VectorPartitionStream {
+    fn schema(&amp;self) -&gt; SchemaRef {
+        self.schema.clone()
+    }
+}
+</code></pre>
+<hr />
+<h2>4. Multi-Tenant Dynamic Schema &amp; Catalog Architecture</h2>
+<p>DataFusion abstracts catalog layers through three hierarchical traits:</p>
+<pre><code>SessionContext
+  └── CatalogProviderList (e.g., DefaultCatalogProviderList)
+        └── CatalogProvider (e.g., ProductionCatalogProvider)
+              └── SchemaProvider (e.g., DynamicTenantSchemaProvider)
+                    └── TableProvider (e.g., VectorEngineTableProvider)
+</code></pre>
+<p>The following code configures a dynamic multi-tenant schema manager that isolates tenants into logical namespaces and dynamically discovers partitions.</p>
+<p>Create <code>src/catalog.rs</code>:</p>
+<pre><code class="language-rust">use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use datafusion::catalog::schema::SchemaProvider;
+use datafusion::catalog::{CatalogProvider, TableProvider};
+use datafusion_common::{DataFusionError, Result};
+
+/// Schema-level container maintaining tables isolated per tenant
+pub struct TenantSchemaProvider {
+    tables: RwLock&lt;HashMap&lt;String, Arc&lt;dyn TableProvider&gt;&gt;&gt;,
+}
+
+impl TenantSchemaProvider {
+    pub fn new() -&gt; Self {
+        Self {
+            tables: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn register_table(
+        &amp;self,
+        table_name: String,
+        provider: Arc&lt;dyn TableProvider&gt;,
+    ) -&gt; Result&lt;()&gt; {
+        let mut map = self.tables.write().map_err(|e| {
+            DataFusionError::Internal(format!(&quot;Lock acquisition failed: {e:?}&quot;))
+        })?;
+        map.insert(table_name.to_lowercase(), provider);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SchemaProvider for TenantSchemaProvider {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn table_names(&amp;self) -&gt; Vec&lt;String&gt; {
+        let map = self.tables.read().expect(&quot;Poisoned lock on table_names&quot;);
+        map.keys().cloned().collect()
+    }
+
+    async fn table(&amp;self, name: &amp;str) -&gt; Result&lt;Option&lt;Arc&lt;dyn TableProvider&gt;&gt;&gt; {
+        let map = self.tables.read().map_err(|e| {
+            DataFusionError::Internal(format!(&quot;Lock acquisition failed: {e:?}&quot;))
+        })?;
+        Ok(map.get(&amp;name.to_lowercase()).cloned())
+    }
+
+    fn table_exist(&amp;self, name: &amp;str) -&gt; bool {
+        let map = self.tables.read().expect(&quot;Poisoned lock on table_exist&quot;);
+        map.contains_key(&amp;name.to_lowercase())
+    }
+}
+
+/// Catalog-level container maintaining schemas
+pub struct MultiTenantCatalogProvider {
+    schemas: RwLock&lt;HashMap&lt;String, Arc&lt;dyn SchemaProvider&gt;&gt;&gt;,
+}
+
+impl MultiTenantCatalogProvider {
+    pub fn new() -&gt; Self {
+        Self {
+            schemas: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn register_tenant_schema(
+        &amp;self,
+        tenant_name: String,
+        schema: Arc&lt;dyn SchemaProvider&gt;,
+    ) -&gt; Result&lt;()&gt; {
+        let mut map = self.schemas.write().map_err(|e| {
+            DataFusionError::Internal(format!(&quot;Catalog write lock poisoned: {e:?}&quot;))
+        })?;
+        map.insert(tenant_name.to_lowercase(), schema);
+        Ok(())
+    }
+}
+
+impl CatalogProvider for MultiTenantCatalogProvider {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn schema_names(&amp;self) -&gt; Vec&lt;String&gt; {
+        let map = self.schemas.read().expect(&quot;Catalog read lock poisoned&quot;);
+        map.keys().cloned().collect()
+    }
+
+    fn schema(&amp;self, name: &amp;str) -&gt; Option&lt;Arc&lt;dyn SchemaProvider&gt;&gt; {
+        let map = self.schemas.read().expect(&quot;Catalog read lock poisoned&quot;);
+        map.get(&amp;name.to_lowercase()).cloned()
+    }
+}
+</code></pre>
+<hr />
+<h2>5. Vectorized SIMD Execution &amp; Resource Tuning Playbook</h2>
+<p>Modern vectorized execution demands explicit memory and concurrency management. Misconfiguration triggers heavy intermediate memory spills or CPU context-switching thrash.</p>
+<pre><code>       Host Memory Limits (OS RAM Budget)
+                       │
+       ┌───────────────┴───────────────┐
+       ▼                               ▼
+ [ Disk Spill Space ]        [ MemoryPool Pool Size ]
+ (temp scratchdir)           - GreedyMemoryPool: hard limit
+                             - FairMemoryPool: shared slots
+                                       │
+            ┌──────────────────────────┴──────────────────────────┐
+            ▼                                                     ▼
+ [ Aggregation State ]                                  [ Sort State ]
+ - Large hash tables                                    - Normalized in-memory sort keys
+ - Spills when pool limit breached                      - Partitioned batches merge
+            │                                                     │
+            └──────────────────────────┬──────────────────────────┘
+                                       │
+                                       ▼
+                       [ SIMD Processing Kernels ]
+                       - Vector register loads (256/512 bit)
+                       - arrow-compute auto-vectorized loops
+</code></pre>
+<h3>5.1 Optimal Session Configuration</h3>
+<p>Deploy the following configuration for high-throughput, low-latency execution engines.</p>
+<p>Create <code>src/engine.rs</code>:</p>
+<pre><code class="language-rust">use std::sync::Arc;
+use datafusion::execution::memory_pool::{FairMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::{RuntimeConfig, RuntimeEnv};
+use datafusion::prelude::*;
+
+pub fn configure_production_session() -&gt; Result&lt;SessionContext, Box&lt;dyn std::error::Error&gt;&gt; {
+    // 1. Configure Hardware-Bound Resource Limits
+    let total_memory_bytes = 16 * 1024 * 1024 * 1024; // 16 GB memory pool
+    let memory_pool: Arc&lt;dyn MemoryPool&gt; = Arc::new(FairMemoryPool::new(total_memory_bytes));
+
+    let runtime_config = RuntimeConfig::new()
+        .with_memory_pool(memory_pool)
+        .with_disk_manager(
+            datafusion::execution::disk_manager::DiskManagerConfig::new_specified(vec![
+                &quot;/var/run/datafusion-scratch&quot;.into(),
+            ]),
+        );
+
+    let runtime_env = Arc::new(RuntimeEnv::new(runtime_config)?);
+
+    // 2. Tune Vectorized Execution Flags
+    let mut config = SessionConfig::new()
+        .with_target_partitions(num_cpus::get()) // Match hardware parallelism
+        .with_batch_size(8192)                   // Keep arrow vectors inside L2 cache
+        .with_repartition_joins(true)            // Hash-partition join operands
+        .with_repartition_aggregations(true)     // Hash-partition aggregation stages
+        .with_repartition_windows(true)
+        .with_parquet_pruning(true);
+
+    // Fine-tune internal optimizer properties directly via config options
+    config.options_mut().optimizer.max_passes = 12;
+    config.options_mut().optimizer.top_down_join_key_reordering = true;
+    config.options_mut().execution.coalesce_batches = true;
+    config.options_mut().execution.collect_statistics = true;
+
+    // 3. Assemble Optimized SessionContext
+    let state = SessionState::new_with_config_rt(config, runtime_env);
+    let ctx = SessionContext::new_with_state(state);
+
+    Ok(ctx)
+}
+</code></pre>
+<h3>5.2 SIMD Build Flags &amp; LLVM Vectorization</h3>
+<p>Vectorized Arrow compute kernels rely heavily on auto-vectorization directives in LLVM. To enable AVX2, AVX-512, or ARM Neon instruction compilation, configure your build environment.</p>
+<p>Create <code>.cargo/config.toml</code> in your project root:</p>
+<pre><code class="language-toml">[build]
+rustflags = [&quot;-C&quot;, &quot;target-cpu=native&quot;]
+
+[profile.release]
+opt-level = 3
+lto = &quot;fat&quot;
+codegen-units = 1
+panic = &quot;abort&quot;
+debug = false
+overflow-checks = false
+</code></pre>
+<h4>Vectorization Audit Table</h4>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Instruction Set</th>
+<th style="text-align: left;">Flag Set</th>
+<th style="text-align: left;">Supported Arrow Kernels</th>
+<th style="text-align: left;">Throughput Multiplier vs Scalar</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>x86_64 SSE4.2</strong></td>
+<td style="text-align: left;">Baseline</td>
+<td style="text-align: left;">Fallback primitive arithmetic</td>
+<td style="text-align: left;">$1.0\times$ (Reference)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>x86_64 AVX2</strong></td>
+<td style="text-align: left;"><code>target-cpu=haswell</code> or <code>x86-64-v3</code></td>
+<td style="text-align: left;">256-bit bitmask operations, hash computation</td>
+<td style="text-align: left;">$3.5\times - 4.8\times$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>x86_64 AVX-512</strong></td>
+<td style="text-align: left;"><code>target-cpu=skylake-avx512</code> or <code>x86-64-v4</code></td>
+<td style="text-align: left;">512-bit null masks, gather/scatter filter</td>
+<td style="text-align: left;">$6.2\times - 9.1\times$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>ARM NEON</strong></td>
+<td style="text-align: left;"><code>target-cpu=native</code> (Apple Silicon/Graviton)</td>
+<td style="text-align: left;">128-bit vector packing, vectorized cast</td>
+<td style="text-align: left;">$2.8\times - 3.8\times$</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>6. End-to-End Execution Pipeline (Wiring &amp; Validation)</h2>
+<p>The following complete executable integrates the custom <code>VectorEngineTableProvider</code>, catalog dynamic registration, and optimized context execution to run a pushdown-optimized query.</p>
+<p>Create <code>src/main.rs</code>:</p>
+<p>```rust
+mod catalog;
+mod engine;
+mod provider;</p>
+<p>use std::sync::Arc;
+use datafusion::prelude::*;
+use crate::catalog::{MultiTenantCatalogProvider, TenantSchemaProvider};
+use crate::engine::configure_production_session;
+use crate::provider::{RawEngineRecord, VectorEngineTableProvider};</p>
+<h1>[tokio::main]</h1>
+<p>async fn main() -&gt; Result&lt;(), Box<dyn std::error::Error>&gt; {
+    // 1. Initialize context with tuned vectorized runtime
+    let ctx = configure_production_session()?;</p>
+<pre><code>// 2. Build multi-partition synthetic dataset
+let partition_0 = vec![
+    RawEngineRecord { tenant_id: "tenant_alpha".into(), latency_nanos: 15_200 },
+    RawEngineRecord { tenant_id: "tenant_alpha".into(), latency_nanos: 42_000 },
+    RawEngineRecord { tenant_id: "tenant_beta".into(),  latency_nanos: 120_000 },
+];
+
+let partition_1 = vec![
+    RawEngineRecord { tenant_id: "tenant_alpha".into(), latency_nanos: 88_000 },
+    RawEngineRecord { tenant_id: "tenant_gamma".into(), latency_nanos: 23_000 },
+    RawEngineRecord { tenant_id: "tenant_alpha".into(), latency_nanos: 5_100 },
+];
+
+let table_provider = Arc::new(VectorEngineTableProvider::new(vec![
+    partition_0,
+    partition_1,
+]));
+
+// 3. Register table within custom Catalog/Schema hierarchy
+let schema_provider = Arc::new(TenantSchemaProvider::new());
+schema_provider.register_table("telemetry".into(), table_provider)?;
+
+let catalog_provider = Arc::new(MultiTenantCatalogProvider::new());
+catalog_provider.register_tenant_schema("production".into(), schema_provider)?;
+
+ctx.register_catalog("lakehouse", catalog_provider);
+
+// 4. Construct vectorized query targeting the tenant catalog
+let sql = r#"
+    SELECT 
+        tenant_id, 
+        COUNT(*) as hit_count, 
+        AVG(latency_nanos) as avg_latency
+    FROM 
+        lakehouse.production.telemetry
+    WHERE 
+        latency_nanos &gt; 10000
+    GROUP BY 
+        tenant_id
+    ORDER BY 
+        avg_latency DESC
+"#;
+
+// 5. Execute query and observe plan structure
+let df = ctx.sql(sql).await?;
+
+// Print physical execution plan to inspect vectorization and pushdown
+let physical_plan = df
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache DataFusion & Arrow Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<h2>1. Pre-Production Engine Hardening &amp; Deployment Checklist</h2>
+<p>Before routing live analytical queries or streaming lakehouse writes through an Apache DataFusion and Apache Arrow-based engine, execute this checklist across all query coordinator and worker nodes.</p>
+<pre><code>[ ] 1. GLOBAL MEMORY ALLOCATOR CONFIGURATION
+    [ ] Replace the default system allocator (glibc malloc) with jemalloc or mimalloc.
+    [ ] Enable jemalloc background threads to mitigate cross-thread arena contention:
+        MALLOC_CONF=&quot;background_thread:true,metadata_thp:auto,dirty_decay_ms:5000,muzzy_decay_ms:10000&quot;
+    [ ] Verify zero dynamic heap profiling hooks are compiled into release builds unless profiling.
+
+[ ] 2. ARROW RECORD BATCH &amp; VECTOR SIZING
+    [ ] Target batch size locked to 4,096 - 8,192 rows (default 8,192).
+    [ ] Buffer alignment validated to 64-byte boundaries for AVX-512 SIMD instruction paths.
+    [ ] String and Binary columns converted to LargeUtf8 / LargeBinary or Utf8View / BinaryView 
+        to prevent 2GB 32-bit offset overflow issues on high-volume aggregations.
+    [ ] Dictionary encoding thresholds configured: cardinality ratio &lt; 0.15 enforces dictionary.
+
+[ ] 3. DATAFUSION SESSION &amp; RUNTIME TUNING
+    [ ] target_partitions set to matching physical vCPUs (hyperthreads excluded for pure compute).
+    [ ] GreedyMemoryPool or FairSpillPool explicitly initialized with strict physical thresholds.
+    [ ] Disk spilling configured to dedicated NVMe arrays mounted at /mnt/scratch with O_DIRECT.
+    [ ] parquet.pushdown.filters = true
+    [ ] parquet.pushdown.bloom_filter = true
+    [ ] parquet.pushdown.page_index = true
+    [ ] repartition_joins = true
+    [ ] repartition_aggregations = true
+    [ ] repartition_windows = true
+
+[ ] 4. IO &amp; OBJECT STORE POLICIES
+    [ ] Pre-fetching read-ahead queue bounded to [vCPUs * 2] concurrent Parquet footer requests.
+    [ ] ObjectStore retry backoffs set to exponential jitter: base 100ms, max 10s, max_retries 5.
+    [ ] Connection pool limit per S3/GCS/Azure endpoint set to at least 4x physical execution cores.
+</code></pre>
+<h3>Verification Commands &amp; Health Targets</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Check Item</th>
+<th style="text-align: left;">Terminal Verification Command</th>
+<th style="text-align: left;">Acceptance Criteria</th>
+<th style="text-align: left;">Remediation on Failure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Allocator Bind</strong></td>
+<td style="text-align: left;"><code>lsof -p &lt;pid&gt; \| grep -E 'jemalloc\|mimalloc'</code></td>
+<td style="text-align: left;">Linked dynamic lib or confirmed static symbol binding (<code>nm engine \| grep je_malloc</code>)</td>
+<td style="text-align: left;">Add <code>tikv-jemallocator</code> to <code>Cargo.toml</code> and set <code>#[global_allocator]</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Leak / RSS</strong></td>
+<td style="text-align: left;"><code>pidstat -r -p &lt;pid&gt; 5 60</code></td>
+<td style="text-align: left;">RSS plateaus after 15 minutes of continuous query load; Delta RSS $\approx$ 0</td>
+<td style="text-align: left;">Audit memory pool allocations; check uncollected <code>RecordBatch</code> references in long-lived state.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Spill Activation</strong></td>
+<td style="text-align: left;"><code>ls -la /mnt/scratch/datafusion-spill-*</code></td>
+<td style="text-align: left;">Spill files appear <em>only</em> when process RSS reaches configured upper boundary ($e.g., 85\%$)</td>
+<td style="text-align: left;">Lower <code>FairSpillPool</code> memory limits or adjust <code>datafusion.execution.memory_pool_size</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>SIMD Auto-Vector</strong></td>
+<td style="text-align: left;"><code>objdump -d &lt;binary&gt; \| grep -E 'vmovdqu64\|vpaddd'</code></td>
+<td style="text-align: left;">Present in hot aggregation loops</td>
+<td style="text-align: left;">Compile with <code>RUSTFLAGS="-C target-cpu=native"</code> in release profiles.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Page Fault Rate</strong></td>
+<td style="text-align: left;"><code>sar -B 1 10</code></td>
+<td style="text-align: left;">Minor faults (<code>pgfree/s</code>) stabilize; Major faults (<code>majflt/s</code>) == 0</td>
+<td style="text-align: left;">Ensure system memory is locked or oversized relative to query working buffers.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Query Plan Benchmarking &amp; Physical Plan Audit Rubric</h2>
+<p>When evaluating <code>EXPLAIN ANALYZE</code> output from DataFusion, compare each physical execution node against the audit thresholds below.</p>
+<pre><code>                                  QUERY PLAN AUDIT CYCLE
+
+   Raw Plan        [EXPLAIN ANALYZE]       Metric Extraction        Target Rubric
++------------+    +------------------+    +------------------+    +----------------+
+| SQL String | =&gt; | PhysicalExec DAG | =&gt; | - CPU / Wall Sec | =&gt; | Scan Time &lt;30% |
++------------+    +------------------+    | - Memory Alloc   |    | Spill = 0      |
+                                          | - Spilled Bytes  |    | Filter Pushdown|
+                                          | - Repartitions   |    +-------+--------+
+                                          +------------------+            |
+                                                                          v
+                                                                 Pass/Fail Diagnostics
+</code></pre>
+<h3>Physical Operator Inspection Rubric</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Physical Operator</th>
+<th style="text-align: left;">Performance Target</th>
+<th style="text-align: left;">Critical Red Flag Indicator</th>
+<th style="text-align: left;">Root Cause &amp; Resolution</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>ParquetExec</code></td>
+<td style="text-align: left;">Row Groups Scanned $\le 15\%$ of Total Row Groups</td>
+<td style="text-align: left;"><code>pushdown_rows_pruned = 0</code> while filters exist in SQL</td>
+<td style="text-align: left;">Parquet metadata lack stats; dictionary encoding missing on filter keys; Cast inside predicate prevents pushdown. Fix: Rewrite predicate to remove type casts.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>CoalesceBatchesExec</code></td>
+<td style="text-align: left;">Compute Time $\le 2\%$ of Pipeline Wall Clock</td>
+<td style="text-align: left;">Batches with row counts $&lt; 128$ rows passing downstream</td>
+<td style="text-align: left;">Early projection or over-eager filter creates fragments. Fix: Adjust <code>datafusion.execution.coalesce_batches = true</code> and <code>coalesce_target_batch_size = 8192</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>RepartitionExec</code></td>
+<td style="text-align: left;">Rebalancing overhead $\le 5\%$ of CPU cycles</td>
+<td style="text-align: left;">High skew: single thread processes $&gt; 4\times$ standard deviation of rows</td>
+<td style="text-align: left;">Partition key has extreme low cardinality. Fix: Apply round-robin partitioning or change partition hash keys to higher-entropy columns.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>HashJoinExec</code></td>
+<td style="text-align: left;">Build Phase time $\le 20\%$ of Probe Phase time</td>
+<td style="text-align: left;"><code>build_mem_used</code> exceeds node pool, forcing sequential spill</td>
+<td style="text-align: left;">Left and right side inverted (large side used for build). Fix: Ensure join reordering optimizer rule is registered; enforce stats collection on tables.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>AggregateExec</code></td>
+<td style="text-align: left;">Final merge phase parallelized across workers</td>
+<td style="text-align: left;">Single <code>AggregateExec</code> (Mode: Final) bottlenecked on single thread</td>
+<td style="text-align: left;">Partial aggregation emitted too many distinct groups. Fix: Pre-partition by high-cardinality group key before downstream final merge.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>SortExec</code></td>
+<td style="text-align: left;"><code>spilled_bytes = 0</code> on standard tier workloads</td>
+<td style="text-align: left;">Multiple spill runs detected with low I/O throughput</td>
+<td style="text-align: left;">Spill pool allocation starved. Fix: Increase execution memory quota; add secondary sort keys to leverage presorted input pipelines.</td>
+</tr>
+</tbody>
+</table>
+<h3>Automated Plan Audit Runner</h3>
+<p>Use this standalone testing harness to validate that a physical execution plan does not regress past defined SLA limits:</p>
+<pre><code class="language-rust">use datafusion::error::Result;
+use datafusion::execution::context::SessionContext;
+use datafusion::physical_plan::{displayable, ExecutionPlan};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct PlanAuditReport {
+    pub total_wall_time_ms: u128,
+    pub spilled_bytes: usize,
+    pub total_rows_produced: usize,
+    pub memory_allocated_bytes: usize,
+}
+
+pub async fn audit_execution_plan(
+    ctx: &amp;SessionContext,
+    sql: &amp;str,
+    max_duration_ms: u128,
+    max_spill_bytes: usize,
+) -&gt; Result&lt;PlanAuditReport&gt; {
+    let dataframe = ctx.sql(sql).await?;
+    let plan = dataframe.clone().create_physical_plan().await?;
+
+    let start_time = Instant::now();
+    let batches = dataframe.collect().await?;
+    let duration = start_time.elapsed().as_millis();
+
+    let mut total_rows = 0;
+    for batch in &amp;batches {
+        total_rows += batch.num_rows();
+    }
+
+    // Inspect Physical Metrics Tree
+    let metrics = plan.collect_metrics();
+    let mut spilled_bytes = 0;
+    let mut mem_alloc = 0;
+
+    for metric in metrics.iter() {
+        let label = metric.value().name();
+        if label == &quot;spilled_bytes&quot; {
+            if let Some(count) = metric.value().as_usize() {
+                spilled_bytes += count;
+            }
+        }
+        if label == &quot;mem_used&quot; || label == &quot;memory_used&quot; {
+            if let Some(bytes) = metric.value().as_usize() {
+                mem_alloc = mem_alloc.max(bytes);
+            }
+        }
+    }
+
+    // Assert Guardrails
+    if duration &gt; max_duration_ms {
+        let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+        panic!(
+            &quot;SLA Breach: Execution took {} ms (limit: {} ms).\nPlan:\n{}&quot;,
+            duration, max_duration_ms, plan_str
+        );
+    }
+
+    if spilled_bytes &gt; max_spill_bytes {
+        panic!(
+            &quot;Spill Limit Breach: Spilled {} bytes (max allowed: {} bytes)&quot;,
+            spilled_bytes, max_spill_bytes
+        );
+    }
+
+    Ok(PlanAuditReport {
+        total_wall_time_ms: duration,
+        spilled_bytes,
+        total_rows_produced: total_rows,
+        memory_allocated_bytes: mem_alloc,
+    })
+}
+</code></pre>
+<hr />
+<h2>3. Flamegraph &amp; Zero-Copy Memory Leak Diagnostics Runbook</h2>
+<p>Flamegraphs generated from high-throughput DataFusion engines expose whether clock cycles go toward SIMD execution or memory thrashing (e.g., unintended copies, string allocations, and atomic synchronization).</p>
+<pre><code>          TYPICAL QUERY BOTTLENECK FLAMEGRAPH PATTERN
+
++--------------------------------------------------------------+
+|                        malloc / free                         | &lt;- 40% CPU: UNINTENDED COPIES
++-------------------------------+------------------------------+
+| alloc::sync::Arc::clone       | arrow_data::transform::build |
++-------------------------------+------------------------------+
+| arrow_cast::cast::cast_with_options                          | &lt;- 25% CPU: TYPE CASTS IN HOT PATH
++--------------------------------------------------------------+
+| datafusion_physical_plan::joins::hash_join::HashJoinStream   |
++--------------------------------------------------------------+
+</code></pre>
+<h3>Profiling Sequence via <code>cargo-flamegraph</code></h3>
+<p>Execute profiling against an active query execution test harness:</p>
+<pre><code class="language-bash"># 1. Build release binaries with debug info retained
+RUSTFLAGS=&quot;-C force-frame-pointers=yes -C target-cpu=native&quot; \
+  cargo build --profile release-with-debug --bin query_node
+
+# 2. Capture low-overhead call stacks (997 Hz avoids harmonic timer sync)
+perf record \
+  -F 997 \
+  --call-graph dwarf,65528 \
+  -p $(pgrep query_node) \
+  -- sleep 60
+
+# 3. Collapse stacks and render vector SVG
+perf script | stackcollapse-perf.pl | flamegraph.pl --color=mem &gt; datafusion_hotpath.svg
+</code></pre>
+<h3>Diagnostic Decision Tree: Memory Copies vs. Zero-Copy Processing</h3>
+<ol>
+<li><strong>Symptom: <code>arrow_data::transform::MutableBuffer::extend_from_slice</code> in Flamegraph</strong></li>
+<li><em>Triage</em>: A physical operator is recreating record batches instead of using pointer slices.</li>
+<li><em>Action</em>: Check operations using <code>ArrayRef</code>. Slicing operations must execute via <code>array.slice(offset, length)</code> which adjusts pointer references and length metadata without heap allocation.</li>
+<li><strong>Symptom: <code>clone</code> under <code>datafusion_physical_plan::aggregate</code></strong></li>
+<li><em>Triage</em>: Row-to-column or scalar conversion occurs during grouping operations.</li>
+<li><em>Action</em>: Ensure aggregations work with Arrow arrays natively using <code>Accumulator::update_batch</code> instead of <code>Accumulator::update</code> (scalar-by-scalar).</li>
+<li><strong>Symptom: <code>alloc::raw_vec::RawVec::grow_one</code> during Parquet Scan</strong></li>
+<li><em>Triage</em>: DataFusion's Parquet decoder is decoding string data by pushing one value at a time.</li>
+<li><em>Action</em>: Configure <code>ParquetScanOptions</code> to use byte arrays directly: set <code>pushdown_filters=true</code>, use dictionary-encoded Parquet pages, and enable Arrow Utf8View types.</li>
+</ol>
+<h3>Code Antipattern vs. Production Zero-Copy Implementation</h3>
+<h4>Anti-Pattern: Unnecessary Copying &amp; Scalar Conversions</h4>
+<pre><code class="language-rust">// BAD: Allocates new String instances and Vecs on every single row iteration
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use std::sync::Arc;
+
+pub fn extract_customer_metrics_slow(batch: &amp;RecordBatch) -&gt; Vec&lt;(String, i64)&gt; {
+    let customer_col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::&lt;StringArray&gt;()
+        .expect(&quot;Column 0 must be String&quot;);
+
+    let balance_col = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::&lt;Int64Array&gt;()
+        .expect(&quot;Column 1 must be Int64&quot;);
+
+    let mut results = Vec::with_capacity(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        if !customer_col.is_null(i) &amp;&amp; !balance_col.is_null(i) {
+            // Heap allocation per row! 
+            let cust_id = customer_col.value(i).to_string();
+            let balance = balance_col.value(i);
+            results.push((cust_id, balance));
+        }
+    }
+    results
+}
+</code></pre>
+<h4>Production Fix: Zero-Copy Processing via Struct Arrays or Sliced Batches</h4>
+<pre><code class="language-rust">// GOOD: Zero-copy slicing, references, and bitmask tracking
+use arrow::array::{Array, ArrayRef, Int64Array, StringViewArray};
+use arrow::error::Result;
+use arrow::record_batch::RecordBatch;
+use std::sync::Arc;
+
+pub struct CustomerMetricView&lt;'a&gt; {
+    pub customer_id: &amp;'a str,
+    pub balance: i64,
+}
+
+pub fn process_customer_metrics_zero_copy&lt;'a, F&gt;(
+    batch: &amp;'a RecordBatch,
+    mut processor: F,
+) -&gt; Result&lt;()&gt;
+where
+    F: FnMut(CustomerMetricView&lt;'a&gt;),
+{
+    // StringViewArray allows 12-byte inline strings without heap pointer indirection
+    let customer_col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::&lt;StringViewArray&gt;()
+        .expect(&quot;Column 0 must be StringView&quot;);
+
+    let balance_col = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::&lt;Int64Array&gt;()
+        .expect(&quot;Column 1 must be Int64&quot;);
+
+    // Compute joint valid null bitmask (vectorized bitwise AND)
+    let combined_nulls = arrow::buffer::NullBuffer::merge(
+        customer_col.nulls(),
+        balance_col.nulls(),
+    );
+
+    match combined_nulls {
+        Some(nulls) =&gt; {
+            for (idx, is_valid) in nulls.iter().enumerate() {
+                if is_valid {
+                    processor(CustomerMetricView {
+                        customer_id: customer_col.value(idx), // Direct slice into Arrow memory buffer
+                        balance: balance_col.value(idx),      // Copy primitive value (i64, 8 bytes)
+                    });
+                }
+            }
+        }
+        None =&gt; {
+            for idx in 0..batch.num_rows() {
+                processor(CustomerMetricView {
+                    customer_id: customer_col.value(idx),
+                    balance: balance_col.value(idx),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+</code></pre>
+<hr />
+<h2>4. High-Throughput Troubleshooting Runbooks</h2>
+<h3>Runbook A: Out of Memory (OOM) via Sort/Aggregate Spill Failure</h3>
+<pre><code>Pipeline Failure Event: Node killed via Linux OOM Killer or DataFusion ResourcesExhausted
+Component: ExternalSorter / HashAggregation
+Severity: P1 Critical
+</code></pre>
+<h4>Step 1: Diagnose Root Cause</h4>
+<p>Check runtime logs to determine if failure was an unhandled system OOM (<code>Exit Code 137</code>) or a trapped DataFusion memory management error:</p>
+<pre><code class="language-bash">journalctl -u datafusion-worker -e | grep -E &quot;Out of Memory|ResourcesExhausted|Memory pool exceeded&quot;
+</code></pre>
+<p>If logs show <code>ResourcesExhausted: Additional allocation of X failed with limit Y</code>, the memory pool caught the spike. If the kernel terminated the process without this error, non-DataFusion memory (e.g., jemalloc arenas or dynamic runtime allocations) consumed the system headroom.</p>
+<h4>Step 2: Immediate Mitigation</h4>
+<ol>
+<li>Lower DataFusion pool fraction from host memory:
+   <code>env
+   DATAFUSION_EXECUTION_MEMORY_POOL_FRACTION=0.65</code></li>
+<li>Force memory allocation accounting onto the <code>FairSpillPool</code>:
+   ```rust
+   use datafusion::execution::memory_pool::FairSpillPool;
+   use std::sync::Arc;</li>
+</ol>
+<p>let total_system_memory = 64 * 1024 * 1024 * 1024; // 64 GB
+   let pool_limit = (total_system_memory as f64 * 0.65) as usize;
+   let pool = Arc::new(FairSpillPool::new(pool_limit));
+   <code>3. Set disk write paths for spilled files explicitly to high-IOPS storage:</code>rust
+   let runtime_env = RuntimeEnvBuilder::new()
+       .with_memory_pool(pool)
+       .with_temp_file_path("/mnt/nvme-scratch/datafusion-spill")
+       .build_arc()?;
+   ```</p>
+<hr />
+<h3>Runbook B: Parquet Late-Materialization and Filter Pushdown Failure</h3>
+<pre><code>Pipeline Failure Event: Queries scan 100% of Parquet row groups; execution times increase 10x-50x
+Component: ParquetExec / ObjectStoreDataSource
+Severity: P2 Degraded Performance
+</code></pre>
+<h4>Step 1: Extract Scan Metrics</h4>
+<p>Execute an <code>EXPLAIN ANALYZE</code> on the degraded query:</p>
+<pre><code class="language-sql">EXPLAIN ANALYZE 
+SELECT order_id, total_amount 
+FROM orders 
+WHERE order_date &gt;= DATE '2023-01-01' 
+  AND customer_tier = 'PLATINUM';
+</code></pre>
+<p>Inspect output metrics under <code>ParquetExec</code>:</p>
+<pre><code>ParquetExec: file_groups={...}, metrics=[
+  pushdown_rows_pruned=0, 
+  pushdown_rows_matched=10000000, 
+  statistics_pruning_time_ms=0
+]
+</code></pre>
+<p>If <code>statistics_pruning_time_ms</code> is 0 and <code>pushdown_rows_pruned</code> is 0, pruning is not executing.</p>
+<h4>Step 2: Step-by-Step Resolution Path</h4>
+<pre><code>                      PUSHDOWN FAILURE TRIAGE
+
+                    [Is stats_pruned == 0?]
+                               |
+            +------------------+------------------+
+            | YES                                 | NO
+            v                                     v
+ [Inspect Parquet Metadata]            [Inspect Plan Predicate]
+  parquet-tools dump meta.parquet       CAST(order_date AS TIMESTAMP)
+            |                                     |
+    +-------+-------+                      +------+------+
+    |               |                      |             |
+[Stats Missing] [Stats Present]       [Type Mismatch]  [Nested Column]
+    |               |                      |             |
+ Re-encode     Stats broken           Strip CAST from  Access struct root
+ Parquet files (NaNs / UTF8)          SQL query        directly
+</code></pre>
+<ol>
+<li><strong>Verify Parquet File Statistics</strong>:
+   Run <code>parquet-tools meta /path/to/file.parquet</code></li>
+<li>Check if columns have <code>[min, max, num_nulls]</code>. If statistics are listed as <code>NONE</code>, the upstream writer wrote without metadata. Re-encode the parquet datasets with:
+     <code>rust
+     let props = WriterProperties::builder()
+         .set_statistics_enabled(EnabledStatistics::Page)
+         .build();</code></li>
+<li><strong>Resolve Type Coercion Blockers</strong>:
+   DataFusion will not push down a filter if the column requires an implicit cast:</li>
+<li><em>Anti-pattern:</em> <code>WHERE cast(order_date as timestamp) &gt;= '2023-01-01'</code></li>
+<li><em>Resolution:</em> Ensure predicate types match physical Arrow schemas identically:
+     <code>WHERE order_date &gt;= arrow_cast('2023-01-01', 'Date32')</code></li>
+</ol>
+<hr />
+<h3>Runbook C: Arrow IPC Buffer Alignment &amp; Desync Over Flight / mmap</h3>
+<pre><code>Pipeline Failure Event: Misaligned Pointer Panic / Invalid Arrow IPC Payload
+Component: Arrow Flight SQL / IPC Reader / memory-mapped IO
+Severity: P1 Critical
+</code></pre>
+<h4>Step 1: Diagnose Alignment Panic</h4>
+<p>Look for Rust panic traces containing:
+<code>InvalidArgumentError("Memory alignment error: address not aligned to 64 bytes")</code> or
+<code>misaligned pointer dereference: address must be a multiple of 0x40</code>.</p>
+<h4>Step 2: Implementation of Aligned IPC Transport</h4>
+<p>When memory-mapping IPC files via <code>mmap</code> or receiving Arrow Flight buffers over TCP, zero-copy requires 64-byte aligned buffers. Use this custom aligned buffer reader wrapper:</p>
+<pre><code class="language-rust">use arrow::buffer::Buffer;
+use arrow::error::{ArrowError, Result};
+use arrow::ipc::reader::StreamReader;
+use std::fs::File;
+use std::io::Cursor;
+use std::sync::Arc;
+
+pub fn read_ipc_file_aligned_zero_copy(file: &amp;File) -&gt; Result&lt;StreamReader&lt;Cursor&lt;Buffer&gt;&gt;&gt; {
+    let mmap = unsafe { memmap2::Mmap::map(file) }
+        .map_err(|e| ArrowError::IoError(e.to_string()))?;
+
+    // Create a 64-byte aligned arrow Buffer from the mapped bytes
+    let ptr = mmap.as_ptr();
+    let len = mmap.len();
+
+    // Verify alignment
+    let buffer = if (ptr as usize) % 64 == 0 {
+        // Zero-copy: wrap mapped memory into Buffer with complete ownership lifetime
+        unsafe {
+            Buffer::from_untrusted_memory(
+                std::ptr::NonNull::new_unchecked(ptr as *mut u8),
+                len,
+                Arc::new(mmap),
+            )
+        }
+    } else {
+        // Non-aligned: Allocate an aligned Arrow buffer and perform a single aligned copy
+        let mut builder = arrow::buffer::MutableBuffer::with_capacity(len);
+        builder.extend_from_slice(&amp;mmap);
+        builder.into()
+    };
+
+    let cursor = Cursor::new(buffer);
+    StreamReader::try_new(cursor, None)
+}
+</code></pre>
+<hr />
+<h2>5. Production Reference Swipe File</h2>
+<h3>Swipe File 1: Production-Hardened <code>SessionContext</code> Factory</h3>
+<p>This factory handles memory pool limits, disk spill paths, parallel execution cores, and pushdown optimizations.</p>
+<pre><code class="language-rust">use datafusion::execution::disk_manager::DiskManagerConfig;
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
+use datafusion::execution::runtime_env::{RuntimeConfig, RuntimeEnv};
+use datafusion::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct ProductionEngineConfig {
+    pub max_memory_bytes: usize,
+    pub scratch_disk_path: PathBuf,
+    pub worker_cores: usize,
+    pub batch_size: usize,
+}
+
+pub fn create_hardened_session_context(
+    cfg: ProductionEngineConfig,
+) -&gt; datafusion::error::Result&lt;SessionContext&gt; {
+    // 1. Memory and Spill Configuration
+    let memory_pool: Arc&lt;dyn MemoryPool&gt; = Arc::new(FairSpillPool::new(cfg.max_memory_bytes));
+    let disk_manager = DiskManagerConfig::new_specified(vec![cfg.scratch_disk_path]);
+
+    let runtime_config = RuntimeConfig::new()
+        .with_memory_pool(memory_pool)
+        .with_disk_manager(disk_manager);
+
+    let runtime_env = Arc::new(RuntimeEnv::new(runtime_config)?);
+
+    // 2. Physical Execution Optimization Parameters
+    let mut session_config = SessionConfig::new()
+        .with_target_partitions(cfg.worker_cores)
+        .with_batch_size(cfg.batch_size)
+        // Aggressive Filter and Statistics Pushdowns
+        .set_bool(&quot;datafusion.execution.parquet.pushdown_filters&quot;, true)
+        .set_bool(&quot;datafusion.execution.parquet.enable_page_index&quot;, true)
+        .set_bool(&quot;datafusion.execution.parquet.bloom_filter_on_read&quot;, true)
+        // Vector Pipeline Optimization
+        .set_bool(&quot;datafusion.execution.coalesce_batches&quot;, true)
+        .set_u64(&quot;datafusion.execution.coalesce_target_batch_size&quot;, cfg.batch_size as u64)
+        // Repartitioning Strategies for Skew Mitigation
+        .set_bool(&quot;datafusion.optimizer.repartition_joins&quot;, true)
+        .set_bool(&quot;datafusion.optimizer.repartition_aggregations&quot;, true)
+        .set_bool(&quot;datafusion.optimizer.repartition_windows&quot;, true)
+        .set_bool(&quot;datafusion.optimizer.repartition_sorts&quot;, true)
+        // Memory Protection Settings
+        .set_str(&quot;datafusion.execution.aggregate.spill_enabled&quot;, &quot;true&quot;)
+        .set_str(&quot;datafusion.execution.sort.spill_enabled&quot;, &quot;true&quot;);
+
+    Ok(SessionContext::new_with_config_rt(session_config, runtime_env))
+}
+</code></pre>
+<hr />
+<h3>Swipe File 2: Custom Prometheus Metrics Exporter for Physical Plans</h3>
+<p>Hook this visitor pattern into your query completion lifecycle to export metrics directly to a monitoring pipeline:</p>
+<pre><code class="language-rust">use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
+use datafusion::physical_plan::{accept, ExecutionPlan, ExecutionPlanVisitor};
+use std::sync::Arc;
+
+pub struct PrometheusMetricsCollector {
+    pub query_id: String,
+}
+
+impl ExecutionPlanVisitor for PrometheusMetricsCollector {
+    type Error = std::fmt::Error;
+
+    fn pre_visit(&amp;mut self, plan: &amp;dyn ExecutionPlan) -&gt; Result&lt;bool, Self::Error&gt; {
+        let operator_name = plan.name();
+
+        if let Some(metrics_set) = plan.metrics() {
+            self.export_metrics_set(operator_name, &amp;metrics_set);
+        }
+
+        Ok(true) // Continue traversal to children
+    }
+}
+
+impl PrometheusMetricsCollector {
+    fn export_metrics_set(&amp;self, op_name: &amp;str, metrics: &amp;MetricsSet) {
+        for metric in metrics.iter() {
+            let metric_name = metric.value().name();
+            let value = match metric.value() {
+                MetricValue::OutputRows(count) =&gt; count.value() as f64,
+                MetricValue::ElapsedCompute(time) =&gt; time.value() as f64 / 1_000_000_000.0,
+                MetricValue::SpilledBytes(bytes) =&gt; bytes.value() as f64,
+                MetricValue::CurrentMemory(mem) =&gt; mem.value() as f64,
+                MetricValue::Count { count, .. } =&gt; count.value() as f64,
+                MetricValue::Time { time, .. } =&gt; time.value() as f64 / 1_000_000_000.0,
+                _ =&gt; continue,
+            };
+
+            // Format for Prometheus ingestion
+            println!(
+                &quot;datafusion_operator_metric{{query_id=\&quot;{}\&quot;,operator=\&quot;{}\&quot;,metric=\&quot;{}\&quot;}} {}&quot;,
+                self.query_id, op_name, metric_name, value
+            );
+        }
+    }
+}
+
+pub fn scrape_plan_metrics(query_id: &amp;str, root_plan: &amp;Arc&lt;dyn ExecutionPlan&gt;) {
+    let mut collector = PrometheusMetricsCollector {
+        query_id: query_id.to_string(),
+    };
+    let _ = accept(root_plan.as_ref(), &amp;mut collector);
+}
+</code></pre>
+<hr />
+<h3>Swipe File 3: LLM Diagnostic System Prompt for Plan Analysis</h3>
+<p>Use this prompt with frontier LLMs to analyze pasted <code>EXPLAIN ANALYZE</code> outputs and identify latency, memory, or serialization bottlenecks.</p>
+<p>```markdown
+You are an expert low-level Database Engine Architect specializing in Apache Arrow, 
+Apache DataFusion, and modern columnar Lakehouse runtimes (written in Rust).</p>
+<p>Your task is to review the physical execution plan and execution metrics generated by 
+DataFusion's <code>EXPLAIN ANALYZE</code> command.</p>
+<p>CRITICALLY EVALUATE THE PLAN FOR THE FOLLOWING DEFECTS:
+1. PUSHDOWN OMISSIONS:
+   - Identify any <code>ParquetExec</code> where <code>pushdown_rows_pruned</code> is 0 or missing despite 
+     filters existing downstream.
+   - Flag occurrences where SQL CAST prevents pushdown.</p>
+<ol>
+<li>PIPELINE WALL CONTENTION &amp; REPARTITION OVERHEAD:</li>
+<li>Identify <code>RepartitionExec</code> nodes causing dynamic imbalance. Check if CPU time 
+     exceeds 10% of total query duration.</li>
+<li>
+<p>Look for row count imbalances across partition streams.</p>
+</li>
+<li>
+<p>MEMORY POOL SPILL &amp; ALLOCATION ANOMALIES:</p>
+</li>
+<li>Flag any <code>SortExec</code> or <code>AggregateExec</code> showing <code>spilled_bytes &gt; 0</code>.</li>
+<li>
+<p>Calculate the ratio between row count processed and memory consumed. Detect 
+     un-vectorized operations.</p>
+</li>
+<li>
+<p>BATCH SIZE DEGRADATION:</p>
+</li>
+<li>Identify <code>CoalesceBatchesExec</code> spending substantial compute coalescing batches 
+     under 1,024 rows.</li>
+</ol>
+<p>OUTPUT FORMATTING REQUIREMENTS:
+Provide your diagnosis in this exact format:</p>
+<h3>1. Architectural Summary</h3>
+<p>[Succinct 2-sentence breakdown of the slowest path in this DAG]</p>
+<h3>2. Root Cause Audit Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operator Node</th>
+<th style="text-align: left;">Metric Anomaly</th>
+<th style="text-align: left;">Execution Hazard</th>
+<th style="text-align: left;">Concrete Resolution</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">[Node Name]</td>
+<td style="text-align: left;">[e.g., Spill &gt; 4GB]</td>
+<td style="text-align: left;">[Why it degrades perf]</td>
+<td style="text-align: left;">[Rust/SQL code-level fix]</td>
+</tr>
+</tbody>
+</table>
+<h3>3. Remediation Directives</h3>
+<p>Provide exact configuration changes (<code>SessionConfig</code>), query rewrites (SQL), or schema 
+modifications (Parquet/Arrow types) required to remediate the identified problems.</p>
+</body>
+</html>

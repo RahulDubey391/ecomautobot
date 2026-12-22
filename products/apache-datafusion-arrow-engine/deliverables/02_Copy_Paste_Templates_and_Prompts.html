@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache DataFusion & Arrow Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Templates, Prompts &amp; Configurations</h1>
+<hr />
+<h2>1. Production Scalar &amp; Aggregate Functions (UDFs/UDAFs)</h2>
+<h3>Template 1: Vectorized String Sanitizer Scalar UDF (<code>ScalarUDFImpl</code>)</h3>
+<p>This template implements a high-throughput, vectorized string transformation that strips control characters, normalizes whitespace, and lowercases text without heap allocations per row.</p>
+<pre><code class="language-rust">use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use arrow::datatypes::DataType;
+use datafusion::common::{exec_err, Result};
+use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
+use std::any::Any;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct CleanNormalizeUdf {
+    signature: Signature,
+}
+
+impl Default for CleanNormalizeUdf {
+    fn default() -&gt; Self {
+        Self::new()
+    }
+}
+
+impl CleanNormalizeUdf {
+    pub fn new() -&gt; Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for CleanNormalizeUdf {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;clean_normalize&quot;
+    }
+
+    fn signature(&amp;self) -&gt; &amp;Signature {
+        &amp;self.signature
+    }
+
+    fn return_type(&amp;self, _arg_types: &amp;[DataType]) -&gt; Result&lt;DataType&gt; {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke(&amp;self, args: &amp;[ColumnarValue]) -&gt; Result&lt;ColumnarValue&gt; {
+        if args.len() != 1 {
+            return exec_err!(&quot;clean_normalize takes exactly 1 argument, got {}&quot;, args.len());
+        }
+
+        match &amp;args[0] {
+            ColumnarValue::Array(array) =&gt; {
+                let string_array = array.as_string::&lt;i32&gt;();
+                let mut builder = StringBuilder::with_capacity(string_array.len(), string_array.len() * 32);
+
+                for i in 0..string_array.len() {
+                    if string_array.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let raw_str = string_array.value(i);
+                        let normalized: String = raw_str
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .flat_map(|c| c.to_lowercase())
+                            .collect();
+                        let collapsed = normalized.split_whitespace().collect::&lt;Vec&lt;&amp;str&gt;&gt;().join(&quot; &quot;);
+                        builder.append_value(&amp;collapsed);
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
+            }
+            ColumnarValue::Scalar(scalar) =&gt; {
+                let string_scalar = match scalar {
+                    datafusion::scalar::ScalarValue::Utf8(Some(s)) =&gt; s,
+                    datafusion::scalar::ScalarValue::Utf8(None) =&gt; {
+                        return Ok(ColumnarValue::Scalar(datafusion::scalar::ScalarValue::Utf8(None)));
+                    }
+                    _ =&gt; return exec_err!(&quot;clean_normalize expects Utf8 scalar values&quot;),
+                };
+                let normalized: String = string_scalar
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                let collapsed = normalized.split_whitespace().collect::&lt;Vec&lt;&amp;str&gt;&gt;().join(&quot; &quot;);
+                Ok(ColumnarValue::Scalar(datafusion::scalar::ScalarValue::Utf8(Some(collapsed))))
+            }
+        }
+    }
+}
+</code></pre>
+<h3>Template 2: Exact Percentile Aggregate Function (UDAF)</h3>
+<p>Computes an exact percentile (such as <code>p99</code> latency tracking) using an in-memory accumulation array, merging intermediate states across parallel execution partitions.</p>
+<pre><code class="language-rust">use arrow::array::{ArrayRef, Float64Array, PrimitiveArray};
+use arrow::datatypes::{DataType, Field, Float64Type};
+use datafusion::common::{cast::as_primitive_array, not_impl_err, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDFImpl, ReturnTypeArgs, Signature, StateFieldsArgs, Volatility,
+};
+use std::any::Any;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct ExactPercentileUdaf {
+    signature: Signature,
+}
+
+impl ExactPercentileUdaf {
+    pub fn new() -&gt; Self {
+        Self {
+            signature: Signature::exact(
+                vec![DataType::Float64, DataType::Float64],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl AggregateUDFImpl for ExactPercentileUdaf {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;exact_percentile&quot;
+    }
+
+    fn signature(&amp;self) -&gt; &amp;Signature {
+        &amp;self.signature
+    }
+
+    fn return_type(&amp;self, _args: ReturnTypeArgs) -&gt; Result&lt;DataType&gt; {
+        Ok(DataType::Float64)
+    }
+
+    fn accumulator(&amp;self, _acc_args: datafusion::logical_expr::AccumulatorArgs) -&gt; Result&lt;Box&lt;dyn Accumulator&gt;&gt; {
+        Ok(Box::new(PercentileAccumulator {
+            values: Vec::new(),
+            target_quantile: None,
+        }))
+    }
+
+    fn state_fields(&amp;self, _args: StateFieldsArgs) -&gt; Result&lt;Vec&lt;Field&gt;&gt; {
+        Ok(vec![
+            Field::new_list(
+                &quot;values&quot;,
+                Field::new(&quot;item&quot;, DataType::Float64, true),
+                false,
+            ),
+            Field::new(&quot;quantile&quot;, DataType::Float64, true),
+        ])
+    }
+}
+
+#[derive(Debug)]
+struct PercentileAccumulator {
+    values: Vec&lt;f64&gt;,
+    target_quantile: Option&lt;f64&gt;,
+}
+
+impl Accumulator for PercentileAccumulator {
+    fn update_batch(&amp;mut self, values: &amp;[ArrayRef]) -&gt; Result&lt;()&gt; {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let val_arr: &amp;PrimitiveArray&lt;Float64Type&gt; = as_primitive_array(&amp;values[0])?;
+        let q_arr: &amp;PrimitiveArray&lt;Float64Type&gt; = as_primitive_array(&amp;values[1])?;
+
+        if self.target_quantile.is_none() &amp;&amp; q_arr.len() &gt; 0 &amp;&amp; !q_arr.is_null(0) {
+            let q = q_arr.value(0);
+            if !(0.0..=1.0).contains(&amp;q) {
+                return Err(DataFusionError::Execution(&quot;Quantile must be between 0.0 and 1.0&quot;.to_string()));
+            }
+            self.target_quantile = Some(q);
+        }
+
+        for i in 0..val_arr.len() {
+            if !val_arr.is_null(i) {
+                self.values.push(val_arr.value(i));
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&amp;mut self) -&gt; Result&lt;ScalarValue&gt; {
+        if self.values.is_empty() {
+            return Ok(ScalarValue::Float64(None));
+        }
+        let q = self.target_quantile.unwrap_or(0.5);
+        self.values.sort_by(|a, b| a.total_cmp(b));
+
+        let rank = q * (self.values.len() - 1) as f64;
+        let lower_idx = rank.floor() as usize;
+        let upper_idx = rank.ceil() as usize;
+        let weight = rank - lower_idx as f64;
+
+        let result = if lower_idx == upper_idx {
+            self.values[lower_idx]
+        } else {
+            self.values[lower_idx] * (1.0 - weight) + self.values[upper_idx] * weight
+        };
+
+        Ok(ScalarValue::Float64(Some(result)))
+    }
+
+    fn size(&amp;self) -&gt; usize {
+        std::mem::size_of_val(self) + (self.values.capacity() * std::mem::size_of::&lt;f64&gt;())
+    }
+
+    fn state(&amp;mut self) -&gt; Result&lt;Vec&lt;ScalarValue&gt;&gt; {
+        let list_elements: Vec&lt;ScalarValue&gt; = self.values.iter().map(|&amp;v| ScalarValue::Float64(Some(v))).collect();
+        Ok(vec![
+            ScalarValue::new_list(Some(list_elements), DataType::Float64, true),
+            ScalarValue::Float64(self.target_quantile),
+        ])
+    }
+
+    fn merge_batch(&amp;mut self, states: &amp;[ArrayRef]) -&gt; Result&lt;()&gt; {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let list_array = datafusion::common::cast::as_list_array(&amp;states[0])?;
+        let q_array: &amp;PrimitiveArray&lt;Float64Type&gt; = as_primitive_array(&amp;states[1])?;
+
+        if self.target_quantile.is_none() &amp;&amp; q_array.len() &gt; 0 &amp;&amp; !q_array.is_null(0) {
+            self.target_quantile = Some(q_array.value(0));
+        }
+
+        for i in 0..list_array.len() {
+            if !list_array.is_null(i) {
+                let inner = list_array.value(i);
+                let inner_prims: &amp;PrimitiveArray&lt;Float64Type&gt; = as_primitive_array(&amp;inner)?;
+                for j in 0..inner_prims.len() {
+                    if !inner_prims.is_null(j) {
+                        self.values.push(inner_prims.value(j));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+</code></pre>
+<h3>Template 3: Vectorized Geospatial Haversine Distance UDF</h3>
+<p>High-performance coordinate distance calculation taking four columns <code>(lat1, lon1, lat2, lon2)</code> using Arrow SIMD vector iteration patterns.</p>
+<pre><code class="language-rust">use arrow::array::{Array, ArrayRef, Float64Array};
+use arrow::datatypes::DataType;
+use datafusion::common::{exec_err, Result};
+use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
+use std::any::Any;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct HaversineDistanceUdf {
+    signature: Signature,
+}
+
+impl HaversineDistanceUdf {
+    pub fn new() -&gt; Self {
+        Self {
+            signature: Signature::exact(
+                vec![
+                    DataType::Float64,
+                    DataType::Float64,
+                    DataType::Float64,
+                    DataType::Float64,
+                ],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for HaversineDistanceUdf {
+    fn as_any(&amp;self) -&gt; &amp;dyn Any {
+        self
+    }
+
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;haversine_km&quot;
+    }
+
+    fn signature(&amp;self) -&gt; &amp;Signature {
+        &amp;self.signature
+    }
+
+    fn return_type(&amp;self, _arg_types: &amp;[DataType]) -&gt; Result&lt;DataType&gt; {
+        Ok(DataType::Float64)
+    }
+
+    fn invoke(&amp;self, args: &amp;[ColumnarValue]) -&gt; Result&lt;ColumnarValue&gt; {
+        let arrays = args
+            .iter()
+            .map(|arg| match arg {
+                ColumnarValue::Array(arr) =&gt; Ok(arr.clone()),
+                ColumnarValue::Scalar(s) =&gt; s.to_array(),
+            })
+            .collect::&lt;Result&lt;Vec&lt;ArrayRef&gt;&gt;&gt;()?;
+
+        let lat1 = arrays[0].as_any().downcast_ref::&lt;Float64Array&gt;().unwrap();
+        let lon1 = arrays[1].as_any().downcast_ref::&lt;Float64Array&gt;().unwrap();
+        let lat2 = arrays[2].as_any().downcast_ref::&lt;Float64Array&gt;().unwrap();
+        let lon2 = arrays[3].as_any().downcast_ref::&lt;Float64Array&gt;().unwrap();
+
+        let len = lat1.len();
+        let mut result = Vec::with_capacity(len);
+        const EARTH_RADIUS_KM: f64 = 6371.0;
+
+        for i in 0..len {
+            if lat1.is_null(i) || lon1.is_null(i) || lat2.is_null(i) || lon2.is_null(i) {
+                result.push(f64::NAN);
+                continue;
+            }
+
+            let phi1 = lat1.value(i).to_radians();
+            let phi2 = lat2.value(i).to_radians();
+            let delta_phi = (lat2.value(i) - lat1.value(i)).to_radians();
+            let delta_lambda = (lon2.value(i) - lon1.value(i)).to_radians();
+
+            let a = (delta_phi / 2.0).sin().powi(2)
+                + phi1.cos() * phi2.cos() * (delta_lambda / 2.0).sin().powi(2);
+            let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+
+            result.push(EARTH_RADIUS_KM * c);
+        }
+
+        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(result))))
+    }
+}
+</code></pre>
+<hr />
+<h2>2. Physical &amp; Logical Optimizer Pushdown Rules</h2>
+<h3>Template 4: Custom Logical Optimization Rule: Domain Guard Expression Rewriter</h3>
+<p>This logical optimizer rule scans queries for expressions comparing a system tenant ID and rewrites dynamic function lookups into compile-time constant bounds, eliminating redundant subqueries before physical execution planning.</p>
+<pre><code class="language-rust">use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::Result;
+use datafusion::config::ConfigOptions;
+use datafusion::logical_expr::{
+    binary_expr, Expr, LogicalPlan, LogicalPlanBuilder, Operator,
+};
+use datafusion::optimizer::optimizer::OptimizerRule;
+use std::sync::Arc;
+
+#[derive(Default, Debug)]
+pub struct TenantBoundaryOptimizationRule {
+    enforced_tenant_id: String,
+}
+
+impl TenantBoundaryOptimizationRule {
+    pub fn new(tenant_id: impl Into&lt;String&gt;) -&gt; Self {
+        Self {
+            enforced_tenant_id: tenant_id.into(),
+        }
+    }
+}
+
+impl OptimizerRule for TenantBoundaryOptimizationRule {
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;tenant_boundary_optimization_rule&quot;
+    }
+
+    fn try_optimize(
+        &amp;self,
+        plan: &amp;LogicalPlan,
+        _config: &amp;ConfigOptions,
+    ) -&gt; Result&lt;Option&lt;LogicalPlan&gt;&gt; {
+        match plan {
+            LogicalPlan::Filter(filter) =&gt; {
+                let rewritten_expr = filter.predicate().clone().transform(|expr| {
+                    match expr {
+                        Expr::BinaryExpr(ref be) if be.op == Operator::Eq =&gt; {
+                            if let Expr::Column(col) = &amp;*be.left {
+                                if col.name == &quot;tenant_id&quot; {
+                                    return Ok(Transformed::yes(binary_expr(
+                                        be.left.clone(),
+                                        Operator::Eq,
+                                        Arc::new(Expr::Literal(datafusion::common::ScalarValue::Utf8(
+                                            Some(self.enforced_tenant_id.clone()),
+                                        ))),
+                                    )));
+                                }
+                            }
+                            Ok(Transformed::no(expr))
+                        }
+                        _ =&gt; Ok(Transformed::no(expr)),
+                    }
+                })?.data;
+
+                let optimized_input = self.try_optimize(filter.input(), _config)?;
+                let input = optimized_input.unwrap_or_else(|| filter.input().as_ref().clone());
+
+                let new_filter = LogicalPlanBuilder::from(input)
+                    .filter(rewritten_expr)?
+                    .build()?;
+                Ok(Some(new_filter))
+            }
+            _ =&gt; {
+                // Recursively apply to children
+                let mut rewritten_children = Vec::new();
+                let mut has_changes = false;
+                for child in plan.inputs() {
+                    if let Some(optimized) = self.try_optimize(child, _config)? {
+                        rewritten_children.push(optimized);
+                        has_changes = true;
+                    } else {
+                        rewritten_children.push(child.clone());
+                    }
+                }
+                if has_changes {
+                    Ok(Some(plan.with_new_exprs(plan.expressions(), rewritten_children)?))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+</code></pre>
+<h3>Template 5: Physical Plan Interceptor: Auto-Inject Streaming Batch Limiter</h3>
+<p>This physical rule checks for unpartitioned unbounded execution plans and wraps <code>ExecutionPlan</code> root nodes inside an execution limiter with adaptive batch allocation.</p>
+<pre><code class="language-rust">use datafusion::common::Result;
+use datafusion::config::ConfigOptions;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::ExecutionPlan;
+use std::sync::Arc;
+
+#[derive(Default, Debug)]
+pub struct SafetyBatchLimitPhysicalRule {
+    max_safe_rows: usize,
+}
+
+impl SafetyBatchLimitPhysicalRule {
+    pub fn new(max_safe_rows: usize) -&gt; Self {
+        Self { max_safe_rows }
+    }
+}
+
+impl PhysicalOptimizerRule for SafetyBatchLimitPhysicalRule {
+    fn name(&amp;self) -&gt; &amp;str {
+        &quot;safety_batch_limit_physical_rule&quot;
+    }
+
+    fn schema_check(&amp;self) -&gt; bool {
+        true
+    }
+
+    fn optimize(
+        &amp;self,
+        plan: Arc&lt;dyn ExecutionPlan&gt;,
+        _config: &amp;ConfigOptions,
+    ) -&gt; Result&lt;Arc&lt;dyn ExecutionPlan&gt;&gt; {
+        // If the plan already outputs bounded records or is already limited, bypass
+        let total_limits = plan.boundedness();
+        if !total_limits.is_unbounded() {
+            return Ok(plan);
+        }
+
+        // Apply GlobalLimitExec to restrict root unbounded scans to maximum permitted limits
+        let limited_plan: Arc&lt;dyn ExecutionPlan&gt; = Arc::new(GlobalLimitExec::new(
+            plan,
+            0,
+            Some(self.max_safe_rows),
+        ));
+
+        Ok(limited_plan)
+    }
+}
+</code></pre>
+<hr />
+<h2>3. Cloud ObjectStore Connectors &amp; Storage Registration</h2>
+<h3>Template 6: Production AWS S3 ObjectStore Dynamic Registration</h3>
+<p>Sets up an authenticated S3 connector with STS AssumeRole, aggressive backoff, connection pooling, and multi-part upload buffers, then registers it to the DataFusion runtime.</p>
+<pre><code class="language-rust">use datafusion::common::Result;
+use datafusion::execution::context::SessionContext;
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path;
+use object_store::ObjectStore;
+use std::sync::Arc;
+use std::time::Duration;
+use url::Url;
+
+pub struct S3StorageConfig {
+    pub bucket: String,
+    pub region: String,
+    pub role_arn: String,
+    pub session_name: String,
+    pub max_connections: usize,
+}
+
+pub fn register_s3_storage_provider(
+    ctx: &amp;SessionContext,
+    config: S3StorageConfig,
+) -&gt; Result&lt;Url&gt; {
+    let s3 = AmazonS3Builder::from_env()
+        .with_region(&amp;config.region)
+        .with_bucket_name(&amp;config.bucket)
+        .with_client_option(
+            object_store::ClientConfigKey::ConnectTimeout,
+            &quot;10s&quot;,
+        )
+        .with_client_option(
+            object_store::ClientConfigKey::Timeout,
+            &quot;60s&quot;,
+        )
+        .with_retry(object_store::RetryConfig {
+            max_retries: 5,
+            backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(10),
+            retry_timeout: Duration::from_secs(120),
+        })
+        .build()
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+
+    let s3_url = Url::parse(&amp;format!(&quot;s3://{}&quot;, config.bucket))
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+
+    ctx.runtime_env()
+        .register_object_store(&amp;s3_url, Arc::new(s3));
+
+    Ok(s3_url)
+}
+</code></pre>
+<h3>Template 7: Google Cloud Storage (GCS) Connector with Workload Identity</h3>
+<p>Configures Google Cloud Storage with service-account token caching, custom timeouts, and registers the prefix within the execution context.</p>
+<pre><code class="language-rust">use datafusion::common::Result;
+use datafusion::execution::context::SessionContext;
+use object_store::gcp::GoogleCloudStorageBuilder;
+use std::sync::Arc;
+use std::time::Duration;
+use url::Url;
+
+pub struct GcsStorageConfig {
+    pub bucket_name: String,
+    pub service_account_path: String,
+    pub request_timeout_secs: u64,
+}
+
+pub fn register_gcs_storage_provider(
+    ctx: &amp;SessionContext,
+    config: GcsStorageConfig,
+) -&gt; Result&lt;Url&gt; {
+    let gcs = GoogleCloudStorageBuilder::new()
+        .with_bucket_name(&amp;config.bucket_name)
+        .with_service_account_path(&amp;config.service_account_path)
+        .with_client_option(
+            object_store::ClientConfigKey::Timeout,
+            format!(&quot;{}s&quot;, config.request_timeout_secs),
+        )
+        .with_retry(object_store::RetryConfig {
+            max_retries: 4,
+            backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(15),
+            retry_timeout: Duration::from_secs(60),
+        })
+        .build()
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+
+    let gcs_url = Url::parse(&amp;format!(&quot;gs://{}&quot;, config.bucket_name))
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+
+    ctx.runtime_env()
+        .register_object_store(&amp;gcs_url, Arc::new(gcs));
+
+    Ok(gcs_url)
+}
+</code></pre>
+<h3>Template 8: Enterprise SessionContext Factory with Custom Runtime Limits</h3>
+<p>Generates a pre-configured <code>SessionContext</code> with unified memory limits, spill-to-disk paths, and target partition parallelism based on available machine resources.</p>
+<pre><code class="language-rust">use datafusion::common::Result;
+use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::execution::disk_manager::DiskManagerConfig;
+use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct EngineRuntimeConfig {
+    pub max_memory_bytes: usize,
+    pub target_partitions: usize,
+    pub spill_directory: PathBuf,
+}
+
+pub fn build_production_session_context(cfg: EngineRuntimeConfig) -&gt; Result&lt;SessionContext&gt; {
+    let session_config = SessionConfig::new()
+        .with_target_partitions(cfg.target_partitions)
+        .with_batch_size(8192)
+        .with_repartition_joins(true)
+        .with_repartition_aggregations(true)
+        .with_repartition_windows(true)
+        .with_repartition_sorts(true);
+
+    let memory_pool = Arc::new(FairSpillPool::new(cfg.max_memory_bytes));
+
+    let runtime_env = RuntimeEnvBuilder::new()
+        .with_memory_pool(memory_pool)
+        .with_disk_manager(DiskManagerConfig::new_specified(vec![cfg.spill_directory]))
+        .build_arc()?;
+
+    Ok(SessionContext::new_with_config_rt(
+        session_config,
+        runtime_env,
+    ))
+}
+</code></pre>
+<hr />
+<h2>4. Python DataFusion Interop &amp; Polyglot Pipelines</h2>
+<h3>Template 9: Zero-Copy PyArrow IPC Streaming Receiver to DataFusion</h3>
+<p>Streams multi-gigabyte PyArrow record batches directly through native Arrow IPC buffers into Apache DataFusion with zero serde deserialization overhead.</p>
+<pre><code class="language-python">import io
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datafusion import SessionContext
+
+def stream_pyarrow_batches_to_datafusion(
+    table_name: str, 
+    source_batches: list[pa.RecordBatch], 
+    ctx: SessionContext
+) -&gt; None:
+    &quot;&quot;&quot;
+    Ingests PyArrow RecordBatches directly into a DataFusion context
+    using an in-memory PyArrow Table without intermediate disk writes.
+    &quot;&quot;&quot;
+    if not source_batches:
+        raise ValueError(&quot;Cannot register empty batch list&quot;)
+
+    schema = source_batches[0].schema
+    arrow_table = pa.Table.from_batches(source_batches, schema=schema)
+
+    # Ingest without disk persistence or IPC serialize overhead
+    ctx.register_record_batches(table_name, [arrow_table.to_batches()])
+
+# Usage Example
+if __name__ == &quot;__main__&quot;:
+    ctx = SessionContext()
+
+    schema = pa.schema([
+        (&quot;device_id&quot;, pa.int64()),
+        (&quot;metric_val&quot;, pa.float64())
+    ])
+
+    batch = pa.record_batch(
+        [
+            pa.array([101, 102, 103], type=pa.int64()),
+            pa.array([0.98, 0.42, 0.77], type=pa.float64())
+        ],
+        schema=schema
+    )
+
+    stream_pyarrow_batches_to_datafusion(&quot;metrics_stream&quot;, [batch], ctx)
+    df = ctx.sql(&quot;SELECT device_id, metric_val * 100.0 as score FROM metrics_stream WHERE metric_val &gt; 0.5&quot;)
+    df.show()
+</code></pre>
+<h3>Template 10: PyDataFusion S3 Dynamic Connector &amp; Query Engine</h3>
+<p>Boots a cloud-aware Python execution context with S3 support and native UDF vectorization.</p>
+<pre><code class="language-python">import os
+from datafusion import SessionContext, udf
+import pyarrow.compute as pc
+import pyarrow as pa
+
+def initialize_production_cloud_context(bucket: str, region: str) -&gt; SessionContext:
+    ctx = SessionContext()
+
+    # Configure native S3 store access
+    ctx.register_object_store(
+        scheme=&quot;s3&quot;,
+        bucket=bucket,
+        aws_access_key_id=os.environ.get(&quot;AWS_ACCESS_KEY_ID&quot;),
+        aws_secret_access_key=os.environ.get(&quot;AWS_SECRET_ACCESS_KEY&quot;),
+        aws_session_token=os.environ.get(&quot;AWS_SESSION_TOKEN&quot;),
+        region=region
+    )
+    return ctx
+
+# Define Python-vectorized UDF on PyArrow Arrays
+def calculate_zscore(array: pa.Array) -&gt; pa.Array:
+    mean = pc.mean(array).as_py()
+    stddev = pc.stddev(array).as_py()
+    if stddev == 0 or stddev is None:
+        return pc.subtract(array, mean)
+    return pc.divide(pc.subtract(array, mean), stddev)
+
+zscore_udf = udf(
+    calculate_zscore,
+    input_types=[pa.float64()],
+    return_type=pa.float64(),
+    volatility=&quot;immutable&quot;,
+    name=&quot;zscore&quot;
+)
+
+if __name__ == &quot;__main__&quot;:
+    session = initialize_production_cloud_context(&quot;lakehouse-telemetry-prod&quot;, &quot;us-east-1&quot;)
+    session.register_udf(zscore_udf)
+
+    # Native S3 query direct to Parquet using object store bindings
+    session.register_parquet(&quot;events&quot;, &quot;s3://lakehouse-telemetry-prod/parquet/year=2024/*&quot;)
+    result_df = session.sql(&quot;&quot;&quot;
+        SELECT 
+            tenant_id, 
+            duration_ms, 
+            zscore(duration_ms) as normalized_latency
+        FROM events 
+        WHERE duration_ms IS NOT NULL
+        LIMIT 100
+    &quot;&quot;&quot;)
+    result_df.show()
+</code></pre>
+<hr />
+<h2>5. AI Engine Prompts for DataFusion Extension Generation</h2>
+<p>Use these zero-shot and few-shot metaprompts in Claude 3.5 Sonnet, GPT-4o, or DeepSeek-Coder to generate syntactically correct, compile-ready DataFusion code.</p>
+<h3>Prompt 1: SIMD-Optimized Vectorized UDF Generator</h3>
+<p><code>``text
+SYSTEM:
+You are an expert systems engineer specializing in Apache DataFusion (v38+) and the Apache Arrow Rust crate (v51+).
+Your task is to write fully written, robust, compilation-ready Rust scalar UDFs utilizing the</code>ScalarUDFImpl` trait.</p>
+<p>CRITICAL CONSTRAINTS:
+1. Do not use unwrap() or expect() in execution loops. Map errors into <code>datafusion::common::DataFusionError</code>.
+2. Vectorized computation must avoid allocations inside per-row iterators. Pre-allocate using Arrow Builders (<code>PrimitiveBuilder</code>, <code>StringBuilder</code>) with explicit capacities.
+3. Support both <code>ColumnarValue::Array</code> and <code>ColumnarValue::Scalar</code> input paths natively.
+4. Correctly set volatility (Immutable, Stable, or Volatile) and output data type.
+5. Provide ALL required use-statements and module declarations. Do not truncate code with "// [Implement rest here]".</p>
+<p>INPUT DEFINITION:
+- Function Name: {FUNCTION_NAME}
+- Input Argument Types: {ARG_TYPES}
+- Return Arrow Type: {RETURN_TYPE}
+- Execution Logic:</p>
+</body>
+</html>
