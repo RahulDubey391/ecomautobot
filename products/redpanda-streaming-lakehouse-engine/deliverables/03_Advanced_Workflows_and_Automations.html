@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Redpanda Streaming Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: End-to-End Streaming ETL, Iceberg Sinks &amp; Disaster Recovery</h1>
+<h2>1. Multi-Node Cluster &amp; Tiered Storage Architecture</h2>
+<p>This configuration provides a complete three-node Redpanda cluster with Tiered Storage offloading to an S3-compatible object store (MinIO), coupled with Redpanda Console and Prometheus telemetry.</p>
+<p>Save this configuration as <code>docker-compose.yml</code>:</p>
+<pre><code class="language-yaml">version: &quot;3.8&quot;
+
+networks:
+  redpanda-lakehouse-net:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  redpanda-0-data:
+  redpanda-1-data:
+  redpanda-2-data:
+  minio-data:
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-03-30T09-41-56Z
+    container_name: minio-lakehouse-backend
+    network_mode: default
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.10
+    environment:
+      MINIO_ROOT_USER: redpanda_storage_admin
+      MINIO_ROOT_PASSWORD: ProductionLakehouseSecretKey2024!
+    volumes:
+      - minio-data:/data
+    command: server /data --console-address &quot;:9001&quot;
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;mc&quot;, &quot;ready&quot;, &quot;local&quot;]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+
+  minio-provision:
+    image: minio/mc:RELEASE.2024-03-30T15-29-52Z
+    container_name: minio-bucket-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.11
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      /usr/bin/mc alias set local http://172.28.0.10:9000 redpanda_storage_admin ProductionLakehouseSecretKey2024!;
+      /usr/bin/mc mb --ignore-existing local/lakehouse-cold-tier;
+      /usr/bin/mc mb --ignore-existing local/iceberg-warehouse;
+      exit 0;
+      &quot;
+
+  redpanda-0:
+    image: docker.redpanda.com/redpandadata/redpanda:v23.3.14
+    container_name: redpanda-0
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.20
+    volumes:
+      - redpanda-0-data:/var/lib/redpanda/data
+    ports:
+      - &quot;18081:8081&quot;
+      - &quot;18082:8082&quot;
+      - &quot;19092:19092&quot;
+      - &quot;19644:9644&quot;
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://172.28.0.20:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://172.28.0.20:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr 172.28.0.20:33145
+      - --advertise-rpc-addr 172.28.0.20:33145
+      - --node-id 0
+      - --smp 1
+      - --memory 1024M
+      - --reserve-memory 0M
+      - --check=false
+      - --set redpanda.auto_create_topics_enabled=false
+      - --set redpanda.cloud_storage_enabled=true
+      - --set redpanda.cloud_storage_api_endpoint=172.28.0.10
+      - --set redpanda.cloud_storage_api_endpoint_port=9000
+      - --set redpanda.cloud_storage_access_key=redpanda_storage_admin
+      - --set redpanda.cloud_storage_secret_key=ProductionLakehouseSecretKey2024!
+      - --set redpanda.cloud_storage_bucket=lakehouse-cold-tier
+      - --set redpanda.cloud_storage_disable_tls=true
+      - --set redpanda.cloud_storage_region=us-east-1
+      - --set redpanda.cloud_storage_segment_max_upload_interval_sec=5
+      - --set redpanda.cloud_storage_manifest_max_upload_interval_sec=5
+    depends_on:
+      minio-provision:
+        condition: service_completed_successfully
+
+  redpanda-1:
+    image: docker.redpanda.com/redpandadata/redpanda:v23.3.14
+    container_name: redpanda-1
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.21
+    volumes:
+      - redpanda-1-data:/var/lib/redpanda/data
+    ports:
+      - &quot;28081:8081&quot;
+      - &quot;28082:8082&quot;
+      - &quot;29092:19092&quot;
+      - &quot;29644:9644&quot;
+    command:
+      - redpanda
+      - start
+      - --seeds 172.28.0.20:33145
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:29092
+      - --advertise-kafka-addr internal://172.28.0.21:9092,external://localhost:29092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:28082
+      - --advertise-pandaproxy-addr internal://172.28.0.21:8082,external://localhost:28082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:28081
+      - --rpc-addr 172.28.0.21:33145
+      - --advertise-rpc-addr 172.28.0.21:33145
+      - --node-id 1
+      - --smp 1
+      - --memory 1024M
+      - --reserve-memory 0M
+      - --check=false
+      - --set redpanda.auto_create_topics_enabled=false
+      - --set redpanda.cloud_storage_enabled=true
+      - --set redpanda.cloud_storage_api_endpoint=172.28.0.10
+      - --set redpanda.cloud_storage_api_endpoint_port=9000
+      - --set redpanda.cloud_storage_access_key=redpanda_storage_admin
+      - --set redpanda.cloud_storage_secret_key=ProductionLakehouseSecretKey2024!
+      - --set redpanda.cloud_storage_bucket=lakehouse-cold-tier
+      - --set redpanda.cloud_storage_disable_tls=true
+      - --set redpanda.cloud_storage_region=us-east-1
+      - --set redpanda.cloud_storage_segment_max_upload_interval_sec=5
+      - --set redpanda.cloud_storage_manifest_max_upload_interval_sec=5
+    depends_on:
+      minio-provision:
+        condition: service_completed_successfully
+
+  redpanda-2:
+    image: docker.redpanda.com/redpandadata/redpanda:v23.3.14
+    container_name: redpanda-2
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.22
+    volumes:
+      - redpanda-2-data:/var/lib/redpanda/data
+    ports:
+      - &quot;38081:8081&quot;
+      - &quot;38082:8082&quot;
+      - &quot;39092:19092&quot;
+      - &quot;39644:9644&quot;
+    command:
+      - redpanda
+      - start
+      - --seeds 172.28.0.20:33145
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:39092
+      - --advertise-kafka-addr internal://172.28.0.22:9092,external://localhost:39092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:38082
+      - --advertise-pandaproxy-addr internal://172.28.0.22:8082,external://localhost:38082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:38081
+      - --rpc-addr 172.28.0.22:33145
+      - --advertise-rpc-addr 172.28.0.22:33145
+      - --node-id 2
+      - --smp 1
+      - --memory 1024M
+      - --reserve-memory 0M
+      - --check=false
+      - --set redpanda.auto_create_topics_enabled=false
+      - --set redpanda.cloud_storage_enabled=true
+      - --set redpanda.cloud_storage_api_endpoint=172.28.0.10
+      - --set redpanda.cloud_storage_api_endpoint_port=9000
+      - --set redpanda.cloud_storage_access_key=redpanda_storage_admin
+      - --set redpanda.cloud_storage_secret_key=ProductionLakehouseSecretKey2024!
+      - --set redpanda.cloud_storage_bucket=lakehouse-cold-tier
+      - --set redpanda.cloud_storage_disable_tls=true
+      - --set redpanda.cloud_storage_region=us-east-1
+      - --set redpanda.cloud_storage_segment_max_upload_interval_sec=5
+      - --set redpanda.cloud_storage_manifest_max_upload_interval_sec=5
+    depends_on:
+      minio-provision:
+        condition: service_completed_successfully
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.5.2
+    container_name: redpanda-console
+    networks:
+      redpanda-lakehouse-net:
+        ipv4_address: 172.28.0.30
+    ports:
+      - &quot;8080:8080&quot;
+    environment:
+      KAFKA_BROKERS: &quot;172.28.0.20:9092,172.28.0.21:9092,172.28.0.22:9092&quot;
+      KAFKA_SCHEMAREGISTRY_ENABLED: &quot;true&quot;
+      KAFKA_SCHEMAREGISTRY_URLS: &quot;http://172.28.0.20:8081&quot;
+      REDPANDA_ADMINAPI_ENABLED: &quot;true&quot;
+      REDPANDA_ADMINAPI_URLS: &quot;http://172.28.0.20:9644&quot;
+    depends_on:
+      - redpanda-0
+      - redpanda-1
+      - redpanda-2
+</code></pre>
+<p>Bring up the infrastructure and verify the Raft cluster state:</p>
+<pre><code class="language-bash">docker compose up -d
+docker compose exec redpanda-0 rpk cluster info
+</code></pre>
+<p>The output must show 3 healthy brokers with Node ID 0 as the initial bootstrap seed:</p>
+<pre><code class="language-text">CLUSTER
+=======
+redpanda.a9ef03e8-5b1b-4d45-98db-fa8b44983df5
+
+BROKERS
+=======
+ID    HOST         PORT   RACK
+0*    172.28.0.20  9092   -
+1     172.28.0.21  9092   -
+2     172.28.0.22  9092   -
+</code></pre>
+<p>Initialize the tiered lakehouse topic with segment-level S3 shadow-indexing:</p>
+<pre><code class="language-bash">docker compose exec redpanda-0 rpk topic create enterprise.orders.raw \
+  --partitions 3 \
+  --replicas 3 \
+  --topic-config redpanda.remote.read=true \
+  --topic-config redpanda.remote.write=true \
+  --topic-config retention.bytes=104857600 \
+  --topic-config segment.bytes=10485760
+</code></pre>
+<hr />
+<h2>2. Zero-JVM Streaming ETL to Iceberg via Redpanda Connect</h2>
+<p>Redpanda Connect (formerly Benthos) transforms ingested streaming events, applies strict Avro schema decoding, computes deterministic temporal partitions, and stages columnar Parquet structures ready for Apache Iceberg metadata registration.</p>
+<pre><code>┌─────────────────────────────────┐
+│ Redpanda Topic:                 │
+│ enterprise.orders.raw           │
+└────────────────┬────────────────┘
+                 │ (Kafka Consumer - Balanced Group)
+                 ▼
+┌─────────────────────────────────┐
+│ Redpanda Connect Pipeline       │
+│                                 │
+│ 1. Schema Validation (Avro)     │
+│ 2. Bloblang Transformation:     │
+│    - Cast Datatypes             │
+│    - Generate Metadata          │
+│    - Compute Temporal Partitions│
+│ 3. Batch Aggregation            │
+│    - 5000 records / 10 seconds  │
+│ 4. Parquet Columnar Encoding    │
+└────────────────┬────────────────┘
+                 │ (AWS S3 API / MinIO Multipart)
+                 ▼
+┌─────────────────────────────────┐
+│ Iceberg Table Storage:          │
+│ s3://iceberg-warehouse/orders/  │
+│ year=YYYY/month=MM/day=DD/*.pq  │
+└─────────────────────────────────┘
+</code></pre>
+<h3>2.1 Pipeline Configuration</h3>
+<p>Save this file as <code>connect-iceberg-sink.yaml</code>:</p>
+<pre><code class="language-yaml">input:
+  kafka_franz:
+    seed_brokers:
+      - &quot;172.28.0.20:9092&quot;
+      - &quot;172.28.0.21:9092&quot;
+      - &quot;172.28.0.22:9092&quot;
+    topics:
+      - &quot;enterprise.orders.raw&quot;
+    consumer_group: &quot;iceberg-materializer-v1&quot;
+    auto_offset_reset: &quot;earliest&quot;
+    commit_period: &quot;1s&quot;
+
+pipeline:
+  processors:
+    - schema_registry_decode:
+        url: &quot;http://172.28.0.20:8081&quot;
+
+    - bloblang: |
+        root.order_id = this.order_id.string()
+        root.customer_id = this.customer_id.string()
+        root.order_amount = this.order_amount.number()
+        root.currency = this.currency.string().uppercase()
+        root.event_timestamp_ms = this.timestamp_ms.number()
+
+        # Iceberg Partitioning Primitives
+        let event_time = this.timestamp_ms.number() / 1000
+        root.partition_year = $event_time.format_timestamp(&quot;2006&quot;, &quot;UTC&quot;)
+        root.partition_month = $event_time.format_timestamp(&quot;01&quot;, &quot;UTC&quot;)
+        root.partition_day = $event_time.format_timestamp(&quot;02&quot;, &quot;UTC&quot;)
+
+        # Pipeline Auditing Metadata
+        root.ingest_timestamp_ms = (now().ts_unix_nano() / 1000000).floor()
+        root.source_pipeline = &quot;redpanda-connect-native&quot;
+
+    - parquet_encode:
+        schema:
+          - name: order_id
+            type: UTF8
+          - name: customer_id
+            type: UTF8
+          - name: order_amount
+            type: DOUBLE
+          - name: currency
+            type: UTF8
+          - name: event_timestamp_ms
+            type: INT64
+          - name: partition_year
+            type: UTF8
+          - name: partition_month
+            type: UTF8
+          - name: partition_day
+            type: UTF8
+          - name: ingest_timestamp_ms
+            type: INT64
+          - name: source_pipeline
+            type: UTF8
+
+output:
+  aws_s3:
+    endpoint: &quot;http://172.28.0.10:9000&quot;
+    bucket: &quot;iceberg-warehouse&quot;
+    path: 'canonical_orders/year=${! meta(&quot;partition_year&quot;) }/month=${! meta(&quot;partition_month&quot;) }/day=${! meta(&quot;partition_day&quot;) }/${! uuid_v4() }.parquet'
+    region: &quot;us-east-1&quot;
+    credentials:
+      id: &quot;redpanda_storage_admin&quot;
+      secret: &quot;ProductionLakehouseSecretKey2024!&quot;
+    force_path_style_urls: true
+    batching:
+      count: 5000
+      byte_size: 10485760
+      period: 10s
+      processors:
+        - metadata:
+            meta_key: &quot;partition_year&quot;
+            bloblang: 'root = this.partition_year'
+        - metadata:
+            meta_key: &quot;partition_month&quot;
+            bloblang: 'root = this.partition_month'
+        - metadata:
+            meta_key: &quot;partition_day&quot;
+            bloblang: 'root = this.partition_day'
+</code></pre>
+<h3>2.2 Execution &amp; Verification Commands</h3>
+<p>Start the Redpanda Connect stream processing engine directly inside the container infrastructure:</p>
+<pre><code class="language-bash">docker run -d \
+  --name redpanda-connect-engine \
+  --network redpanda-lakehouse-net \
+  -v $(pwd)/connect-iceberg-sink.yaml:/connect.yaml:ro \
+  docker.redpanda.com/redpandadata/connect:latest \
+  run /connect.yaml
+</code></pre>
+<p>Produce test events registered against the local schema registry:</p>
+<pre><code class="language-bash"># Register Avro Schema
+curl -s -X POST http://localhost:18081/subjects/enterprise.orders.raw-value/versions \
+  -H &quot;Content-Type: application/vnd.schemaregistry.v1+json&quot; \
+  -d '{
+    &quot;schema&quot;: &quot;{\&quot;type\&quot;:\&quot;record\&quot;,\&quot;name\&quot;:\&quot;OrderEvent\&quot;,\&quot;fields\&quot;:[{\&quot;name\&quot;:\&quot;order_id\&quot;,\&quot;type\&quot;:\&quot;string\&quot;},{\&quot;name\&quot;:\&quot;customer_id\&quot;,\&quot;type\&quot;:\&quot;string\&quot;},{\&quot;name\&quot;:\&quot;order_amount\&quot;,\&quot;type\&quot;:\&quot;double\&quot;},{\&quot;name\&quot;:\&quot;currency\&quot;,\&quot;type\&quot;:\&quot;string\&quot;},{\&quot;name\&quot;:\&quot;timestamp_ms\&quot;,\&quot;type\&quot;:\&quot;long\&quot;}]}&quot;
+  }'
+
+# Seed Raw Avro Messages into the Topic using rpk
+for i in {1..25}; do
+  PAYLOAD=&quot;{\&quot;order_id\&quot;:\&quot;ord-$i\&quot;,\&quot;customer_id\&quot;:\&quot;cust-00$i\&quot;,\&quot;order_amount\&quot;:$((i * 15)).75,\&quot;currency\&quot;:\&quot;usd\&quot;,\&quot;timestamp_ms\&quot;:$(date +%s%3N)}&quot;
+  curl -s -X POST &quot;http://localhost:18082/topics/enterprise.orders.raw&quot; \
+    -H &quot;Content-Type: application/vnd.kafka.avro.v2+json&quot; \
+    -d &quot;{\&quot;value_schema_id\&quot;: 1, \&quot;records\&quot;: [{\&quot;value\&quot;: $PAYLOAD}]}&quot;
+done
+</code></pre>
+<p>Audit the MinIO target bucket to confirm Parquet offloading:</p>
+<pre><code class="language-bash">docker run --net redpanda-lakehouse-net --rm minio/mc:RELEASE.2024-03-30T15-29-52Z \
+  ls --recursive local/iceberg-warehouse/canonical_orders/ \
+  --alias set local http://172.28.0.10:9000 redpanda_storage_admin ProductionLakehouseSecretKey2024!
+</code></pre>
+<hr />
+<h2>3. Zero-Data-Loss Raft Failover Runbooks</h2>
+<p>Redpanda implements the Raft consensus algorithm directly at the partition level. The following runbooks execute controlled leadership migration, unplanned broker termination recovery, and dynamic partition rebalancing.</p>
+<pre><code>Raft Group: Topic 'enterprise.orders.raw', Partition 0
+┌──────────────────┐    Raft Heartbeats     ┌──────────────────┐
+│ redpanda-0       │ ─────────────────────&gt; │ redpanda-1       │
+│ Role: LEADER     │                        │ Role: FOLLOWER   │
+└────────┬─────────┘                        └──────────────────┘
+         │
+         │ Raft ReplicateEntries
+         ▼
+┌──────────────────┐
+│ redpanda-2       │
+│ Role: FOLLOWER   │
+└──────────────────┘
+
+*Failure Injected: kill -9 redpanda-0*
+  1. Election timeout fires on Followers (150-300ms)
+  2. Candidate election initiates (Term incremented)
+  3. Quorum (2/3 nodes) elects new Leader (redpanda-1)
+  4. Ack Level: acks=all guarantees 0 records dropped (RPO=0)
+</code></pre>
+<h3>3.1 Controlled Leader Stepdown Runbook</h3>
+<p>Used during rolling operating system upgrades, memory hotplugging, or network maintenance.</p>
+<h4>Pre-Flight Inspection</h4>
+<p>Check which node is the current Raft leader for partition 0:</p>
+<pre><code class="language-bash">docker compose exec redpanda-0 rpk topic describe enterprise.orders.raw
+</code></pre>
+<p>Expected status output:</p>
+<pre><code class="language-text">PARTITION  LEADER  EPOCH  REPLICAS  LOG-START-OFFSET  HIGH-WATERMARK
+0          0       1      [0,1,2]   0                 25
+1          1       1      [1,2,0]   0                 0
+2          2       1      [2,0,1]   0                 0
+</code></pre>
+<h4>Stepdown Execution</h4>
+<p>Force <code>redpanda-0</code> to step down from leadership on partition 0 and transfer it cleanly to Node 1:</p>
+<pre><code class="language-bash">docker compose exec redpanda-0 rpk redpanda admin partitions transfer-leadership \
+  --namespace kafka \
+  --topic enterprise.orders.raw \
+  --partition 0 \
+  --to 1
+</code></pre>
+<h4>Post-Action Validation</h4>
+<p>Confirm leadership migrated to node ID 1 and the term/epoch advanced without uncommitted offsets:</p>
+<pre><code class="language-bash">docker compose exec redpanda-0 rpk topic describe enterprise.orders.raw
+</code></pre>
+<p>Verify <code>LEADER</code> for Partition 0 now shows <code>1</code> and <code>HIGH-WATERMARK</code> matches the prior log end offset.</p>
+<hr />
+<h3>3.2 Unplanned Hard Kill Recovery Runbook (RPO=0 Validation)</h3>
+<p>This runbook demonstrates that when a leader dies abruptly, the remaining Raft cluster members elect a new leader without dropping acknowledged writes (<code>acks=-1</code> / <code>acks=all</code>).</p>
+<h4>Step 1: Continuous Producer Execution</h4>
+<p>Spawn a real-time background producer generating monotonically increasing payloads:</p>
+<pre><code class="language-bash">docker run --network redpanda-lakehouse-net --rm -i \
+  docker.redpanda.com/redpandadata/redpanda:v23.3.14 \
+  rpk topic produce enterprise.orders.raw \
+  --brokers 172.28.0.20:9092,172.28.0.21:9092,172.28.0.22:9092 \
+  --acks all &lt;&lt;EOF
+{&quot;test_run&quot;: &quot;pre-kill&quot;, &quot;seq&quot;: 1001}
+{&quot;test_run&quot;: &quot;pre-kill&quot;, &quot;seq&quot;: 1002}
+{&quot;test_run&quot;: &quot;pre-kill&quot;, &quot;seq&quot;: 1003}
+EOF
+</code></pre>
+<h4>Step 2: Unplanned Host Termination</h4>
+<p>Simulate sudden hardware/hypervisor failure by terminating <code>redpanda-0</code>:</p>
+<pre><code class="language-bash">docker kill --signal=SIGKILL redpanda-0
+</code></pre>
+<h4>Step 3: Quorum and Election Validation</h4>
+<p>Query the surviving brokers (<code>redpanda-1</code> or <code>redpanda-2</code>) for partition consensus status:</p>
+<pre><code class="language-bash">docker compose exec redpanda-1 rpk cluster status
+docker compose exec redpanda-1 rpk topic describe enterprise.orders.raw
+</code></pre>
+<p>Expected status verifying surviving quorum (2/3 nodes operational):</p>
+<pre><code class="language-text">CLUSTER STATUS
+==============
+Healthy:                      false
+Controller Id:                1
+All Nodes:                    [1, 2]
+Nodes Down:                   [0]
+
+PARTITIONS
+==========
+enterprise.orders.raw
+  Partition 0: Leader: 1, Epoch: 2, Replicas: [0, 1, 2], Unavailable: []
+</code></pre>
+<h4>Step 4: Write Continuity Verification (Zero Interruption)</h4>
+<p>Write messages directly to the remaining active cluster to ensure availability remained intact:</p>
+<pre><code class="language-bash">docker run --network redpanda-lakehouse-net --rm -i \
+  docker.redpanda.com/redpandadata/redpanda:v23.3.14 \
+  rpk topic produce enterprise.orders.raw \
+  --brokers 172.28.0.21:9092,172.28.0.22:9092 \
+  --acks all &lt;&lt;EOF
+{&quot;test_run&quot;: &quot;during-failover&quot;, &quot;seq&quot;: 1004}
+{&quot;test_run&quot;: &quot;during-failover&quot;, &quot;seq&quot;: 1005}
+EOF
+</code></pre>
+<h4>Step 5: Node Resuscitation &amp; Replica Catch-Up</h4>
+<p>Bring the failed container back online:</p>
+<pre><code class="language-bash">docker compose start redpanda-0
+</code></pre>
+<p>Monitor dynamic follower recovery:</p>
+<pre><code class="language-bash"># Monitor the log until node-0 finishes catching up
+docker compose exec redpanda-0 rpk cluster recovery status
+docker compose exec redpanda-0 rpk topic describe enterprise.orders.raw
+</code></pre>
+<p>Replicas list will once again report all nodes healthy with no under-replicated partitions.</p>
+<hr />
+<h3>3.3 Dynamic Partition Rebalancing Runbook</h3>
+<p>Run this workflow when adding a new broker or rectifying degraded brokers after extended storage maintenance.</p>
+<pre><code class="language-bash"># Verify cluster-wide under-replicated partitions
+docker compose exec redpanda-1 rpk cluster health
+
+# Check partition balancer status
+docker compose exec redpanda-1 rpk cluster partition-balancer-status
+</code></pre>
+<p>If the partition balancer reports violations, execute a manual partition reassignment:</p>
+<pre><code class="language-bash"># Create an explicit reassignment JSON
+cat &lt;&lt;EOF &gt; reassignment.json
+{
+  &quot;version&quot;: 1,
+  &quot;partitions&quot;: [
+    {&quot;topic&quot;: &quot;enterprise.orders.raw&quot;, &quot;partition&quot;: 0, &quot;replicas&quot;: [1, 2, 0]},
+    {&quot;topic&quot;: &quot;enterprise.orders.raw&quot;, &quot;partition&quot;: 1, &quot;replicas&quot;: [2, 0, 1]},
+    {&quot;topic&quot;: &quot;enterprise.orders.raw&quot;, &quot;partition&quot;: 2, &quot;replicas&quot;: [0, 1, 2]}
+  ]
+}
+EOF
+
+# Execute the reassignment via Redpanda Admin API
+curl -s -X POST -H &quot;Content-Type: application/json&quot; \
+  http://localhost:29644/v1/partitions/kafka/enterprise.orders.raw/0/stage \
+  -d '{&quot;replicas&quot;: [{&quot;node_id&quot;: 1, &quot;core&quot;: 0}, {&quot;node_id&quot;: 2, &quot;core&quot;: 0}, {&quot;node_id&quot;: 0, &quot;core&quot;: 0}]}'
+</code></pre>
+<hr />
+<h2>4. Observability, Metrics &amp; Telemetry Stack</h2>
+<p>Production deployments require real-time observability over internal Raft state machines, Seastar reactor stall counters, and Tiered Storage upload backpressure.</p>
+<h3>4.1 Prometheus Production Configuration</h3>
+<p>Save this file as <code>prometheus.yml</code>:</p>
+<p>```yaml
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s</p>
+<p>scrape_configs:
+  - job_name: "redpanda"
+    metrics_path: "/public_metrics"
+    static_configs:
+      - targets:
+          - "172.28.0.20:9644"
+          - "172.28.0.21:9644"
+          - "172.28.0.22:9644"
+        labels:
+          cluster: "production-lakehouse"</p>
+<ul>
+<li>job_name: "redpanda-internal-seastar"
+    metrics_path: "/metrics"
+    static_configs:<ul>
+<li>targets:<ul>
+<li>"172.28.0.20:9644"</li>
+<li>"172.28.0.21:9644"</li>
+<li>"172</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,32 @@
+input:
+  kafka_franz:
+    seed_brokers:
+      - "redpanda:9092"
+    topics:
+      - "financial.transactions"
+    consumer_group: "redpanda-lakehouse-tiered-ingest"
+    auto_replay_nacks: true
+
+pipeline:
+  threads: 4
+  processors:
+    # Strip schema registry wire-format header (5 bytes: 1 magic byte + 4-byte schema ID)
+    - mapping: |
+        root = content().slice(5).parse_avro(schema: "{\"type\":\"record\",\"name\":\"Transaction\",\"namespace\":\"com.lakehouse.finance\",\"fields\":[{\"name\":\"transaction_id\",\"type\":\"string\"},{\"name\":\"account_id\",\"type\":\"string\"},{\"name\":\"amount\",\"type\":\"double\"},{\"name\":\"currency\",\"type\":\"string\"},{\"name\":\"merchant\",\"type\":\"string\"},{\"name\":\"timestamp_ms\",\"type\":\"long\"}]}")
+        root.partition_date = (this.timestamp_ms / 1000).format_timestamp("2006-01-02", "UTC")
+        root.ingest_timestamp = now()
+
+output:
+  fallback:
+    - aws_s3:
+        bucket: "lakehouse"
+        endpoint: "http://minio:9000"
+        path: 'data/transactions/dt=${! json("partition_date") }/${! uuid_v4() }.json'
+        force_path_style_urls: true
+        batching:
+          count: 50
+          period: 2s
+          processors:
+            - archive:
+                format: lines
+    - reject: "Failed to offload streaming batch to lakehouse tiered storage"

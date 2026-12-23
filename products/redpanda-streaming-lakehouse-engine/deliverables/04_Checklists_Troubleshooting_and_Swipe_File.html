@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Redpanda Streaming Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Production Runbooks, Performance Benchmarks &amp; Audit Rubrics</h1>
+<p>This module provides the production runbooks, operating checklists, performance tuning matrices, and capacity planning engines required to operate Redpanda and Redpanda Connect at scale. </p>
+<hr />
+<h2>1. Hardened Pre-Flight Deployment Readiness Audit Rubric</h2>
+<p>Every production Redpanda node must be audited against this rubric before joining a live cluster. Score each item as <strong>PASS</strong> or <strong>FAIL</strong>. Any single failure blocks cluster promotion.</p>
+<pre><code>+---------------------------------------------------------------------------------------------------+
+| PRE-FLIGHT AUDIT SPECIFICATION MATRIX                                                             |
++----------------------+------------------------------------+--------------------------+------------+
+| Category             | Audit Target                       | Production Hardened Spec | Validation |
++----------------------+------------------------------------+--------------------------+------------+
+| OS / Kernel          | sysctl: vm.max_map_count           | 262144 (minimum)         | PASS / FAIL|
+| OS / Kernel          | sysctl: fs.file-max                | 2097152                  | PASS / FAIL|
+| OS / Kernel          | sysctl: vm.swappiness              | 1                        | PASS / FAIL|
+| OS / Kernel          | Transparent Huge Pages (THP)       | madvise or never         | PASS / FAIL|
+| OS / Kernel          | CPU Governor                       | performance              | PASS / FAIL|
+| Storage Engine       | Filesystem Type                    | XFS (Mandatory)          | PASS / FAIL|
+| Storage Engine       | Mount Options                      | noatime,nodiratime,      | PASS / FAIL|
+|                      |                                    | logbufs=8,logbsize=256k  |            |
+| Storage Engine       | Block I/O Scheduler                | none (NVMe) / mq-deadline| PASS / FAIL|
+| Redpanda Engine      | Seastar Thread-per-Core Pinning    | Enabled (rpk redpanda    | PASS / FAIL|
+|                      |                                    | mode production)         |            |
+| Redpanda Engine      | Developer Mode Status              | developer_mode: false    | PASS / FAIL|
+| Network Layer        | NIC Multi-Queue (RSS) Binding      | Bound across all vCPUs   | PASS / FAIL|
+| Network Layer        | sysctl: net.core.somaxconn         | 4096                     | PASS / FAIL|
+| Schema Registry      | Compatibility Mode                 | BACKWARD or FULL         | PASS / FAIL|
+| Tiered Storage (S3)  | Bucket Versioning                  | Disabled or Suspended    | PASS / FAIL|
+| Tiered Storage (S3)  | IAM PutObject/GetObject/Delete     | Scoped, Zero KMS Lag     | PASS / FAIL|
++----------------------+------------------------------------+--------------------------+------------+
+</code></pre>
+<h3>Automated Pre-Flight Kernel &amp; Hardware Audit Script</h3>
+<p>Run this verification script via an orchestrator (Ansible, Puppet, or SSM) across all prospective broker hosts:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+NC='\033[0m'
+
+echo &quot;============================================================&quot;
+echo &quot;Starting Redpanda Production Pre-Flight Kernel &amp; Disk Audit&quot;
+echo &quot;============================================================&quot;
+
+check_sysctl() {
+    local param=&quot;$1&quot;
+    local expected=&quot;$2&quot;
+    local actual
+    actual=$(sysctl -n &quot;$param&quot; 2&gt;/dev/null || echo &quot;MISSING&quot;)
+    if [ &quot;$actual&quot; -eq &quot;$expected&quot; ] 2&gt;/dev/null || [ &quot;$actual&quot; == &quot;$expected&quot; ]; then
+        echo -e &quot;[ ${GREEN}PASS${NC} ] sysctl $param is $actual&quot;
+    else
+        echo -e &quot;[ ${RED}FAIL${NC} ] sysctl $param is $actual (Expected: $expected)&quot;
+        exit 1
+    fi
+}
+
+# 1. Sysctl Validations
+check_sysctl &quot;vm.max_map_count&quot; 262144
+check_sysctl &quot;vm.swappiness&quot; 1
+check_sysctl &quot;fs.file-max&quot; 2097152
+check_sysctl &quot;net.core.somaxconn&quot; 4096
+check_sysctl &quot;net.ipv4.tcp_max_syn_backlog&quot; 4096
+
+# 2. Transparent Hugepages Check
+THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled | grep -o '\[.*\]' | tr -d '[]')
+if [[ &quot;$THP&quot; == &quot;never&quot; || &quot;$THP&quot; == &quot;madvise&quot; ]]; then
+    echo -e &quot;[ ${GREEN}PASS${NC} ] Transparent Huge Pages: $THP&quot;
+else
+    echo -e &quot;[ ${RED}FAIL${NC} ] Transparent Huge Pages is set to $THP (Expected: never or madvise)&quot;
+    exit 1
+fi
+
+# 3. CPU Governor Check
+for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+    if [ -f &quot;$cpu&quot; ]; then
+        gov=$(cat &quot;$cpu&quot;)
+        if [ &quot;$gov&quot; != &quot;performance&quot; ]; then
+            echo -e &quot;[ ${RED}FAIL${NC} ] CPU Governor for $cpu is $gov (Expected: performance)&quot;
+            exit 1
+        fi
+    fi
+done
+echo -e &quot;[ ${GREEN}PASS${NC} ] CPU Governor set to performance across all cores&quot;
+
+# 4. Storage Engine Validation (Checks /var/lib/redpanda/data mount point)
+DATA_DIR=&quot;/var/lib/redpanda/data&quot;
+if [ ! -d &quot;$DATA_DIR&quot; ]; then
+    mkdir -p &quot;$DATA_DIR&quot;
+fi
+
+FS_TYPE=$(df -PT &quot;$DATA_DIR&quot; | tail -n 1 | awk '{print $2}')
+if [ &quot;$FS_TYPE&quot; == &quot;xfs&quot; ]; then
+    echo -e &quot;[ ${GREEN}PASS${NC} ] Filesystem type for $DATA_DIR is XFS&quot;
+else
+    echo -e &quot;[ ${RED}FAIL${NC} ] Filesystem type for $DATA_DIR is $FS_TYPE (Must be XFS)&quot;
+    exit 1
+fi
+
+DISK_DEV=$(df -P &quot;$DATA_DIR&quot; | tail -n 1 | awk '{print $1}')
+SCHED_PATH=&quot;/sys/class/block/$(basename &quot;$DISK_DEV&quot;)/queue/scheduler&quot;
+if [ -f &quot;$SCHED_PATH&quot; ]; then
+    SCHED=$(grep -o '\[.*\]' &quot;$SCHED_PATH&quot; | tr -d '[]')
+    if [[ &quot;$SCHED&quot; == &quot;none&quot; || &quot;$SCHED&quot; == &quot;mq-deadline&quot; ]]; then
+        echo -e &quot;[ ${GREEN}PASS${NC} ] Disk I/O scheduler is $SCHED&quot;
+    else
+        echo -e &quot;[ ${RED}FAIL${NC} ] Disk I/O scheduler is $SCHED (Expected: none or mq-deadline)&quot;
+        exit 1
+    fi
+fi
+
+echo &quot;============================================================&quot;
+echo &quot;Result: SYSTEM MEETS PRODUCTION LATENCY BASELINE REQUIREMENTS&quot;
+echo &quot;============================================================&quot;
+</code></pre>
+<hr />
+<h2>2. Sub-Millisecond p99 Latency Optimization Matrix</h2>
+<p>Achieving sub-millisecond p99 latencies requires coordinating Linux kernel settings, Seastar asynchronous primitives, Redpanda core engine parameters, and Redpanda Connect pipeline buffering.</p>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+| P99 LATENCY CONFIGURATION MATRIX                                                                   |
++-------------------+-----------------------------------+---------------+----------------------------+
+| Component         | Parameter                         | Target Value  | Performance Impact         |
++-------------------+-----------------------------------+---------------+----------------------------+
+| Seastar Engine    | --smp                             | Auto (1/core) | Eliminates thread context  |
+|                   |                                   |               | switching completely       |
+| Seastar Engine    | --memory                          | 85% Host RAM  | Prevents OS swapping while |
+|                   |                                   |               | locking DMA ring-buffers   |
+| Seastar Engine    | --reserve-memory                  | 15% Host RAM  | Keeps kernel network stack |
+|                   |                                   |               | free from starvation       |
+| Redpanda Cluster  | append_threads                    | 2             | Bypasses Seastar polling   |
+|                   |                                   |               | loop contention for IO     |
+| Redpanda Cluster  | log_segment_size                  | 134217728     | 128MB: Decreases frequency |
+|                   |                                   | (128 MiB)     | of file descriptor churn   |
+| Redpanda Cluster  | cloud_storage_segment_size_target | 67108864      | 64MB: Optimizes parallel   |
+|                   |                                   | (64 MiB)      | tiered uploads to object   |
+|                   |                                   |               | storage without write stall|
+| Redpanda Cluster  | rpc_server_listen_backlog         | 1024          | Prevents SYN drop spikes   |
+| Redpanda Connect  | batching.count                    | 0             | Instantaneous push to      |
+| (Stream Consumer) |                                   |               | broker, relies on window   |
+| Redpanda Connect  | batching.period                   | 1ms           | Caps latency ceiling to 1ms|
+| Producer Engine   | linger.ms                         | 0             | Direct flush to TCP buffer |
+| Producer Engine   | acks                              | all           | Ensures zero message loss  |
+| Producer Engine   | max.in.flight.requests.per.conn   | 5             | Keeps pipelining saturating|
+|                   |                                   |               | the network without stalls |
++-------------------+-----------------------------------+---------------+----------------------------+
+</code></pre>
+<h3>Production Node Configuration: <code>/etc/redpanda/redpanda.yaml</code></h3>
+<p>Deploy this production-tuned configuration to eliminate dynamic allocation overhead and pin your storage engine to direct I/O:</p>
+<pre><code class="language-yaml">redpanda:
+  data_directory: /var/lib/redpanda/data
+  node_id: 0
+  rack: &quot;us-east-1a&quot;
+  seed_servers:
+    - host: { address: &quot;10.0.1.10&quot;, port: 33145 }
+    - host: { address: &quot;10.0.1.11&quot;, port: 33145 }
+    - host: { address: &quot;10.0.1.12&quot;, port: 33145 }
+  rpc_server:
+    address: 0.0.0.0
+    port: 33145
+  kafka_api:
+    - address: 0.0.0.0
+      port: 9092
+      name: internal
+    - address: 0.0.0.0
+      port: 9094
+      name: external
+  admin:
+    - address: 0.0.0.0
+      port: 9644
+
+  # Latency &amp; Hardware Optimization Directives
+  developer_mode: false
+  empty_seed_starts_cluster: false
+  auto_create_topics_enabled: false
+  enable_pid_file: true
+
+  # Seastar Thread-Per-Core Resource Anchoring
+  append_threads: 2
+  log_segment_size: 134217728             # 128 MiB
+  compacted_log_segment_size: 67108864    # 64 MiB
+  max_compacted_log_segment_size: 536870912
+
+  # Direct I/O and Flush Controls (Zero Linux Page Cache Interference)
+  log_segment_size_min: 16777216          # 16 MiB
+  cloud_storage_enable_segment_merging: true
+  cloud_storage_segment_size_target: 67108864
+
+  # Tiered Storage Configuration (Iceberg-Ready S3 Engine)
+  cloud_storage_enabled: true
+  cloud_storage_credentials_source: &quot;aws_instance_metadata&quot;
+  cloud_storage_region: &quot;us-east-1&quot;
+  cloud_storage_bucket: &quot;lakehouse-redpanda-cold-storage&quot;
+  cloud_storage_max_connections: 50
+  cloud_storage_segment_max_upload_interval_sec: 1800 # Force flush every 30m
+  cloud_storage_housekeeping_interval_ms: 60000
+
+schema_registry:
+  schema_registry_api:
+    - address: 0.0.0.0
+      port: 8081
+
+rpk:
+  coredump_dir: /var/lib/redpanda/coredump
+  enable_metrics_reporting: false
+  tune_network: true
+  tune_disk: true
+  tune_cpu: true
+  tune_aio_events: true
+</code></pre>
+<h3>High-Throughput / Ultra-Low-Latency Redpanda Connect Pipeline Configuration</h3>
+<p>Deploy this <code>redpanda-connect.yaml</code> configuration to balance sub-millisecond micro-batching with Apache Iceberg Parquet offloading:</p>
+<pre><code class="language-yaml">input:
+  kafka_franz:
+    seed_brokers: [&quot;10.0.1.10:9092&quot;, &quot;10.0.1.11:9092&quot;, &quot;10.0.1.12:9092&quot;]
+    topics: [&quot;telemetry.events.raw&quot;]
+    consumer_group: &quot;lakehouse-ingest-group&quot;
+    client_id: &quot;rp-connect-in-01&quot;
+    commit_period: 1s
+    start_from_oldest: false
+
+pipeline:
+  threads: -1 # Matches processing threads to host CPU core count
+  processors:
+    - mapping: |
+        root = this
+        root.lakehouse_ingested_at = now()
+        root.source_partition = meta(&quot;kafka_partition&quot;)
+        root.source_offset = meta(&quot;kafka_offset&quot;)
+
+output:
+  broker:
+    pattern: fan_out
+    outputs:
+      # Branch A: Sub-Millisecond Forwarding to Downstream Low-Latency Stream
+      - kafka_franz:
+          seed_brokers: [&quot;10.0.1.10:9092&quot;, &quot;10.0.1.11:9092&quot;, &quot;10.0.1.12:9092&quot;]
+          topic: &quot;telemetry.events.curated&quot;
+          max_in_flight: 10
+          batching:
+            count: 0
+            period: 1ms # Strict 1ms latency ceiling
+
+      # Branch B: Micro-batched Parquet generation staging for Iceberg Loader
+      - aws_s3:
+          bucket: &quot;lakehouse-redpanda-staging&quot;
+          path: 'iceberg/raw/${! timestamp_format(now(), &quot;2006/01/02/15&quot;) }/${! uuid_v4() }.json'
+          compression: &quot;gzip&quot;
+          batching:
+            count: 50000
+            byte_size: 33554432 # 32 MiB buffers
+            period: 30s
+            check: &quot;&quot;
+</code></pre>
+<hr />
+<h2>3. Production Runbooks &amp; Partition Troubleshooting Guides</h2>
+<h3>Runbook A: Raft Quorum Loss and Leadership Deadlock</h3>
+<h4>1. Severity: SEV-1</h4>
+<p><strong>Trigger</strong>: Metric <code>redpanda_raft_leader_for_partitions</code> drops significantly below expected partition distribution, or client reports <code>LEADER_NOT_AVAILABLE</code> across multiple metadata refreshes.</p>
+<h4>2. Root Cause Determination</h4>
+<p>Run the following operational inspection commands:</p>
+<pre><code class="language-bash"># Verify broker cluster membership and Raft health
+rpk cluster status
+
+# Locate unled partitions across all topics
+rpk cluster partitions list --undetermined
+
+# Check specific metadata status for a degraded topic
+rpk redpanda admin partitions view telemetry.events.raw 0
+</code></pre>
+<h4>3. Mitigation &amp; Recovery Procedure</h4>
+<p>If a node drops completely out of the quorum, Seastar cannot elect a new Raft leader without a simple majority ($N/2 + 1$).</p>
+<p><em>Step 1: Check if the broker daemon crashed or failed health endpoints:</em></p>
+<pre><code class="language-bash">systemctl status redpanda
+journalctl --unit=redpanda.service -n 100 --no-pager
+</code></pre>
+<p><em>Step 2: If the dead node's disk is intact, restart the service:</em></p>
+<pre><code class="language-bash">systemctl restart redpanda
+# Tail Seastar system logs for consensus convergence
+tail -f /var/log/redpanda/redpanda.log | grep -E &quot;raft|consensus&quot;
+</code></pre>
+<p><em>Step 3: If the node suffers total hardware failure (unrecoverable loss), force cancel leadership tracking and prune dead node from consensus:</em></p>
+<pre><code class="language-bash"># Identify dead broker node ID (e.g., node 2)
+DEAD_NODE_ID=2
+
+# Force remove the dead broker from the cluster state
+rpk cluster member remove $DEAD_NODE_ID
+
+# Inspect recovery partition-balancer reassignment
+rpk cluster partitions show-rebalancer-status
+</code></pre>
+<p><em>Step 4: Verify recovery:</em></p>
+<pre><code class="language-bash"># Verify all partition leaders are successfully established
+rpk cluster partitions list --under-replicated
+</code></pre>
+<hr />
+<h3>Runbook B: Partition Imbalance &amp; Asymmetric Core Saturation</h3>
+<h4>1. Severity: SEV-2</h4>
+<p><strong>Trigger</strong>: Metric <code>redpanda_cpu_busy_seconds_total</code> shows one Seastar core sustained at $&gt;95\%$ utilization while sibling cores remain at $&lt;30\%$.</p>
+<h4>2. Root Cause Determination</h4>
+<p>Hot partition hash keys routing excessive write amplification to a single shard on a single broker.</p>
+<pre><code class="language-bash"># Check per-broker network write throughput
+rpk cluster health
+
+# Identify high-watermark disk usage disparity
+rpk cluster partitions list --sort-by-size | head -n 25
+</code></pre>
+<h4>3. Mitigation &amp; Shard Migration</h4>
+<p>Redpanda incorporates continuous partition rebalancing. If automatic balancer mode is disabled or throttled, trigger an intentional rebalance.</p>
+<p><em>Step 1: Reconfigure and trigger the continuous balancer:</em></p>
+<pre><code class="language-bash"># Set continuous balancer mode to active
+rpk cluster config set partition_autobalancing_mode &quot;continuous&quot;
+
+# Lower balancer tick interval to initiate movement immediately
+rpk cluster config set partition_autobalancing_tick_interval_ms 5000
+
+# Cap max concurrent movements to prevent network saturation
+rpk cluster config set partition_autobalancing_concurrent_moves 4
+</code></pre>
+<p><em>Step 2: Monitor real-time partition movement progress:</em></p>
+<pre><code class="language-bash">rpk cluster partitions show-rebalancer-status
+</code></pre>
+<p><em>Expected Output:</em></p>
+<pre><code class="language-json">{
+  &quot;rebalancer_status&quot;: &quot;in_progress&quot;,
+  &quot;partitions_pending_movement&quot;: 12,
+  &quot;partitions_in_movement&quot;: 4,
+  &quot;bytes_moved_total&quot;: 42949672960
+}
+</code></pre>
+<p><em>Step 3: If a single partition has a hot key, re-shard the topic upstream by modifying client partition strategies, and horizontally rescale the partition count:</em></p>
+<pre><code class="language-bash"># Expand topic partitions (e.g., increasing from 32 to 64)
+rpk topic set-partitions telemetry.events.raw --num 64
+</code></pre>
+<hr />
+<h3>Runbook C: Stuck Consumer Group Partition Rebalances</h3>
+<h4>1. Severity: SEV-2</h4>
+<p><strong>Trigger</strong>: Metric <code>redpanda_kafka_consumer_group_state</code> stays stuck in <code>PreparingRebalance</code> or <code>CompletingRebalance</code> for $&gt;30$ seconds; consumer group lag escalates rapidly.</p>
+<h4>2. Root Cause Determination</h4>
+<p>Misconfigured consumer heartbeat parameters, stop-the-world garbage collection in JVM-based consumers, or unhandled exceptions in consumer workers that fail to send <code>LeaveGroup</code> requests.</p>
+<pre><code class="language-bash"># Describe stuck consumer group
+rpk group describe lakehouse-ingest-group
+
+# Locate which member client ID holds an active lock without progress
+rpk group describe lakehouse-ingest-group --members
+</code></pre>
+<h4>3. Mitigation &amp; Resolution</h4>
+<p><em>Step 1: Terminate the misbehaving client using the Client ID and Host identified:</em></p>
+<pre><code class="language-bash"># If client host is unresponsive, force remove the member instance from consumer group
+rpk group delete --group lakehouse-ingest-group
+</code></pre>
+<p><em>(Note: If group is active, this fails; resolve by executing an instance ejection via Redpanda Admin API)</em>:</p>
+<pre><code class="language-bash"># Query the Admin API to pinpoint coordinating broker for this group
+GROUP_COORDINATOR=$(curl -s http://127.0.0.1:9644/v1/cluster/kafka/consumer_groups/lakehouse-ingest-group | jq .coordinator)
+echo &quot;Coordinator Broker: $GROUP_COORDINATOR&quot;
+
+# Force trigger coordinator reassignment
+curl -s -X POST &quot;http://127.0.0.1:9644/v1/cluster/kafka/consumer_groups/lakehouse-ingest-group/rebalance&quot;
+</code></pre>
+<p><em>Step 2: Enforce client configuration changes on the consumer applications:</em></p>
+<pre><code class="language-properties"># Upstream Client Properties Update
+session.timeout.ms=45000
+heartbeat.interval.ms=5000
+max.poll.interval.ms=300000
+max.poll.records=500
+</code></pre>
+<hr />
+<h3>Runbook D: Disk Watermark Breach (Local NVMe Storage Exhaustion)</h3>
+<h4>1. Severity: SEV-1</h4>
+<p><strong>Trigger</strong>: Metric <code>redpanda_storage_disk_free_bytes</code> drops below 10% on any individual broker. Writes reject with <code>DISK_FULL</code> or <code>KAFKA_STORAGE_ERROR</code>.</p>
+<pre><code>Disk Utilization State Machine:
+[Normal: &lt; 80%] --&gt; [Warning: 80%] --&gt; [Local Retention Eviction: 85%] --&gt; [Write Rejection: 95%]
+</code></pre>
+<h4>2. Immediate Emergency Mitigation Steps</h4>
+<p><em>Step 1: Verify tiered storage offloading is current:</em></p>
+<pre><code class="language-bash"># Ensure Tiered Storage uploads are running without error
+rpk cluster status
+tail -n 50 /var/log/redpanda/redpanda.log | grep cloud_storage
+</code></pre>
+<p><em>Step 2: Dynamically force lower local retention to purge data already offloaded to S3:</em></p>
+<pre><code class="language-bash"># Reduce local log retention to 2 hours globally
+rpk cluster config set retention_local_target_ms_default 7200000
+
+# Alternatively, configure topic-specific local retention targets:
+rpk topic alter-config telemetry.events.raw \
+  --set redpanda.local.retention.bytes=10737418240 \
+  --set redpanda.local.retention.ms=7200000
+</code></pre>
+<p><em>Step 3: Dynamically lower the disk reservation cutoff to release read-only lockdown:</em></p>
+<pre><code class="language-bash"># Emergency reduction of disk space alert threshold to allow writes during purge
+rpk cluster config set storage_min_free_bytes 5368709120 # 5 GiB
+</code></pre>
+<p><em>Step 4: Check if uncompacted core dumps or old audit logs are filling root/data disks:</em></p>
+<pre><code class="language-bash">find /var/lib/redpanda/coredump -type f -mtime +1 -delete
+find /var/log/redpanda/ -type f -name &quot;*.log.*&quot; -mtime +2 -delete
+</code></pre>
+<hr />
+<h2>4. Enterprise Sizing &amp; Capacity Planning Calculation Engine</h2>
+<p>Calculate compute, storage, networking, and memory allocations using these deterministic production formulas.</p>
+<pre><code>+----------------------------------------------------------------------------------------------------+
+| CAPACITY SIZING ENGINE FORMULARY                                                                   |
++--------------------------+-------------------------------------------------------------------------+
+| Sizing Dimension         | Exact Operational Formula                                               |
++--------------------------+-------------------------------------------------------------------------+
+| Network Ingress (MB/s)   | Ingress = DataRate_Peak * (1 + SafetyMargin)                            |
+| Network Egress (MB/s)    | Egress = Ingress * (ReplicationFactor - 1) + (Ingress * NumConsumers)   |
+| Core Allocation (Cores)  | Cores = Ceil( (Ingress + Egress) / PerCoreThroughputLimit_NVMe )        |
+| NVMe Cache Capacity (GB) | Local_Storage = (Ingress * Retention_Local_Seconds * RF) / 1024         |
+| Seastar Memory (GB)      | Host_RAM = (Cores * 2 GB) / 0.85                                        |
+| Object Storage (Iceberg) | Cold_Storage_Monthly = Ingress * 86400 * 30 * CompressionFactor         |
++--------------------------+-------------------------------------------------------------------------+
+</code></pre>
+<h3>Reference Constants for Sizing</h3>
+<ul>
+<li><code>PerCoreThroughputLimit_NVMe</code>: $100\text{ MB/s}$ combined throughput per physical Seastar core (conservative bound incorporating TLS + CRC checks).</li>
+<li><code>CompressionFactor</code>: $0.25$ when compressing JSON payload to Parquet via Redpanda Connect / Apache Iceberg; $0.40$ if using native zstd log segments.</li>
+<li><code>SafetyMargin</code>: Minimum $0.30$ ($30\%$ headroom over peak).</li>
+</ul>
+<hr />
+<h3>Worked Production Architecture Example</h3>
+<h4>Input Workload Profile</h4>
+<ul>
+<li><strong>Target Peak Write Ingestion</strong>: $250\text{ MB/s}$ raw events.</li>
+<li><strong>Total Independent Consumer Groups</strong>: $3$ active consumers.</li>
+<li><strong>Replication Factor (RF)</strong>: $3$.</li>
+<li><strong>Local High-Performance NVMe SLA</strong>: $4\text{ hours}$ buffer.</li>
+<li><strong>Lakehouse Tiered Retention SLA</strong>: $365\text{ days}$ in Apache Iceberg on Amazon S3.</li>
+</ul>
+<h4>1. Network Sizing Calculation</h4>
+<p>$$\text{Ingress} = 250\text{ MB/s} \times 1.30 = 325\text{ MB/s}$$</p>
+<p>$$\text{Egress} = [325\text{ MB/s} \times (3 - 1)] + (325\text{ MB/s} \times 3) = 650 + 975 = 1,625\text{ MB/s}$$</p>
+<p>$$\text{Total Node Network I/O Bandwidth} = \text{Ingress} + \text{Egress} = 1,950\text{ MB/s} \approx 15.6\text{ Gbps}$$</p>
+<p><em>Recommendation:</em> Nodes must be provisioned with <strong>25 Gbps (SR-IOV / ENA)</strong> network interfaces.</p>
+<h4>2. Compute (Seastar Shard/Core) Sizing</h4>
+<p>$$\text{Total Cores across Cluster} = \left\lceil \frac{1,950\text{ MB/s}}{100\text{ MB/s per core}} \right\rceil = 20\text{ Physical Cores}$$</p>
+<p>Split over a minimum fault-tolerant, high-availability baseline of $3$ brokers:
+$$\text{Cores per Broker} = \left\lceil \frac{20}{3} \right\rceil = 7 \longrightarrow \text{Select next standard tier: } 8\text{ physical cores (16 vCPUs)}$$</p>
+<h4>3. RAM Engine Allocation</h4>
+<p>Using the Seastar formula ($2\text{ GB}$ per physical core allocated to Seastar, with total host sizing leaving $15\%$ headroom for Linux OS and kernel slab caches):
+$$\text{RAM}_{\text{Seastar}} = 8 \text{ cores} \times 2\text{ GB/core} = 16\text{ GB}$$
+$$\text{Host RAM} = \frac{16\text{ GB}}{0.85} = 18.82\text{ GB} \longrightarrow \text{Select } 32\text{ GB Standard Profile}$$</p>
+<h4>4. Storage Architecture (Two-Tier Model)</h4>
+<p><strong>Tier 1: Local High-Performance NVMe (Broker-Mounted XFS):</strong>
+$$\text{Local Storage} = 325\text{ MB/s} \times (4\text{ hours} \times 3,600\text{ seconds}) \times 3\text{ (RF)} = 14,040,000\text{ MB} \approx 14.04\text{ TB}$$
+$$\text{Storage per Broker} = \frac{14.04\text{ TB}}{3} = 4.68\text{ TB (Usable NVMe)}$$
+Adding a $20\%$ unallocated margin for local compaction and metadata operations:
+$$\text{Target NVMe per Broker} = 4.68\text{ TB} \times 1.20 = 5.61\text{ TB} \longrightarrow \text{Provision } 2 \times 3.84\text{ TB NVMe in RAID-0 (Striped)}$$</p>
+<p><strong>Tier 2: Cold Cloud Lakehouse Storage (Iceberg Tiered S3):</strong>
+$$\text{Daily Raw Ingestion} = 325\text{ MB/s} \times 86,400\text{ seconds} = 28,080,000\text{ MB} \approx 28.08\text{ TB/</p>
+</body>
+</html>

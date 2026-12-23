@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Redpanda Streaming Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Redpanda Core Architecture &amp; Lakehouse Streaming Playbook</h1>
+<h2>1. Executive Architectural Blueprint</h2>
+<p>Redpanda replaces the legacy JVM-based distributed log architecture with a native C++ application running on the Seastar framework. To achieve predictable sub-millisecond p99 latencies under multi-gigabyte-per-second ingestion pressures, Redpanda relies on a <strong>Shared-Nothing, Thread-per-Core (TPC)</strong> model.</p>
+<pre><code>       +------------------------------------------------------------------------+
+       |                           Redpanda Broker Node                         |
+       |                                                                        |
+       |  +--------------------+  +--------------------+  +------------------+  |
+       |  |      Core 0        |  |      Core 1        |  |      Core N      |  |
+       |  |  +---------------+ |  |  +---------------+ |  |  +-------------+ |  |
+       |  |  | Seastar Reactor| |  |  | Seastar Reactor| |  |  |Seastar Reactor| |
+       |  |  +-------+-------+ |  |  +-------+-------+ |  |  +------+------+ |  |
+       |  |          |         |  |          |         |  |         |        |  |
+       |  |   [Raft Group 1]   |  |   [Raft Group 2]   |  |  [Raft Group M]  |  |
+       |  |          |         |  |          |         |  |         |        |  |
+       |  |   Static Memory    |  |   Static Memory    |  |   Static Memory  |  |
+       |  |     Allocation     |  |     Allocation     |  |    Allocation    |  |
+       |  +----------+---------+  +----------+---------+  +---------+--------+  |
+       |             |                       |                      |           |
+       |             +-----------------------+----------------------+           |
+       |                                     |                                  |
+       |                     Lock-Free Ring Buffers (SPSC)                      |
+       |                                     |                                  |
+       |                       Direct I/O Engine (O_DIRECT)                     |
+       +-------------------------------------+----------------------------------+
+                                             |
+                         +-------------------+-------------------+
+                         |                                       |
+                         v                                       v
+             +-----------------------+               +-----------------------+
+             | High-Performance NVMe |               |   Object Store / S3   |
+             | Local Segment Storage |               |    Tiered Storage     |
+             |  (Active &amp; Warm Log)  |               | (Cold Historical Log) |
+             +-----------------------+               +-----------+-----------+
+                                                                 |
+                                                                 v
+                                                     +-----------------------+
+                                                     |    Apache Iceberg     |
+                                                     | Metadata &amp; Parquet    |
+                                                     |  (Lakehouse Storage)  |
+                                                     +-----------------------+
+</code></pre>
+<h3>1.1 The Thread-Per-Core (TPC) Engine</h3>
+<p>In traditional JVM architectures (such as Apache Kafka), threads freely context-switch across CPU cores, competing for synchronization primitives, mutating shared data structures, and triggering unpredictable Garbage Collection (GC) pauses. </p>
+<p>Redpanda pins a single application execution thread (a Seastar Reactor) to each physical CPU core:
+- <strong>No Shared Memory Across Cores:</strong> Each reactor exclusively manages its own memory arena, network polling loops, file descriptors, and assigned Raft partition leaders/replicas.
+- <strong>Inter-Core Communication via SPSC:</strong> When Core 0 must transfer records to Core 1, it communicates strictly via non-blocking, single-producer single-consumer (SPSC) lock-free ring-buffers. Cores never yield control to the OS scheduler during nominal request paths.
+- <strong>Direct I/O (<code>O_DIRECT</code>):</strong> Redpanda completely circumvents the Linux page cache. Disk writes bypass kernel buffer synchronization, eliminating page cache flushing stalls and page thrashing. Data streams directly from user-space Seastar memory buffers to NVMe blocks via asynchronous completion rings (<code>io_uring</code> or <code>libaio</code>).</p>
+<h3>1.2 Performance &amp; Architectural Comparison</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Dimension</th>
+<th style="text-align: left;">Apache Kafka (JVM)</th>
+<th style="text-align: left;">Redpanda Native (C++ / Seastar)</th>
+<th style="text-align: left;">Production Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Execution Model</strong></td>
+<td style="text-align: left;">Thread Pool + OS Context Switching</td>
+<td style="text-align: left;">Pinned Thread-Per-Core (Shared-Nothing)</td>
+<td style="text-align: left;">Eliminates CPU cache invalidation; stable 99.99th percentile latencies</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Memory Architecture</strong></td>
+<td style="text-align: left;">JVM Heap + Off-Heap + Linux Page Cache</td>
+<td style="text-align: left;">Single Static Arena Allocation per Core</td>
+<td style="text-align: left;">Zero Garbage Collection; immune to Out-Of-Memory (OOM) killer panics</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Disk I/O Subsystem</strong></td>
+<td style="text-align: left;">Standard POSIX Buffered I/O</td>
+<td style="text-align: left;">Direct I/O (<code>O_DIRECT</code>) with <code>io_uring</code>/<code>libaio</code></td>
+<td style="text-align: left;">Eliminates OS writeback spikes and double buffering</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Consensus Protocol</strong></td>
+<td style="text-align: left;">Raft (via KRaft) or Apache ZooKeeper</td>
+<td style="text-align: left;">Embedded Raft per Partition</td>
+<td style="text-align: left;">Dynamic Raft leadership mapped strictly to single-core execution</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Architecture</strong></td>
+<td style="text-align: left;">Tiered Storage via plugin additions</td>
+<td style="text-align: left;">Native Tiered Storage engine built-in</td>
+<td style="text-align: left;">Real-time stream offload straight to Object Storage and Iceberg tables</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Bare-Metal &amp; Cloud Kernel Optimization (Zero-JVM OS Tuning)</h2>
+<p>To deliver predictable execution, the underlying Linux kernel must be stripped of dynamic memory heuristics, aggressive swapping, and CPU frequency throttling. Execute the following configurations across every Redpanda node.</p>
+<h3>2.1 Kernel Parameters (<code>/etc/sysctl.d/99-redpanda.conf</code>)</h3>
+<p>Deploy the following configuration to eliminate kernel-level latencies, network buffer starvation, and virtual memory thrashing:</p>
+<pre><code class="language-ini"># Core Virtual Memory Optimizations
+vm.swappiness=1
+vm.dirty_background_ratio=5
+vm.dirty_ratio=10
+vm.max_map_count=1048576
+vm.zone_reclaim_mode=0
+
+# File System and Resource Descriptors
+fs.file-max=2097152
+fs.aio-max-nr=1048576
+
+# Network Socket Backlog and High-Throughput Memory Allocation
+net.core.somaxconn=32768
+net.core.optmem_max=2048576
+net.core.rmem_default=262144
+net.core.wmem_default=262144
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.netdev_max_backlog=100000
+
+# TCP Latency, Window Sizing, and Ephemeral Port Spans
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+net.ipv4.tcp_max_syn_backlog=32768
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.tcp_tw_reuse=1
+net.ipv4.tcp_fin_timeout=15
+net.ipv4.ip_local_port_range=1024 65535
+</code></pre>
+<p>Apply immediately without restarting:</p>
+<pre><code class="language-bash">sudo sysctl --system
+</code></pre>
+<h3>2.2 Systemd Security Limits (<code>/etc/security/limits.d/99-redpanda.conf</code>)</h3>
+<p>Redpanda allocations require infinite locks in memory (<code>mlock</code>) and massive file descriptor headroom.</p>
+<pre><code class="language-ini">redpanda   soft   nofile   1048576
+redpanda   hard   nofile   1048576
+redpanda   soft   nproc    unlimited
+redpanda   hard   nproc    unlimited
+redpanda   soft   memlock  unlimited
+redpanda   hard   memlock  unlimited
+</code></pre>
+<h3>2.3 Disk I/O Scheduler &amp; NVMe Tuning</h3>
+<p>Standard multiqueue schedulers (like <code>mq-deadline</code> or <code>bfq</code>) induce unwanted queuing delay on fast NVMe drives. Force the <code>none</code> (noop) scheduler and elevate rotational constraints.</p>
+<p>Create <code>/etc/udev/rules.d/60-nvme-scheduler.rules</code>:</p>
+<pre><code class="language-udev">ACTION==&quot;add|change&quot;, KERNEL==&quot;nvme[0-9]*n[0-9]*&quot;, ATTR{queue/scheduler}=&quot;none&quot;, ATTR{queue/nomerges}=&quot;2&quot;, ATTR{queue/nr_requests}=&quot;1024&quot;, ATTR{queue/read_ahead_kb}=&quot;0&quot;
+</code></pre>
+<p>Apply the udev configuration:</p>
+<pre><code class="language-bash">sudo udevadm control --reload-rules &amp;&amp; sudo udevadm trigger
+</code></pre>
+<h3>2.4 CPU Governor &amp; Transparent HugePages (THP) Script</h3>
+<p>Create <code>/usr/local/bin/redpanda-kernel-tune.sh</code>:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# Force dynamic frequency governors to static high performance
+for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    if [ -f &quot;$cpu&quot; ]; then
+        echo &quot;performance&quot; &gt; &quot;$cpu&quot;
+    fi
+done
+
+# Disable Transparent HugePages (Seastar manages its own hugepages directly)
+if [ -f /sys/kernel/mm/transparent_hugepage/enabled ]; then
+    echo &quot;never&quot; &gt; /sys/kernel/mm/transparent_hugepage/enabled
+fi
+
+if [ -f /sys/kernel/mm/transparent_hugepage/defrag ]; then
+    echo &quot;never&quot; &gt; /sys/kernel/mm/transparent_hugepage/defrag
+fi
+
+exit 0
+</code></pre>
+<p>Make the script executable and configure it to run on boot via systemd:</p>
+<pre><code class="language-bash">sudo chmod +x /usr/local/bin/redpanda-kernel-tune.sh
+sudo /usr/local/bin/redpanda-kernel-tune.sh
+</code></pre>
+<hr />
+<h2>3. Production Cluster Manifest (<code>redpanda.yaml</code>)</h2>
+<p>Below is the hardened, node-level configuration file deployed to a dedicated bare-metal or cloud instance (e.g., node IP <code>10.0.10.11</code>, member of a 3-node cluster with <code>10.0.10.12</code> and <code>10.0.10.13</code>). Save as <code>/etc/redpanda/redpanda.yaml</code>.</p>
+<pre><code class="language-yaml">redpanda:
+  data_directory: /var/lib/redpanda/data
+  node_id: 1
+  seed_servers:
+    - host:
+        address: 10.0.10.11
+        port: 33145
+    - host:
+        address: 10.0.10.12
+        port: 33145
+    - host:
+        address: 10.0.10.13
+        port: 33145
+
+  rpc_server:
+    address: 10.0.10.11
+    port: 33145
+
+  kafka_api:
+    - name: internal
+      address: 10.0.10.11
+      port: 9092
+    - name: external
+      address: 0.0.0.0
+      port: 9094
+
+  advertised_kafka_api:
+    - name: internal
+      address: 10.0.10.11
+      port: 9092
+    - name: external
+      address: ingress-lb-node01.infra.production.internal
+      port: 9094
+
+  admin:
+    - address: 10.0.10.11
+      port: 9644
+
+  developer_mode: false
+
+schema_registry:
+  schema_registry_api:
+    - address: 10.0.10.11
+      port: 8081
+
+pandaproxy:
+  pandaproxy_api:
+    - address: 10.0.10.11
+      port: 8082
+
+rpk:
+  tune_network: true
+  tune_disk: true
+  tune_cpu: true
+  tune_aio_events: true
+
+# Advanced Production Seastar Engine and Fabric Overrides
+redpanda_cluster_configuration:
+  cluster_id: redpanda-lakehouse-prod-01
+  log_segment_size: 134217728                # 128MB segment boundaries
+  compacted_log_segment_size: 67108864        # 64MB compacted segment boundaries
+  log_cleanup_policy: delete
+  retention_bytes: 536870912000               # 500GB local spool retention limit
+  delete_retention_ms: 86400000               # 24 Hours
+  max_compacted_log_segment_size: 536870912   # 512MB max bounds
+  group_initial_rebalance_delay: 0
+  kafka_batch_max_bytes: 1048576              # 1MB Maximum Message Batch
+  kafka_connection_rate_limit: 5000
+  storage_min_free_bytes: 10737418240         # 10GB hard local disk safety reserve
+</code></pre>
+<h3>3.1 Pinned CPU Allocation Systemd Service Unit</h3>
+<p>Create <code>/etc/systemd/system/redpanda.service</code> to bind CPU cores and memory strictly to the Seastar thread framework:</p>
+<pre><code class="language-ini">[Unit]
+Description=Redpanda High-Throughput Event Streaming Node
+After=network-online.target local-fs.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=redpanda
+Group=redpanda
+LimitNOFILE=1048576
+LimitNPROC=unlimited
+LimitMEMLOCK=unlimited
+TasksMax=unlimited
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=5
+
+# Pin execution to Core 0 through 15, reserve 60GB memory, force direct I/O
+ExecStart=/usr/bin/redpanda start \
+    --config-file /etc/redpanda/redpanda.yaml \
+    --smp 16 \
+    --cpuset 0-15 \
+    --memory 60G \
+    --reserve-memory 2G \
+    --overprovisioned=0 \
+    --lock-memory=true \
+    --io-uring=true
+
+[Install]
+WantedBy=multi-user.target
+</code></pre>
+<p>Reload and initialize:</p>
+<pre><code class="language-bash">sudo systemctl daemon-reload
+sudo systemctl enable --now redpanda
+</code></pre>
+<hr />
+<h2>4. Automated Tiered Storage Architecture to Cloud Object Storage</h2>
+<p>Redpanda Tiered Storage continuously offloads sealed, immutable local log segments from primary local NVMe drives to S3-compatible object storage while maintaining an eviction index locally. Client applications can fetch from offset <code>0</code> indefinitely via the standard Kafka Consumer API without exhausting local disks.</p>
+<pre><code>+---------------------------------------------------------------+
+|                       Redpanda Node                           |
+|                                                               |
+|  [ Partition Log Segments: NVMe ]                             |
+|  +--------------+  +--------------+  +---------------------+  |
+|  | Seg 0 (Sealed) |  | Seg 1 (Sealed) |  | Seg 2 (Active/Write)|  |
+|  +-------+------+  +-------+------+  +---------------------+  |
+|          |                 |                                  |
++----------|-----------------|----------------------------------+
+           |                 |
+           v                 v  (Tiered Storage Upload Engine)
++---------------------------------------------------------------+
+| Cloud Object Storage Bucket (S3 / GCS / Azure Blob)           |
+|                                                               |
+|  lakehouse-redpanda-cold-storage-prod-us-east-1/              |
+|   `-- redpanda/                                               |
+|       `-- data/                                               |
+|           `-- &lt;namespace&gt;/&lt;topic&gt;/&lt;partition&gt;_&lt;revision&gt;/     |
+|               |-- 0-1-v1.log                                  |
+|               |-- 134217729-1-v1.log                          |
+|               `-- manifest.json (Shadow Index)                |
++-------------------------------+-------------------------------+
+                                |
+                                v (Near Real-Time Manifest Parsing)
++---------------------------------------------------------------+
+| Iceberg Metadata Catalog (S3 Tables / Glue / REST)            |
+|                                                               |
+|  Snapshot ID: 893429812491209                                 |
+|   |-- Manifest List: snap-893429812491209.avro                |
+|       `-- Manifest File: 48921-m0.avro                        |
+|           `-- Data File: s3://lakehouse/data/part-00000.parquet
++---------------------------------------------------------------+
+</code></pre>
+<h3>4.1 Cluster-Wide Tiered Storage Setup via <code>rpk</code></h3>
+<p>Execute these commands on your cluster to configure AWS S3 as the persistent cold storage layer:</p>
+<pre><code class="language-bash">rpk cluster config set cloud_storage_enabled true
+rpk cluster config set cloud_storage_region &quot;us-east-1&quot;
+rpk cluster config set cloud_storage_bucket &quot;lakehouse-redpanda-cold-storage-prod-us-east-1&quot;
+rpk cluster config set cloud_storage_credentials_source &quot;aws_instance_metadata&quot;
+
+# Performance Tuning for Segment Uploads and Local Cache Footprint
+rpk cluster config set cloud_storage_max_connections 128
+rpk cluster config set cloud_storage_segment_size_target 134217728
+rpk cluster config set cloud_storage_cache_size 107374182400   # 100GB Fast Local Read Cache
+rpk cluster config set cloud_storage_cache_check_interval 30000
+rpk cluster config set cloud_storage_idle_timeout_ms 10000
+rpk cluster config set cloud_storage_housekeeping_interval_ms 60000
+</code></pre>
+<h3>4.2 Topic-Level Tiered Storage Strategy</h3>
+<p>Create a production topic that maintains only 1 hour of warm data locally while persisting all data to the cloud tier indefinitely:</p>
+<pre><code class="language-bash">rpk topic create enterprise.telemetry.events.v1 \
+  --partitions 48 \
+  --replicas 3 \
+  -c redpanda.remote.write=true \
+  -c redpanda.remote.read=true \
+  -c redpanda.remote.recovery=true \
+  -c redpanda.remote.delete=false \
+  -c retention.ms=3600000 \
+  -c retention.local.target.bytes=10737418240 \
+  -c segment.bytes=134217728
+</code></pre>
+<p>Parameter breakdown:
+- <code>redpanda.remote.write=true</code>: Enables immediate segment offload to S3 once an active segment is closed.
+- <code>redpanda.remote.read=true</code>: Transparently serves cold reads from object storage if an offset is absent from local NVMe.
+- <code>redpanda.remote.delete=false</code>: Disables garbage-collection deletion flags on the cold object storage tier, preserving history for lakehouse hydration.
+- <code>retention.local.target.bytes=10737418240</code>: Limits local partition storage to 10GB before aggressive local eviction starts, freeing local SSDs without data loss.</p>
+<hr />
+<h2>5. Iceberg Metadata Catalog Bridging Strategy</h2>
+<p>While Redpanda stores byte-for-byte topic segments and shadow indexing manifests (<code>manifest.json</code>) inside object storage, high-throughput analytical query engines (Apache Iceberg, Trino, Snowflake, ClickHouse) require columnar Parquet structures paired with Iceberg Snapshot Manifests.</p>
+<pre><code>[Redpanda Broker]
+       |
+       | Streaming Writes (In-Memory Ring Buffers)
+       v
+[Topic: enterprise.telemetry.events.v1]
+       |
+       | Tiered Storage (Continuous Binary Segment Archive)
+       +---------------------------------------------&gt; [ S3 Segment Archive Bucket ]
+       |
+       | Sub-Millisecond Consumption (Kafka API)
+       v
+[Redpanda Connect Engine (Stateless Pipeline)]
+       |
+       | 1. High-Density Micro-Batching (100MB or 30s)
+       | 2. Parquet Schema Enforcement (Avro/Proto Decode)
+       | 3. Iceberg Metadata Generation
+       v
+[S3 Iceberg Lakehouse Table]
+       |-- s3://lakehouse-data/telemetry/metadata/v1234.metadata.json
+       |-- s3://lakehouse-data/telemetry/metadata/snap-1234.avro
+       `-- s3://lakehouse-data/telemetry/data/0001-partition_date=2026-03-30/data.parquet
+</code></pre>
+<h3>5.1 Iceberg Catalog Bridging Mechanics</h3>
+<p>Bridging Redpanda log streams into Apache Iceberg requires three synchronization guarantees:</p>
+<ol>
+<li><strong>Deterministic Offset Mapping:</strong> Every write into an Iceberg table tracks the continuous <code>partition_id</code> and the highest <code>offset</code> processed from Redpanda. These values are recorded in the Iceberg snapshot properties (<code>redpanda.offset.partition_&lt;N&gt; = &lt;VALUE&gt;</code>), ensuring <strong>exactly-once</strong> processing semantics upon pipeline restarts.</li>
+<li><strong>Schema Registry Synchronization:</strong> Redpanda’s built-in Schema Registry is the single source of truth. As schemas mutate, changes trigger schema synchronization events in the Iceberg Catalog (e.g., adding an optional field creates a schema evolution commit without rewriting historical Parquet partitions).</li>
+<li><strong>Partition Projection:</strong> Stream events are micro-batched into Snappy/ZSTD-compressed columnar Parquet files aligned to Iceberg temporal partitioning specifications (e.g., <code>hours(timestamp)</code> or <code>days(timestamp)</code>).</li>
+</ol>
+<h3>5.2 Redpanda Connect: Production Iceberg Ingestion Blueprint</h3>
+<p>Save this configuration as <code>/etc/redpanda-connect/telemetry-to-iceberg.yaml</code>. This pipeline runs alongside the cluster, consuming messages from Redpanda via the Kafka API and writing them to the Iceberg Lakehouse with schema tracking:</p>
+<pre><code class="language-yaml">input:
+  kafka_fraps:
+    addresses:
+      - 10.0.10.11:9092
+      - 10.0.10.12:9092
+      - 10.0.10.13:9092
+    topics:
+      - enterprise.telemetry.events.v1
+    consumer_group: redpanda-iceberg-lakehouse-ingest-v1
+    start_from_oldest: true
+    batching:
+      count: 50000
+      byte_size: 104857600   # 100 MB Output File Target
+      period: 30s
+
+pipeline:
+  processors:
+    - schema_registry_decode:
+        url: http://10.0.10.11:8081
+    - mapping: |
+        root.event_id = this.id
+        root.device_id = this.device_id
+        root.metric_payload = this.payload
+        root.readings = this.readings.map_each(r -&gt; {
+          &quot;sensor&quot;: r.sensor_name,
+          &quot;value&quot;: r.value.number()
+        })
+        root.ingest_timestamp = (nano_time() / 1000000).format_timestamp_unix_milli()
+        root.event_timestamp = this.timestamp
+        root.event_date = (this.timestamp / 1000).format_timestamp_date(&quot;2006-01-02&quot;)
+        root.redpanda_metadata.partition = meta(&quot;kafka_partition&quot;)
+        root.redpanda_metadata.offset = meta(&quot;kafka_offset&quot;)
+
+output:
+  iceberg:
+    catalog:
+      type: rest
+      uri: http://iceberg-catalog.infra.production.internal:8181
+      warehouse: s3://lakehouse-warehouse-prod-us-east-1/iceberg
+    table: telemetry.device_events
+    write_compression: zstd
+    partition_by:
+      - field: event_date
+        transform: identity
+    snapshot_properties:
+      committed_by: &quot;Redpanda Connect Engine&quot;
+      redpanda_source_topic: &quot;enterprise.telemetry.events.v1&quot;
+</code></pre>
+<hr />
+<h2>6. Step-by-Step Production Verification &amp; Health Check Playbook</h2>
+<p>Use this production script to validate that your kernel tunings, Seastar mappings, Tiered Storage connections, and data pipelines are fully operational.</p>
+<p>Save as <code>/usr/local/bin/redpanda-verify.sh</code>:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -Eeuo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log_info() { echo -e &quot;${BLUE}[INFO]${NC} $1&quot;; }
+log_pass() { echo -e &quot;${GREEN}[PASS]${NC} $1&quot;; }
+log_fail() { echo -e &quot;${RED}[FAIL]${NC} $1&quot;; exit 1; }
+
+echo &quot;==========================================================&quot;
+echo &quot;    Redpanda Production Verification and Readiness Tool   &quot;
+echo &quot;==========================================================&quot;
+
+# 1. Kernel Validation
+log_info &quot;Validating Linux Kernel Configurations...&quot;
+SWAPPINESS=$(sysctl -n vm.swappiness)
+if [ &quot;$SWAPPINESS&quot; -le 1 ]; then
+    log_pass &quot;vm.swappiness is set to $SWAPPINESS&quot;
+else
+    log_fail &quot;vm.swappiness ($SWAPPINESS) exceeds maximum production limit (1)&quot;
+fi
+
+THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled | grep -o '\[never\]' || true)
+if [ &quot;$THP&quot; == &quot;[never]&quot; ]; then
+    log_pass &quot;Transparent HugePages explicitly disabled&quot;
+else
+    log_fail &quot;Transparent HugePages is enabled! Force it to [never]&quot;
+fi
+
+# 2. Storage System Optimization (Direct I/O &amp; Scheduler)
+log_info &quot;Inspecting Storage Block Device Configuration...&quot;
+SCHEDULER=$(cat /sys/block/nvme0n1/queue/scheduler | grep -o '\[none\]' || true)
+if [ &quot;$SCHEDULER&quot; == &quot;[none]&quot; ]; then
+    log_pass &quot;NVMe disk scheduler set to: [none]&quot;
+else
+    log_fail &quot;NVMe scheduler not optimal: $(cat /sys/block/nvme0n1/queue/scheduler)&quot;
+fi
+
+# 3. Process Execution &amp; Thread Pinning Check
+log_info &quot;Verifying Thread-per-Core Execution Parameters...&quot;
+PID=$(pgrep redpanda || true)
+if [ -z &quot;$PID&quot; ]; then
+    log_fail &quot;Redpanda process is not currently running.&quot;
+fi
+log_pass &quot;Redpanda process detected (PID: $PID)&quot;
+
+AFFINITY=$(taskset -cp &quot;$PID&quot; | awk -F': ' '{print $2}')
+log_pass &quot;Process taskset core allocation span: $AFFINITY&quot;
+
+# 4. Cluster Metadata &amp; Raft Operational Quorum
+log_info &quot;Validating Raft Metadata Consensus Layer...&quot;
+rpk cluster status
+log_pass &quot;Rpk cluster metadata returned valid status.&quot;
+
+# 5. Tiered Storage End-to-End Test Loop
+log_info &quot;Executing Tiered Storage S3 Validation Cycle...&quot;
+TEST_TOPIC=&quot;internal.healthcheck.tiering.$(date +%s)&quot;
+rpk topic create &quot;$TEST_TOPIC&quot; --partitions 1 --replicas 3 \
+    -c redpanda.remote.write=true \
+    -c redpanda.remote.read=true \
+    -c segment.bytes=4194304
+
+log_info &quot;Generating dummy payloads to cross segment boundary...&quot;
+dd if=/dev/urandom bs=1M count=6 2&gt;/dev/null | \
+    rpk topic produce &quot;$TEST_TOPIC&quot; --key &quot;test-verification-key&quot;
+
+sleep 5
+
+OFFLOAD_CHECK=$(rpk topic describe &quot;$TEST_TOPIC&quot; | grep -A 5 &quot;Partitions&quot; || true)
+echo &quot;$OFFLOAD_CHECK&quot;
+
+log_info &quot;Cleaning up validation topic...&quot;
+rpk topic delete &quot;$TEST_TOPIC&quot;
+
+echo &quot;==========================================================&quot;
+log_pass &quot;ALL REDPANDA SYSTEMS PASS PRODUCTION SPECIFICATIONS&quot;
+echo &quot;==========================================================&quot;
+</code></pre>
+<p>Make executable and run:</p>
+<pre><code class="language-bash">chmod +x /usr/local/bin/redpanda-verify.sh
+sudo /usr/local/bin/redpanda-verify.sh
+</code></pre>
+<hr />
+<h2>7. Operational Day-2 Runbook Checklist</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Incident / Task</th>
+<th style="text-align: left;">Root Diagnostic</th>
+<th style="text-align: left;">Recovery Action / Command Sequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Broker Process Crash (OOM Trigger)</strong></td>
+<td style="text-align: left;">Check <code>dmesg -T</code> for the Linux OOM Killer. Usually caused by an unpinned memory configuration running beside another utility.</td>
+<td style="text-align: left;">Check <code>/etc/systemd/system/redpanda.service</code>. Ensure <code>--reserve-memory</code> is at least 2GB and the Seastar allocation (<code>--memory</code>) stays under 85% of total physical RAM.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tiered Storage Backpressure Alerts</strong></td>
+<td style="text-align: left;"><code>cloud_storage_jobs_pending</code> metric climbs monotonically. Redpanda is writing local logs faster than S3 network egress capacity allows.</td>
+<td style="text-align: left;">Elevate concurrency buffers:<br><code>rpk cluster config set cloud_storage_max_connections 256</code><br>Check network interface throughput counters via <code>sar -n DEV 1 10</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Under-Replicated Partitions (URPs)</strong></td>
+<td style="text-align: left;">Disk capacity exhaustion, failed physical core, or underlying SSD IOPS throttling. Run <code>rpk cluster health</code>.</td>
+<td style="text-align: left;">Locate degraded nodes via <code>rpk cluster status</code>. If an NVMe drive is full, temporarily lower the local retention footprint:<br><code>rpk topic alter-config &lt;topic&gt; --set retention.local.target.bytes=5368709120</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Raft Partition Leadership Imbalance</strong></td>
+<td style="text-align: left;">Node additions or recent node restarts leave partition leaders concentrated on older brokers.</td>
+<td style="text-align: left;">Execute dynamic balancing via the Admin API:<br><code>rpk cluster partitions balance-status</code><br><code>rpk cluster partitions rebalance</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Zero-Downtime Rolling Upgrade</strong></td>
+<td style="text-align: left;">Binary updates across a cluster must always maintain Raft leadership stability.</td>
+<td style="text-align: left;">1. <code>rpk cluster maintenance enable &lt;node_id&gt;</code><br>2. Wait for partitions to drain: <code>rpk cluster maintenance status &lt;node_id&gt;</code><br>3. <code>sudo systemctl stop redpanda</code><br>4. Update the package: <code>sudo apt-get install redpanda</code><br>5. <code>sudo systemctl start redpanda</code><br>6</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

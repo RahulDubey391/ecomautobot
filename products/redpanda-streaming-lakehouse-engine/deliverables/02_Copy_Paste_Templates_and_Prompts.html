@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Redpanda Streaming Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Redpanda Connect &amp; Schema Registry Templates</h1>
+<p>This guide contains complete, zero-placeholder configurations for deploying Redpanda Connect (formerly Benthos) in high-throughput lakehouse architectures. Every pipeline, schema definition, Kubernetes manifest, and operational prompt is immediately production-ready.</p>
+<hr />
+<h2>1. Enterprise Security &amp; Authentication Profiles</h2>
+<h3>1.1 SASL/SCRAM-SHA-512 Client Profile with mTLS</h3>
+<p>Save this configuration as <code>/etc/redpanda-connect/auth-profile.yaml</code>. It enforces strict TLS termination, certificate revocation checks, and SCRAM-SHA-512 credential authentication against Redpanda brokers.</p>
+<pre><code class="language-yaml">kafka:
+  seed_brokers:
+    - redpanda-0.internal.net:9092
+    - redpanda-1.internal.net:9092
+    - redpanda-2.internal.net:9092
+  tls:
+    enabled: true
+    skip_cert_verify: false
+    root_cas_file: /etc/redpanda/pki/ca.crt
+    client_certs:
+      - cert_file: /etc/redpanda/pki/client.crt
+        key_file: /etc/redpanda/pki/client.key
+  sasl:
+    - mechanism: SCRAM-SHA-512
+      user: lakehouse_writer
+      password: &quot;X9z#kL2@vP8$eN4!qW7*mR1^yT5&amp;bC3(&quot;
+  client_id: rp-connect-lakehouse-pipeline
+  network:
+    dial_timeout: 5s
+    keepalive: 30s
+    max_connection_idle: 5m
+</code></pre>
+<h3>1.2 Enterprise Retry, Backoff, and Circuit Breaker Baseline</h3>
+<p>This reusable configuration block establishes resilient backoff semantics for enterprise pipelines handling unstable downstream targets.</p>
+<pre><code class="language-yaml">output:
+  fallback:
+    - retry:
+        count: 5
+        backoff:
+          initial_interval: 100ms
+          max_interval: 5s
+          max_elapsed_time: 30s
+</code></pre>
+<hr />
+<h2>2. Production Redpanda Connect Pipeline Templates</h2>
+<h3>Pipeline 1: Change Data Capture (CDC) Ingestion to Tiered Compaction Topic</h3>
+<p>Ingests raw Debezium PostgreSQL CDC events, extracts the primary key, flattens payload envelopes, hashes PII, and outputs strictly partitioned events to a compacted Redpanda topic.</p>
+<pre><code class="language-yaml">http:
+  address: 0.0.0.0:4195
+  path_timeout: 5s
+
+logger:
+  level: INFO
+  format: json
+  add_timestamp: true
+
+metrics:
+  prometheus:
+    prefix: rp_connect_cdc
+
+input:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+      - redpanda-1.internal.net:9092
+      - redpanda-2.internal.net:9092
+    topics:
+      - postgres.public.customer_orders
+    consumer_group: cdc_lakehouse_flatten_v1
+    tls:
+      enabled: true
+      root_cas_file: /etc/redpanda/pki/ca.crt
+    sasl:
+      - mechanism: SCRAM-SHA-512
+        user: lakehouse_writer
+        password: &quot;X9z#kL2@vP8$eN4!qW7*mR1^yT5&amp;bC3(&quot;
+    start_from_oldest: true
+    commit_period: 1s
+
+pipeline:
+  processors:
+    - mapping: |
+        root = match this.payload.op {
+          &quot;d&quot; =&gt; deleted(),
+          _ =&gt; this.payload.after
+        }
+        root.etl_timestamp = now()
+        root.customer_ssn_hash = this.payload.after.customer_ssn.hash(&quot;sha256&quot;).encode(&quot;hex&quot;)
+        root.customer_ssn = deleted()
+        meta kafka_key = this.payload.after.order_id.string()
+        meta op_type = this.payload.op
+
+output:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+      - redpanda-1.internal.net:9092
+      - redpanda-2.internal.net:9092
+    topic: lakehouse.silver.customer_orders
+    key: ${! meta(&quot;kafka_key&quot;) }
+    partitioner: murmur2_hash
+    compression: zstd
+    max_in_flight: 16
+    tls:
+      enabled: true
+      root_cas_file: /etc/redpanda/pki/ca.crt
+    sasl:
+      - mechanism: SCRAM-SHA-512
+        user: lakehouse_writer
+        password: &quot;X9z#kL2@vP8$eN4!qW7*mR1^yT5&amp;bC3(&quot;
+    batching:
+      count: 500
+      byte_size: 1048576
+      period: 50ms
+</code></pre>
+<hr />
+<h3>Pipeline 2: Dead-Letter Queue (DLQ) Router and Poison-Pill Sanitizer</h3>
+<p>Parses incoming mixed payloads, validates payloads against dynamic schemas, isolates malformed records, appends forensic metadata, and routes failures to a dedicated DLQ without dropping broker offsets.</p>
+<pre><code class="language-yaml">http:
+  address: 0.0.0.0:4195
+
+input:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topics:
+      - ingestion.raw.untrusted
+    consumer_group: ingestion_sanitizer_v1
+
+pipeline:
+  processors:
+    - try:
+        - mapping: |
+            root = this.parse_json()
+            root.validated_at = now()
+            if root.event_id == null || root.event_id == &quot;&quot; {
+              throw(&quot;Missing mandatory field: event_id&quot;)
+            }
+            if root.amount &lt;= 0 {
+              throw(&quot;Invalid balance/amount constraint&quot;)
+            }
+    - catch:
+        - mapping: |
+            root.error_message = error()
+            root.failed_payload = content().string()
+            root.ingest_timestamp = now()
+            root.source_topic = meta(&quot;kafka_topic&quot;)
+            root.source_partition = meta(&quot;kafka_partition&quot;)
+            root.source_offset = meta(&quot;kafka_offset&quot;)
+            meta route_to_dlq = &quot;true&quot;
+
+output:
+  switch:
+    retry_until_success: true
+    cases:
+      - check: meta(&quot;route_to_dlq&quot;) == &quot;true&quot;
+        output:
+          kafka_franz:
+            seed_brokers:
+              - redpanda-0.internal.net:9092
+            topic: telemetry.dlq.poison_pills
+            compression: snappy
+            max_in_flight: 4
+      - output:
+          kafka_franz:
+            seed_brokers:
+              - redpanda-0.internal.net:9092
+            topic: ingestion.clean.trusted
+            compression: zstd
+            max_in_flight: 16
+</code></pre>
+<hr />
+<h3>Pipeline 3: Real-Time Sliding-Window Aggregator with Memory Buffer</h3>
+<p>Aggregates operational metrics across 60-second sliding windows, flushes aggregated state down to Redpanda, and drops memory footprints down using native Benthos windowing algorithms.</p>
+<pre><code class="language-yaml">http:
+  address: 0.0.0.0:4195
+
+input:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topics:
+      - edge.metrics.raw
+    consumer_group: agg_edge_metrics_v1
+
+pipeline:
+  processors:
+    - mapping: |
+        root = this
+        meta event_device = this.device_id
+        meta event_val = this.metric_value.number()
+
+buffer:
+  system_window:
+    timestamp_mapping: root = this.timestamp
+    size: 1m
+    slide: 10s
+    allowed_lateness: 5s
+
+pipeline:
+  processors:
+    - mapping: |
+        root.device_id = this.index(0).device_id
+        root.window_end = now()
+        root.sample_count = this.length()
+        root.metric_sum = this.map_each(this.metric_value).sum()
+        root.metric_avg = root.metric_sum / root.sample_count
+        root.max_val = this.map_each(this.metric_value).max()
+        root.min_val = this.map_each(this.metric_value).min()
+
+output:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topic: analytics.metrics.aggregated_1m
+    compression: lz4
+</code></pre>
+<hr />
+<h3>Pipeline 4: Redis Distributed Deduplication Engine</h3>
+<p>Guarantees exactly-once consumer semantics using an external high-performance Redis cache instance before forwarding unique records to analytics layers.</p>
+<pre><code class="language-yaml">http:
+  address: 0.0.0.0:4195
+
+input:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topics:
+      - lakehouse.raw.duplicate_prone
+    consumer_group: deduplicator_v1
+
+pipeline:
+  processors:
+    - mapping: |
+        root = this
+        meta message_fingerprint = this.transaction_id.string()
+    - cache:
+        resource: redis_cache
+        operator: add
+        key: ${! meta(&quot;message_fingerprint&quot;) }
+        value: &quot;seen&quot;
+        ttl: 86400s
+    - mapping: |
+        # If cache 'add' fails because key exists, discard the message
+        root = match {
+          errored() =&gt; deleted(),
+          _ =&gt; this
+        }
+
+resources:
+  caches:
+    redis_cache:
+      url: redis://:StrongAuthTokenRedis@redis-cluster.internal.net:6379/0
+      expiration: 24h
+      retries: 3
+      retry_period: 50ms
+
+output:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topic: lakehouse.silver.deduplicated_events
+    compression: zstd
+</code></pre>
+<hr />
+<h3>Pipeline 5: S3 Lakehouse Bronze Parquet Ingestion Sink</h3>
+<p>Reads raw payloads from Redpanda, batches messages up to 10MB or 60 seconds, converts rows into compressed Apache Parquet formats, and uploads objects natively to AWS S3 / MinIO object storage.</p>
+<pre><code class="language-yaml">http:
+  address: 0.0.0.0:4195
+
+input:
+  kafka_franz:
+    seed_brokers:
+      - redpanda-0.internal.net:9092
+    topics:
+      - lakehouse.silver.customer_orders
+    consumer_group: lakehouse_s3_writer_v1
+    start_from_oldest: true
+
+pipeline:
+  processors:
+    - mapping: |
+        root.order_id = this.order_id.string()
+        root.customer_id = this.customer_id.string()
+        root.amount = this.amount.number()
+        root.status = this.status.string()
+        root.partition_date = now().format_timestamp(&quot;2006-01-02&quot;, &quot;UTC&quot;)
+        root.partition_hour = now().format_timestamp(&quot;15&quot;, &quot;UTC&quot;)
+        meta s3_partition = &quot;date=&quot; + root.partition_date + &quot;/hour=&quot; + root.partition_hour
+
+output:
+  aws_s3:
+    bucket: production-lakehouse-bronze
+    path: customer_orders/${! meta(&quot;s3_partition&quot;) }/${! uuid_v4() }.parquet
+    content_type: application/octet-stream
+    region: us-east-1
+    credentials:
+      id: AKIAIOSFODNN7EXAMPLE
+      secret: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+    batching:
+      count: 50000
+      byte_size: 10485760 # 10MB
+      period: 60s
+      processors:
+        - parquet_encode:
+            schema:
+              - name: order_id
+                type: UTF8
+              - name: customer_id
+                type: UTF8
+              - name: amount
+                type: DOUBLE
+              - name: status
+                type: UTF8
+              - name: partition_date
+                type: UTF8
+              - name: partition_hour
+                type: UTF8
+            compression: snappy
+</code></pre>
+<hr />
+<h2>3. Schema Registry Integration (Avro &amp; Protobuf)</h2>
+<h3>3.1 Avro Strict Schema: <code>orders-v2.avsc</code></h3>
+<p>Complies with the Confluent Schema Registry Wire Format (5-byte framing: 1 magic byte + 4 byte Schema ID).</p>
+<pre><code class="language-json">{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderEvent&quot;,
+  &quot;namespace&quot;: &quot;com.lakehouse.orders&quot;,
+  &quot;doc&quot;: &quot;Production order event containing core financial data and transaction state.&quot;,
+  &quot;fields&quot;: [
+    {
+      &quot;name&quot;: &quot;order_id&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;UUID primary key string&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_id&quot;,
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;doc&quot;: &quot;Foreign key reference to customer&quot;
+    },
+    {
+      &quot;name&quot;: &quot;amount_cents&quot;,
+      &quot;type&quot;: &quot;long&quot;,
+      &quot;doc&quot;: &quot;Financial currency represented in smallest units (cents)&quot;
+    },
+    {
+      &quot;name&quot;: &quot;currency&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;string&quot;,
+        &quot;logicalType&quot;: &quot;iso-4217-currency&quot;
+      },
+      &quot;default&quot;: &quot;USD&quot;
+    },
+    {
+      &quot;name&quot;: &quot;status&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;enum&quot;,
+        &quot;name&quot;: &quot;OrderStatus&quot;,
+        &quot;symbols&quot;: [&quot;PENDING&quot;, &quot;PROCESSED&quot;, &quot;SHIPPED&quot;, &quot;CANCELLED&quot;, &quot;REFUNDED&quot;]
+      },
+      &quot;default&quot;: &quot;PENDING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;created_at_epoch_ms&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;long&quot;,
+        &quot;logicalType&quot;: &quot;timestamp-millis&quot;
+      }
+    },
+    {
+      &quot;name&quot;: &quot;metadata_tags&quot;,
+      &quot;type&quot;: {
+        &quot;type&quot;: &quot;map&quot;,
+        &quot;values&quot;: &quot;string&quot;
+      },
+      &quot;default&quot;: {}
+    }
+  ]
+}
+</code></pre>
+<h3>3.2 Protobuf Strict Schema: <code>telemetry-v1.proto</code></h3>
+<pre><code class="language-protobuf">syntax = &quot;proto3&quot;;
+
+package com.lakehouse.telemetry;
+
+import &quot;google/protobuf/timestamp.proto&quot;;
+
+option go_package = &quot;com/lakehouse/telemetry/v1&quot;;
+option java_multiple_files = true;
+option java_package = &quot;com.lakehouse.telemetry.v1&quot;;
+
+enum DeviceStatus {
+  DEVICE_STATUS_UNSPECIFIED = 0;
+  DEVICE_STATUS_HEALTHY = 1;
+  DEVICE_STATUS_DEGRADED = 2;
+  DEVICE_STATUS_CRITICAL = 3;
+}
+
+message TelemetryEvent {
+  string event_id = 1;
+  string hardware_id = 2;
+  google.protobuf.Timestamp reading_time = 3;
+  double ambient_temperature = 4;
+  double core_voltage = 5;
+  DeviceStatus status = 6;
+  map&lt;string, string&gt; telemetry_attributes = 7;
+}
+</code></pre>
+<h3>3.3 Schema Registry Serialization Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Schema Type</th>
+<th style="text-align: left;">Serializer Processor</th>
+<th style="text-align: left;">Dynamic Schema Resolution URL</th>
+<th style="text-align: left;">Wire Framing Format</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Avro</strong></td>
+<td style="text-align: left;"><code>schema_registry_encode</code></td>
+<td style="text-align: left;"><code>http://redpanda-0.internal.net:8081</code></td>
+<td style="text-align: left;">Confluent 5-byte (<code>0x00</code> + 4-byte big-endian ID)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Protobuf</strong></td>
+<td style="text-align: left;"><code>protobuf</code> + <code>schema_registry_encode</code></td>
+<td style="text-align: left;"><code>http://redpanda-0.internal.net:8081</code></td>
+<td style="text-align: left;">Confluent 5-byte + Message Index framing</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JSON Schema</strong></td>
+<td style="text-align: left;"><code>schema_registry_encode</code></td>
+<td style="text-align: left;"><code>http://redpanda-0.internal.net:8081</code></td>
+<td style="text-align: left;">Confluent 5-byte (<code>0x00</code> + 4-byte big-endian ID)</td>
+</tr>
+</tbody>
+</table>
+<h3>3.4 Redpanda Connect Serialization Pipeline</h3>
+<p>Converts loose JSON payloads into wire-framed Avro records by querying the Redpanda Schema Registry.</p>
+<pre><code class="language-yaml">pipeline:
+  processors:
+    - schema_registry_encode:
+        url: http://redpanda-schema-registry.internal.net:8081
+        subject: lakehouse.silver.customer_orders-value
+        refresh_interval: 10m
+        avro:
+          raw_json: true
+</code></pre>
+<hr />
+<h2>4. Consumer Autoscaling &amp; Production Kubernetes Deployments</h2>
+<h3>4.1 Production Kubernetes Deployment Manifest (<code>deployment.yaml</code>)</h3>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redpanda-connect-pipeline
+  namespace: data-streaming
+  labels:
+    app.kubernetes.io/name: redpanda-connect
+    app.kubernetes.io/part-of: streaming-lakehouse
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redpanda-connect
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redpanda-connect
+      annotations:
+        prometheus.io/scrape: &quot;true&quot;
+        prometheus.io/port: &quot;4195&quot;
+        prometheus.io/path: &quot;/metrics&quot;
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app.kubernetes.io/name
+                      operator: In
+                      values:
+                        - redpanda-connect
+                topologyKey: &quot;kubernetes.io/hostname&quot;
+      containers:
+        - name: connect
+          image: docker.redpanda.com/redpandadata/connect:4.37.0
+          args:
+            - &quot;-c&quot;
+            - &quot;/etc/redpanda-connect/config.yaml&quot;
+          ports:
+            - name: http-metrics
+              containerPort: 4195
+              protocol: TCP
+          resources:
+            requests:
+              cpu: &quot;1000m&quot;
+              memory: &quot;1Gi&quot;
+            limits:
+              cpu: &quot;4000m&quot;
+              memory: &quot;4Gi&quot;
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 4195
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 4195
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/redpanda-connect
+              readOnly: true
+            - name: pki-volume
+              mountPath: /etc/redpanda/pki
+              readOnly: true
+      volumes:
+        - name: config-volume
+          configMap:
+            name: redpanda-connect-config
+        - name: pki-volume
+          secret:
+            secretName: redpanda-client-pki-certs
+</code></pre>
+<h3>4.2 KEDA ScaledObject for Redpanda Consumer Lag (<code>keda-scaler.yaml</code>)</h3>
+<p>Autoscales the pods dynamically from 2 to 32 instances based on total consumer partition lag reported by Redpanda SASL/SCRAM endpoints.</p>
+<pre><code class="language-yaml">apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-redpanda-auth
+  namespace: data-streaming
+spec:
+  secretTargetRef:
+    - parameter: sasl
+      name: redpanda-scram-credentials
+      key: sasl_mechanism # value: scram_sha512
+    - parameter: username
+      name: redpanda-scram-credentials
+      key: username
+    - parameter: password
+      name: redpanda-scram-credentials
+      key: password
+    - parameter: ca
+      name: redpanda-client-pki-certs
+      key: ca.crt
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: redpanda-connect-scaler
+  namespace: data-streaming
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: redpanda-connect-pipeline
+  minReplicaCount: 2
+  maxReplicaCount: 32
+  cooldownPeriod: 300
+  pollingInterval: 15
+  fallback:
+    failureThreshold: 3
+    replicas: 8
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 15
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 10
+              periodSeconds: 60
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: redpanda-0.internal.net:9092,redpanda-1.internal.net:9092,redpanda-2.internal.net:9092
+        consumerGroup: lakehouse_s3_writer_v1
+        topic: lakehouse.silver.customer_orders
+        lagThreshold: &quot;5000&quot;
+        offsetResetPolicy: earliest
+        tls: &quot;enable&quot;
+      authenticationRef:
+        name: keda-redpanda-auth
+</code></pre>
+<hr />
+<h2>5. AI Operational &amp; Schema Migration Prompts</h2>
+<p>Run these prompts within an enterprise LLM agent (e.g., Claude 3.5 Sonnet, GPT-4o) when automating data pipelines, troubleshooting incidents, or modernizing legacy streaming topologies.</p>
+<h3>Prompt 1: Strict Schema Evolution Compatibility Verifier</h3>
+<pre><code class="language-text">You are a Principal Streaming Infrastructure Engineer and Apache Avro/Protobuf Schema Registry Specialist.
+Your task is to analyze two schema variants and determine whether moving from Schema V1 to Schema V2 complies with Confluent Schema Registry FULL_TRANSITIVE compatibility rules.
+
+Input Specifications:
+1. SCHEMA_TYPE: [Avro | Protobuf]
+2. SCHEMA_V1_JSON:
+{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderEvent&quot;,
+  &quot;namespace&quot;: &quot;com.lakehouse.orders&quot;,
+  &quot;fields&quot;: [
+    {&quot;name&quot;: &quot;order_id&quot;, &quot;type&quot;: &quot;string&quot;},
+    {&quot;name&quot;: &quot;total&quot;, &quot;type&quot;: &quot;double&quot;}
+  ]
+}
+3. SCHEMA_V2_JSON:
+{
+  &quot;type&quot;: &quot;record&quot;,
+  &quot;name&quot;: &quot;OrderEvent&quot;,
+  &quot;namespace&quot;: &quot;com.lakehouse.orders&quot;,
+  &quot;fields&quot;: [
+    {&quot;name&quot;: &quot;order_id&quot;, &quot;type&quot;: &quot;string&quot;},
+    {&quot;name&quot;: &quot;total&quot;, &quot;type&quot;: &quot;double&quot;},
+    {&quot;name&quot;: &quot;currency&quot;, &quot;type&quot;: &quot;string&quot;, &quot;default&quot;: &quot;USD&quot;},
+    {&quot;name&quot;: &quot;tax&quot;, &quot;type&quot;: [&quot;null&quot;, &quot;double&quot;], &quot;default&quot;: null}
+  ]
+}
+
+Execution Instructions:
+- Step 1: Perform field-by-field delta verification.
+- Step 2: Validate forward, backward, and full transitive compatibility constraints:
+  * Check default values on newly introduced fields.
+  * Check for renamed, renumbered, or deleted fields.
+  * Verify that type promotions align precisely with Avro specification rules (e.g., int -&gt; long).
+- Step 3: Produce an architectural breakdown consisting of:
+  * COMPATIBILITY_STATUS: [PASS | FAIL]
+  * BREAKING_CHANGES: List every violating field path and exact rule failure reason.
+  * MITIGATION_PLAN: Step-by-step schema restructuring to achieve FULL_TRANSITIVE compliance without payload drop.
+</code></pre>
+<h3>Prompt 2: Production Bloblang Transformation Generator</h3>
+<pre><code class="language-text">You are an expert Data Engineer specializing in Redpanda Connect (formerly Benthos) and Bloblang DSL transforms.
+Generate a verified, fully operational Bloblang configuration to convert raw, nested legacy JSON into a clean, normalized structure.
+
+Input Specifications:
+1. RAW_SOURCE_SAMPLE:
+{
+  &quot;Header&quot;: {
+    &quot;MSG_ID&quot;: &quot;A-897123&quot;,
+    &quot;TX_DATE&quot;: &quot;2024-10-24T14:32:01.000Z&quot;
+  },
+  &quot;Payload&quot;: {
+    &quot;User&quot;: {
+      &quot;FirstName&quot;: &quot;Jane&quot;,
+      &quot;LastName&quot;: &quot;Doe&quot;,
+      &quot;GovId&quot;: &quot;999-00-1111&quot;
+    },
+    &quot;Cart&quot;: [
+      {&quot;SKU&quot;: &quot;ITEM-1&quot;, &quot;QTY&quot;: 2, &quot;PRICE&quot;: &quot;14.99&quot;},
+      {&quot;SKU&quot;: &quot;ITEM-2&quot;, &quot;QTY&quot;: 1, &quot;PRICE&quot;: &quot;5.50&quot;}
+    ]
+  }
+}
+
+2. TARGET_TRANSFORMATION_REQUIREMENTS:
+- Flatten the nested structure.
+- Target casing must follow snake_case naming conventions.
+- Extract &quot;MSG_ID&quot; to message metadata key &quot;kafka_key&quot;.
+- Format &quot;TX_DATE&quot; into Unix epoch milliseconds under &quot;timestamp_ms&quot;.
+- Hash &quot;GovId&quot; using SHA-256 and output it as &quot;user_tax_id_hash&quot;. Discard raw &quot;GovId&quot;.
+- Compute &quot;cart_total_price&quot; by summing (QTY * PRICE) over the array. Parse strings to doubles safely.
+- Inject lineage tracking field: &quot;pipeline_worker&quot; set to hostname(), &quot;processed_at&quot; set to current UTC ISO-8601.
+- Drop input records where &quot;cart_total_price&quot; is 0 or negative using deleted().
+
+Output Format:
+Return only the pure Bloblang mapping block along with a bullet-point justification for each mapping line.
+</code></pre>
+<h3>Prompt 3: Real-Time Consumer Lag &amp; DLQ Root Cause Diagnostics</h3>
+<pre><code class="language-text">You are an SRE Incident Commander specializing in high-throughput Redpanda cluster failures and lakehouse consumption degradation.
+A critical incident alert has triggered for an Apache Iceberg ingestion pipeline. Analyze the incident diagnostic state and provide an emergency remediation playbook.
+
+Telemetry Dashboard Input:
+- Pipeline Name: `rp-connect-orders-to-iceberg`
+- Consumer Group: `lakehouse_s3_writer_v1`
+- Active Replicas: 32 / 32 (Scaled to max via KEDA)
+- Topic Lag: 4,820,000 messages and climbing at 25,000 msgs/sec
+- Topic Partitions: 16 partitions across 3 brokers
+- Broker Resource Usage: CPU 24%, Disk I/O 18%, Network 35%
+- S3 Client Errors in Connect logs: `SlowDown: Please reduce your request rate.` (HTTP 503)
+- DLQ Growth Rate: 1,200 messages/sec
+- Error Message in DLQ Metadata: `writer error: failed to write parquet footer: context deadline exceeded`
+
+Execution Instructions:
+1. Root Cause Identification: Analyze the mismatch between partition parallelism, KEDA replica limits, and object storage performance bottlenecks.
+2. Immediate Mitigation (P0 - Stop the Bleeding): Provide explicit Kubernetes commands and dynamic pipeline configuration changes to immediately stop upstream cascade failures.
+3. Remediation Pipeline Tuning: Provide the exact updated `batching` and `aws_s3` configuration blocks needed to alleviate S3 rate-limiting while maintaining throughput.
+4. Permanent Fixes: Detail modifications needed for Redpanda partition counts, concurrency settings, and S3 partition prefix hashing to prevent recurrence.
+</code></pre>
+<hr />
+<h2>6. Production Operational Verification Checklist</h2>
+<p>Before releasing any Redpanda Connect pipeline into production, verify each configuration requirement against this checklist.</p>
+<p>```markdown</p>
+<h3>Security &amp; Authentication</h3>
+<ul>
+<li>[ ] SASL/SCRAM credentials are sourced via Kubernetes Secrets or HashiCorp Vault (no cleartext passwords in ConfigMaps).</li>
+<li>[ ] TLS v1.3 is enforced with <code>skip_cert_verify: false</code> and pinned internal CA certificates.</li>
+<li>[ ] The client authentication principal possesses strictly scoped ACLs (e.g., WRITE permissions restricted only to destination topics).</li>
+</ul>
+<h3>Performance &amp; Buffering</h3>
+<ul>
+<li>[ ] <code>max_in_flight</code> matches consumer concurrency without exceeding broker partition counts.</li>
+<li>[ ] Network keepalive is active (<code>30s</code>), with connection idle limits set below broker termination timers (<code>5m</code>).</li>
+<li>[ ] Batch sizes balance target throughput against latency SLAs (e.g., Parquet lakehouse sinks use <code>&gt;= 10MB</code> or <code>&gt;= 60s</code>).</li>
+<li>[ ] Ingestion pipelines utilize memory or disk-backed buffer mechanics to survive downstream degradation.</li>
+</ul>
+<h3>Schema Governance &amp; DLQ Isolation</h3>
+<ul>
+<li>[ ] Every consumer parsing step is wrapped with a comprehensive <code>try / catch</code> processor block.</li>
+<li>[ ] Poison pills are automatically rerouted to a dedicated DLQ containing payload, error string, and origin metadata.</li>
+<li>[ ] Schemas adhere strictly to FULL_TRANSITIVE evolution rules within the Redpanda Schema Registry.</li>
+<li>[ ] Serialization processors validate payload wire framing against active Schema IDs before dispatch.</li>
+</ul>
+<h3>Orchestration &amp; Observability</h3>
+<ul>
+<li>[ ] Kubernetes deployments specify distinct <code>requests</code> and <code>limits</code> to enforce deterministic node scheduling.</li>
+<li>[ ] Prometheus metrics are scraped at <code>/metrics</code> on port 4195 with operational alerts set on <code>buffer_latency_ns</code> and <code>processor_error</code>.</li>
+<li>[ ] KEDA ScaledObjects point to production consumer groups with realistic <code>lagThreshold</code> figures to prevent autoscaling churn.</li>
+<li>[ ] Liveness and readiness endpoints (<code>/live</code>, <code>/ready</code>) are configured with appropriate delays to prevent boot-loop cascading.</li>
+</ul>
+</body>
+</html>
