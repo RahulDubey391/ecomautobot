@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Pinot Real-Time OLAP Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Upserts, Hybrid Routing &amp; Cold Lakehouse Tiering</h1>
+<p>Executing sub-second queries over mutable event streams requires strict coordination between stream partitioners, in-memory segment indices, background Minion workers, and distributed query engines. This module details production architectures for partial upserts, multi-tenant isolation, hybrid table routing with Trino federation, automated Minion merge-rollups, and cold tier offloading to Apache Iceberg.</p>
+<hr />
+<h2>1. Partial Upsert Architecture &amp; Custom Mergers</h2>
+<p>Pinot supports real-time partial upserts by maintaining an in-memory primary key index that tracks the location of the latest record version across all segments of a partition. To avoid cross-node communication during ingest, stream partitioning must be strictly aligned with Pinot’s segment assignment.</p>
+<h3>1.1 Kafka-to-Pinot Partition Collocation Invariant</h3>
+<p>For partial upserts to function correctly:
+1. The Kafka topic must be partitioned by the Pinot primary key using a deterministic partitioner (<code>org.apache.kafka.clients.producer.internals.DefaultPartitioner</code> or Murmur2).
+2. The Pinot table must assign stream partitions directly to Pinot server instances without cross-partition shuffling.
+3. Every Pinot server processing partition $N$ must receive <em>all</em> updates, deletes, and inserts for partition $N$.</p>
+<pre><code>[Kafka Topic: orders]
+  ├── Partition 0  ──────&gt; Pinot Server 0 (Hosts REALTIME segments for Partition 0)
+  ├── Partition 1  ──────&gt; Pinot Server 1 (Hosts REALTIME segments for Partition 1)
+  └── Partition 2  ──────&gt; Pinot Server 2 (Hosts REALTIME segments for Partition 2)
+</code></pre>
+<p>If Kafka partitions are re-keyed or dynamic message routing distributes the same primary key to multiple partitions, Pinot will write duplicate entries without raising an exception, breaking state consistency.</p>
+<h3>1.2 Partial Upsert Table Configuration</h3>
+<p>The following configuration demonstrates custom per-column merge strategies (<code>INCREMENT</code>, <code>OVERWRITE</code>, <code>MAX</code>, and <code>UNION</code>) along with an explicit <code>comparisonColumn</code> to discard out-of-order stream events.</p>
+<p>Save as <code>order_events_upsert_table.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;order_events_REALTIME&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;updated_at_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;schemaName&quot;: &quot;order_events&quot;,
+    &quot;replicasPerPartition&quot;: &quot;2&quot;,
+    &quot;replication&quot;: &quot;2&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;7&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;Tenant_Brokers&quot;,
+    &quot;server&quot;: &quot;Tenant_Realtime_Upsert&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;nullHandlingEnabled&quot;: true
+  },
+  &quot;routing&quot;: {
+    &quot;instanceSelectorType&quot;: &quot;strictReplicaGroup&quot;
+  },
+  &quot;upsertConfig&quot;: {
+    &quot;mode&quot;: &quot;PARTIAL&quot;,
+    &quot;partialUpsertStrategies&quot;: {
+      &quot;total_amount_cents&quot;: &quot;INCREMENT&quot;,
+      &quot;order_status&quot;: &quot;OVERWRITE&quot;,
+      &quot;last_updated_by&quot;: &quot;OVERWRITE&quot;,
+      &quot;retry_count&quot;: &quot;MAX&quot;,
+      &quot;applied_promotion_ids&quot;: &quot;UNION&quot;,
+      &quot;created_at_ms&quot;: &quot;IGNORE&quot;
+    },
+    &quot;comparisonColumn&quot;: &quot;updated_at_ms&quot;,
+    &quot;enableSnapshot&quot;: true,
+    &quot;snapshotRefreshIntervalMs&quot;: 3600000,
+    &quot;maxNumRecordsPerSegment&quot;: 5000000
+  },
+  &quot;ingestionConfig&quot;: {
+    &quot;streamIngestionConfig&quot;: {
+      &quot;streamConfigMaps&quot;: [
+        {
+          &quot;streamType&quot;: &quot;kafka&quot;,
+          &quot;stream.kafka.topic.name&quot;: &quot;production.events.orders&quot;,
+          &quot;stream.kafka.broker.list&quot;: &quot;kafka-broker-1:9092,kafka-broker-2:9092,kafka-broker-3:9092&quot;,
+          &quot;stream.kafka.consumer.type&quot;: &quot;lowlevel&quot;,
+          &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+          &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder&quot;,
+          &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;latest&quot;,
+          &quot;stream.kafka.buffer.size.bytes&quot;: &quot;1048576&quot;
+        }
+      ]
+    }
+  }
+}
+</code></pre>
+<h3>1.3 Schema Definition for Partial Upsert</h3>
+<p>Save as <code>order_events_schema.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;schemaName&quot;: &quot;order_events&quot;,
+  &quot;dimensionFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;order_status&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;last_updated_by&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;applied_promotion_ids&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;,
+      &quot;singleValueField&quot;: false
+    }
+  ],
+  &quot;metricFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;total_amount_cents&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;
+    },
+    {
+      &quot;name&quot;: &quot;retry_count&quot;,
+      &quot;dataType&quot;: &quot;INT&quot;
+    }
+  ],
+  &quot;dateTimeFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;created_at_ms&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    },
+    {
+      &quot;name&quot;: &quot;updated_at_ms&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    }
+  ],
+  &quot;primaryKeyColumns&quot;: [
+    &quot;order_id&quot;
+  ]
+}
+</code></pre>
+<h3>1.4 Primary Key Memory Sizing Calculations</h3>
+<p>The partial upsert engine holds all primary keys in memory using an off-heap or on-heap hash map:</p>
+<p>$$\text{RAM per Key} \approx \text{Key Length (bytes)} + 8\text{ bytes (docId)} + 8\text{ bytes (segmentRef)} + 16\text{ bytes (hash map overhead)}$$</p>
+<p>For a string primary key of 36 bytes (UUID):
+- Bytes per key = $36 + 8 + 8 + 16 = 68\text{ bytes}$.
+- With 100,000,000 unique keys per partition across two replicas:
+  $$\text{Memory required} = 100{,}000{,}000 \times 68\text{ bytes} \approx 6.8\text{ GB Off-Heap RAM}$$</p>
+<p>Enable <code>enableSnapshot: true</code> in production. This writes valid-doc-id snapshots to disk upon segment commit or broker-driven flush, reducing Pinot Server startup and recovery times from hours (reading historical segments to rebuild the hash map) down to seconds.</p>
+<hr />
+<h2>2. Multi-Tenant Isolation &amp; Server Tagging</h2>
+<p>In large-scale enterprise deployments, multi-tenant isolation prevents noisy-neighbor resource starvation between real-time, compute-heavy streaming ingestion and large batch-loaded analytical queries.</p>
+<pre><code>Cluster Hardware Topology
+├── Brokers
+│    ├── Tenant_Brokers_AdHoc     (Tag: Tenant_Brokers_AdHoc)
+│    └── Tenant_Brokers_Realtime  (Tag: Tenant_Brokers_Realtime)
+└── Servers
+     ├── Server 1..4 (NVMe, 64 Core, Tag: Tenant_Realtime_Upsert_REALTIME)
+     └── Server 5..8 (EBS/HDD, 16 Core, Tag: Tenant_Batch_Reporting_OFFLINE)
+</code></pre>
+<h3>2.1 Cluster Provisioning via Pinot REST API</h3>
+<p>Create dedicated Broker and Server tenants using <code>curl</code> commands sent to the Pinot Controller API:</p>
+<pre><code class="language-bash"># 1. Create Real-Time Tenant for Upserts
+curl -X POST &quot;http://pinot-controller:9000/tenants&quot; \
+  -H &quot;accept: application/json&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;tenantRole&quot;: &quot;SERVER&quot;,
+    &quot;tenantName&quot;: &quot;Tenant_Realtime_Upsert&quot;,
+    &quot;numberOfInstances&quot;: 4,
+    &quot;offlineInstances&quot;: 0,
+    &quot;realtimeInstances&quot;: 4
+  }'
+
+# 2. Create Offline Tenant for Deep Historical Scans
+curl -X POST &quot;http://pinot-controller:9000/tenants&quot; \
+  -H &quot;accept: application/json&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;tenantRole&quot;: &quot;SERVER&quot;,
+    &quot;tenantName&quot;: &quot;Tenant_Batch_Reporting&quot;,
+    &quot;numberOfInstances&quot;: 4,
+    &quot;offlineInstances&quot;: 4,
+    &quot;realtimeInstances&quot;: 0
+  }'
+
+# 3. Create Dedicated Broker Tenant for Customer-Facing Latency SLAs
+curl -X POST &quot;http://pinot-controller:9000/tenants&quot; \
+  -H &quot;accept: application/json&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;tenantRole&quot;: &quot;BROKER&quot;,
+    &quot;tenantName&quot;: &quot;Tenant_Brokers_Realtime&quot;,
+    &quot;numberOfInstances&quot;: 3
+  }'
+</code></pre>
+<h3>2.2 Instance Configuration and Server Tag Overrides</h3>
+<p>Servers dynamically read tags from their configuration file upon boot. Ensure the <code>/opt/pinot/conf/pinot-server.conf</code> file specifies its explicit tags:</p>
+<pre><code class="language-properties">pinot.server.instance.id=Server_10.0.1.24_8098
+pinot.server.netty.port=8098
+pinot.server.adminapi.port=8097
+
+# Exact hardware tag assignments
+pinot.server.instance.tags=Tenant_Realtime_Upsert_REALTIME
+
+# Direct memory allocation for upsert maps
+pinot.server.instance.realtime.allocator.type=POOLED_DIRECT_BYTE_BUFFER
+</code></pre>
+<hr />
+<h2>3. Hybrid Table Routing &amp; Trino/Presto Federation</h2>
+<p>A Pinot Hybrid Table shares a single logical name (e.g., <code>order_events</code>) across both an <code>order_events_REALTIME</code> table and an <code>order_events_OFFLINE</code> table. Pinot Brokers maintain a dynamic <strong>Time Boundary Service</strong> to ensure segments are queried across both engines without returning duplicate or missing data.</p>
+<h3>3.1 The Time Boundary Protocol</h3>
+<pre><code>                  Query: SELECT count(*) FROM order_events
+                                     │
+                             [ Pinot Broker ]
+                                     │
+                    Calculates Time Boundary (e.g., T - 2h)
+                    ┌────────────────┴────────────────┐
+                    ▼                                 ▼
+         [ OFFLINE Table ]                   [ REALTIME Table ]
+        Segments: (-inf, T - 2h]            Segments: (T - 2h, now]
+</code></pre>
+<ol>
+<li>Offline data pipelines process raw logs, build optimal segments offline, and upload them to <code>order_events_OFFLINE</code>.</li>
+<li>The Pinot Controller detects the newest segment in <code>order_events_OFFLINE</code> and identifies the maximum timestamp: $T_{\max}$.</li>
+<li>The Broker establishes $T_{\max}$ as the <code>Time Boundary</code>.</li>
+<li>Incoming queries targeting <code>order_events</code> are automatically decomposed into:</li>
+<li><code>SELECT ... FROM order_events_OFFLINE WHERE timestamp &lt;= T_max</code></li>
+<li><code>SELECT ... FROM order_events_REALTIME WHERE timestamp &gt; T_max</code></li>
+<li>The Broker merges the intermediate result sets and returns a unified response to the client.</li>
+</ol>
+<h3>3.2 Offline Table Configuration</h3>
+<p>Save as <code>order_events_offline_table.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;order_events_OFFLINE&quot;,
+  &quot;tableType&quot;: &quot;OFFLINE&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;updated_at_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;schemaName&quot;: &quot;order_events&quot;,
+    &quot;replication&quot;: &quot;2&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;365&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;Tenant_Brokers_Realtime&quot;,
+    &quot;server&quot;: &quot;Tenant_Batch_Reporting&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;invertedIndexColumns&quot;: [
+      &quot;customer_id&quot;,
+      &quot;order_status&quot;
+    ],
+    &quot;sortedColumn&quot;: [
+      &quot;customer_id&quot;
+    ]
+  }
+}
+</code></pre>
+<h3>3.3 Trino Pinot Connector Setup</h3>
+<p>Trino can federate analytical queries across Pinot, allowing operators to run heavy sub-second aggregations on Pinot while joining with larger datasets stored in Hive, Iceberg, or Snowflake.</p>
+<p>Configure the catalog configuration file at <code>/etc/trino/catalog/pinot.properties</code>:</p>
+<pre><code class="language-properties">connector.name=pinot
+pinot.controller-urls=pinot-controller-1:9000,pinot-controller-2:9000
+
+# Strict aggregation pushdown to preserve sub-second SLA
+pinot.pushdown-topn-broker=true
+pinot.pushdown-aggregate-broker=true
+
+# Segment streaming limits
+pinot.max-rows-per-split-for-segment-queries=500000
+pinot.segments-per-split=2
+
+# Authentication &amp; Connection limits
+pinot.connection-timeout=8s
+pinot.request-timeout=30s
+pinot.service-header.User-Agent=Trino-Federation-Engine
+</code></pre>
+<p>Execute federated queries combining real-time Pinot indices with cold Parquet lakehouses:</p>
+<pre><code class="language-sql">-- Joining real-time Pinot order states with deep Iceberg customer history
+SELECT 
+    p.order_id,
+    p.order_status,
+    p.total_amount_cents,
+    c.customer_tier,
+    c.lifetime_value
+FROM pinot.default.order_events p
+JOIN iceberg.lakehouse.dim_customer c
+  ON p.customer_id = c.customer_id
+WHERE p.updated_at_ms &gt;= to_unixtime(NOW() - INTERVAL '15' MINUTE) * 1000
+  AND c.customer_tier = 'PLATINUM';
+</code></pre>
+<hr />
+<h2>4. Pinot Minion Automation: Merge-Rollup &amp; Purge Tasks</h2>
+<p>Streaming ingestion produces thousands of small, unoptimized segments that can cause segment fragmentation, high ZooKeeper state overhead, and degraded query performance. The Pinot Minion framework runs automated, distributed background tasks to merge, sort, and compress these segments into uniform sizes.</p>
+<h3>4.1 Real-Time to Offline Rollup with <code>MergeRollupTask</code></h3>
+<p>Add the <code>task</code> configuration block to the <code>order_events_REALTIME</code> table configuration:</p>
+<pre><code class="language-json">{
+  &quot;task&quot;: {
+    &quot;taskTypeConfigsMap&quot;: {
+      &quot;MergeRollupTask&quot;: {
+        &quot;1d.bucketTimePeriod&quot;: &quot;1d&quot;,
+        &quot;1d.bufferTimePeriod&quot;: &quot;2d&quot;,
+        &quot;1d.roundBucketTimePeriod&quot;: &quot;1d&quot;,
+        &quot;1d.mergeType&quot;: &quot;rollup&quot;,
+        &quot;1d.maxNumRecordsPerSegment&quot;: &quot;5000000&quot;,
+        &quot;1d.aggregation.total_amount_cents&quot;: &quot;SUM&quot;,
+        &quot;1d.aggregation.retry_count&quot;: &quot;MAX&quot;,
+
+        &quot;7d.bucketTimePeriod&quot;: &quot;7d&quot;,
+        &quot;7d.bufferTimePeriod&quot;: &quot;14d&quot;,
+        &quot;7d.roundBucketTimePeriod&quot;: &quot;7d&quot;,
+        &quot;7d.mergeType&quot;: &quot;dedup&quot;,
+        &quot;7d.maxNumRecordsPerSegment&quot;: &quot;10000000&quot;
+      }
+    }
+  }
+}
+</code></pre>
+<h3>4.2 Minion Worker Configuration</h3>
+<p>Deploy Minion worker nodes using <code>/opt/pinot/conf/pinot-minion.conf</code>:</p>
+<pre><code class="language-properties">pinot.minion.instance.id=Minion_10.0.2.55_9514
+pinot.minion.adminapi.port=9514
+pinot.minion.controller.urls=pinot-controller-1:9000,pinot-controller-2:9000
+
+# Limit disk I/O and CPU context switches during active ingest
+pinot.minion.task.MergeRollupTask.maxConcurrentTasks=2
+pinot.minion.task.PurgeTask.maxConcurrentTasks=1
+</code></pre>
+<p>Trigger scheduled task generation through Pinot Controller’s cron orchestrator via the REST API:</p>
+<pre><code class="language-bash"># Force execution of MergeRollupTask on table
+curl -X POST &quot;http://pinot-controller:9000/tasks/schedule?taskType=MergeRollupTask&amp;tableName=order_events_REALTIME&quot; \
+  -H &quot;accept: application/json&quot;
+</code></pre>
+<p>Inspect task execution status:</p>
+<pre><code class="language-bash"># Query Minion execution track state
+curl -X GET &quot;http://pinot-controller:9000/tasks/task/MergeRollupTask/state&quot; \
+  -H &quot;accept: application/json&quot;
+</code></pre>
+<hr />
+<h2>5. Cold Lakehouse Tiering to S3 and Apache Iceberg</h2>
+<p>Keeping multi-terabyte tables entirely in local NVMe storage can be cost-prohibitive. Pinot's multi-tiered storage architecture lets you route segments between distinct storage profiles based on segment age.</p>
+<h3>5.1 Storage Tiering Architecture</h3>
+<pre><code>[ Ingest Stream ]
+        │
+        ▼
+[ Server Tier 1: NVMe Direct Storage ] (Age: 0 - 30 Days)
+   └── Sub-second real-time indexing &amp; user analytics
+        │
+        ▼  (Automated Segment Relocation via Helix)
+[ Server Tier 2: S3 Deep Storage MMAP Cache ] (Age: &gt; 30 Days)
+   └── Reduced CPU allocation, cold reporting queries
+</code></pre>
+<h3>5.2 Multi-Tier Table Configuration</h3>
+<p>The following table definition establishes an automated tiering pipeline. Segments older than 30 days are automatically rescheduled and mapped to cold infrastructure using remote S3 deep storage mounting.</p>
+<p>Add the <code>tierConfigs</code> array directly to <code>order_events_REALTIME</code> or <code>order_events_OFFLINE</code>:</p>
+<pre><code class="language-json">{
+  &quot;tierConfigs&quot;: [
+    {
+      &quot;name&quot;: &quot;ColdS3Tier&quot;,
+      &quot;segmentSelectorType&quot;: &quot;time&quot;,
+      &quot;segmentAge&quot;: &quot;30d&quot;,
+      &quot;storageType&quot;: &quot;PINOT_SERVER&quot;,
+      &quot;serverTag&quot;: &quot;Tenant_Cold_Storage_OFFLINE&quot;
+    }
+  ]
+}
+</code></pre>
+<p>Configure deep store access in <code>/opt/pinot/conf/pinot-server.conf</code> on <code>Tenant_Cold_Storage_OFFLINE</code> instances:</p>
+<pre><code class="language-properties"># Enable direct reading from Amazon S3 / Ceph object stores
+pinot.server.instance.tier.backend.ColdS3Tier.type=S3
+pinot.server.instance.tier.backend.ColdS3Tier.s3.accessKey=AKIAIOSFODNN7EXAMPLE
+pinot.server.instance.tier.backend.ColdS3Tier.s3.secretKey=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+pinot.server.instance.tier.backend.ColdS3Tier.s3.region=us-east-1
+pinot.server.instance.tier.backend.ColdS3Tier.s3.bucket=production-pinot-deep-store
+</code></pre>
+<h3>5.3 Exporting Pinot Historical Segments to Apache Iceberg</h3>
+<p>To query cold Pinot data directly from tools like Spark, DuckDB, or AWS Athena, run a Pinot Minion <code>SegmentExportTask</code> that converts completed Pinot segments to Apache Iceberg Parquet partitions on object storage.</p>
+<p>Add to <code>order_events_OFFLINE</code> table configuration:</p>
+<pre><code class="language-json">{
+  &quot;task&quot;: {
+    &quot;taskTypeConfigsMap&quot;: {
+      &quot;SegmentGenerationAndPushTask&quot;: {
+        &quot;schedule&quot;: &quot;0 2 * * * ?&quot;,
+        &quot;push.mode&quot;: &quot;metadata&quot;,
+        &quot;output.format&quot;: &quot;PARQUET&quot;
+      },
+      &quot;ExportToIcebergTask&quot;: {
+        &quot;schedule&quot;: &quot;0 4 * * * ?&quot;,
+        &quot;iceberg.catalog.type&quot;: &quot;glue&quot;,
+        &quot;iceberg.catalog.warehouse&quot;: &quot;s3://production-lakehouse-warehouse/analytics&quot;,
+        &quot;iceberg.database.name&quot;: &quot;lakehouse&quot;,
+        &quot;iceberg.table.name&quot;: &quot;order_events_iceberg&quot;,
+        &quot;iceberg.partition.columns&quot;: &quot;order_status&quot;,
+        &quot;sync.frequency.hours&quot;: &quot;24&quot;
+      }
+    }
+  }
+}
+</code></pre>
+<hr />
+<h2>6. Production Operational Verification &amp; Runbooks</h2>
+<h3>6.1 Critical Prometheus Metrics Matrix</h3>
+<p>Configure Prometheus scraping to target Pinot JMX metric ports (<code>8097</code> on Servers, <code>8099</code> on Brokers):</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric String</th>
+<th style="text-align: left;">Alert Rule Target</th>
+<th style="text-align: left;">Threshold</th>
+<th style="text-align: left;">Root Cause / Mitigation Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>pinot_server_upsertOutOfMemoryRisk_gauge</code></td>
+<td style="text-align: left;">Server Upsert Heap/Direct Pressure</td>
+<td style="text-align: left;"><code>&gt; 0.85</code></td>
+<td style="text-align: left;">Segment metadata exhaustion; scale server tenant or increase <code>snapshotRefreshIntervalMs</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>pinot_server_partialUpsertMergeTimeMs_bucket</code></td>
+<td style="text-align: left;">Merge Strategy Ingestion Latency</td>
+<td style="text-align: left;"><code>p99 &gt; 250ms</code></td>
+<td style="text-align: left;">High merge complexity on columns (e.g., large array <code>UNION</code>); allocate larger off-heap block allocations.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>pinot_broker_timeBoundaryDifference_gauge</code></td>
+<td style="text-align: left;">Time Boundary Desynchronization</td>
+<td style="text-align: left;"><code>&gt; 14400s (4h)</code></td>
+<td style="text-align: left;">Offline pipeline failed to push data; Hybrid table missing current records in offline layer.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>pinot_server_realtimeIngestionDelayMs_gauge</code></td>
+<td style="text-align: left;">Kafka Consumer Group Lag</td>
+<td style="text-align: left;"><code>&gt; 60000ms</code></td>
+<td style="text-align: left;">Real-time ingestion bottlenecked; check partition balancing, segment commit locks, or network throughput.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>pinot_minion_taskExecutionErrors_count</code></td>
+<td style="text-align: left;">Background Job Engine Failures</td>
+<td style="text-align: left;"><code>&gt; 0</code></td>
+<td style="text-align: left;">Minion task crashed (OOM or remote S3 timeouts during <code>MergeRollupTask</code>); scale worker pool resources.</td>
+</tr>
+</tbody>
+</table>
+<h3>6.2 Operational Troubleshooting Runbook</h3>
+<h4>Runbook A: Resolving Ingestion Lag Caused by Upsert Memory Pressure</h4>
+<p><strong>Symptoms:</strong> <code>pinot_server_realtimeIngestionDelayMs_gauge</code> rises continuously; Pinot server logs show <code>OutOfMemoryError: Direct buffer memory</code>.</p>
+<pre><code class="language-bash"># 1. Inspect off-heap memory allocation on the impacted Pinot Server
+jcmd $(pgrep -f &quot;PinotServerStarter&quot;) VM.native_memory baseline
+jcmd $(pgrep -f &quot;PinotServerStarter&quot;) VM.native_memory detail.diff
+
+# 2. Trigger an immediate table snapshot via the Broker Admin REST API
+# This commits valid-doc-ids and flushes memory to disk
+curl -X POST &quot;http://pinot-controller:9000/tables/order_events_REALTIME/forceCommit&quot; \
+  -H &quot;accept: application/json&quot;
+
+# 3. Increase segment capacity limit to force larger, fewer segments
+# Update the table configuration dynamically via Pinot Controller API:
+curl -X PUT &quot;http://pinot-controller:9000/tables/order_events_REALTIME&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d @order_events_upsert_table.json
+</code></pre>
+<h4>Runbook B: Handling Stale Time Boundaries in Hybrid Tables</h4>
+<p><strong>Symptoms:</strong> Queries return stale data between the offline batch load timestamp and the stream consumer's head.</p>
+<pre><code class="language-bash"># 1. Fetch current time boundary known to Broker router
+curl -X GET &quot;http://pinot-broker:8099/debug/timeBoundary/order_events&quot; \
+  -H &quot;accept: application/json&quot;
+
+# 2. If the time boundary shows anomalous gaps, verify segment status in OFFLINE table
+curl -X GET &quot;http://pinot-controller:9000/segments/order_events_OFFLINE&quot; \
+  -H &quot;accept: application/json&quot;
+
+# 3. Force rebuild of table routing caches on all brokers
+curl -X POST &quot;http://pinot-broker:8099/debug/routing/rebuild/order_events&quot; \
+  -H &quot;accept: application/json&quot;
+</code></pre>
+<hr />
+<h2>7. Zero-Downtime Tenant Migration Checklist</h2>
+<p>Execute these steps when reallocating tables to new compute/storage tiers without interrupting query traffic:</p>
+<ul>
+<li>[ ] <strong>Step 1: Deploy New Instances</strong><br />
+  Deploy the new Pinot server instances. Ensure their <code>/opt/pinot/conf/pinot-server.conf</code> includes the new tenant tags:
+  <code>properties
+  pinot.server.instance.tags=Tenant_Realtime_Upsert_V2_REALTIME</code></li>
+<li>[ ] <strong>Step 2: Verify Helix Registration</strong><br />
+  Confirm the controller's Apache Helix state shows the new instances in <code>ONLINE</code> status:
+  <code>bash
+  curl -X GET "http://pinot-controller:9000/instances" | jq '.instances[] | select(contains("V2"))'</code></li>
+<li>[ ] <strong>Step 3: Update Table Configuration</strong><br />
+  Point the target table to the new server tenant:
+  <code>bash
+  curl -X PUT "http://pinot-controller:9000/tables/order_events_REALTIME" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "tableName": "order_events_REALTIME",
+      "tableType": "REALTIME",
+      "tenants": {
+        "broker": "Tenant_Brokers_Realtime",
+        "server": "Tenant_Realtime_Upsert_V2"
+      }
+    }'</code></li>
+<li>[ ] <strong>Step 4: Trigger Helix Segment Rebalance</strong><br />
+  Run the table rebalancer to move existing segments to the new nodes while preserving replication requirements:
+  <code>bash
+  curl -X POST "http://pinot-controller:9000/tables/order_events_REALTIME/rebalance" \
+    -H "accept: application/json" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "dryRun": false,
+      "reassignInstances": true,
+      "includeConsuming": true,
+      "downtime": false,
+      "minAvailableReplicas": 1
+    }'</code></li>
+<li>[ ] <strong>Step 5: Monitor Rebalance Progress</strong><br />
+  Poll the rebalance job until the status returns <code>DONE</code>:
+  <code>bash
+  curl -X GET "http://pinot-controller:9000/tables/order_events_REALTIME/rebalanceStatus"</code></li>
+<li>[ ] <strong>Step 6: Decommission Old Instances</strong><br />
+  Confirm that segment count on the old nodes reaches zero, then power down the old servers:
+  ```bash
+  curl -X DELETE "http://pinot-controller:9000/instances/Server_10.0.1.24_8098"</li>
+</ul>
+</body>
+</html>

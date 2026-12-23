@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Pinot Real-Time OLAP Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Cluster Sizing Rubrics, GC Tuning &amp; Production Troubleshooting</h1>
+<hr />
+<h2>1. Capacity Planning Calculator &amp; Hardware Sizing Rubric</h2>
+<p>Apache Pinot decouples query execution (Broker) from segment storage and active consumption (Server). Correctly sizing a production cluster requires calculating three distinct profiles: storage volume with index amplification, memory layout across Heap versus Off-Heap (MMAP), and processing capacity (vCPU) for both streaming ingestion and real-time scatter-gather query merging.</p>
+<h3>1.1 Mathematical Storage Sizing Formula</h3>
+<p>To determine total physical NVMe disk capacity ($S_{total}$) required across the Pinot Server tier:</p>
+<p>$$S_{total} = \left[ \sum_{i=1}^{T} \left( D_{daily_raw}^{(i)} \times (1 - C_{comp}^{(i)}) \times (1 + I_{overhead}^{(i)}) \times R^{(i)} \times H_{days}^{(i)} \right) \right] \times (1 + B_{headroom})$$</p>
+<p>Where:
+*   $D_{daily_raw}^{(i)}$: Raw uncompressed daily input data volume (GB/day) for table $i$.
+*   $C_{comp}^{(i)}$: Columnar compression efficiency ratio (typically $0.65$ to $0.80$, meaning data shrinks by $65\text{--}80\%$).
+*   $I_{overhead}^{(i)}$: Index amplification factor (Forward Index, Inverted Index, Range, Null Vector, Bloom Filter, Star-Tree). Typically $0.30$ to $0.60$ ($30\text{--}60\%$ added storage).
+*   $R^{(i)}$: Table replication factor (Production standard: $R \ge 3$).
+*   $H_{days}^{(i)}$: Retention period in days for the real-time or hybrid tier.
+*   $B_{headroom}$: Disk failure buffer, OS paging space, and immutability swap cushion (Hard requirement: $0.30$, i.e., $30\%$).</p>
+<h4>Star-Tree Index Amplification Calculation</h4>
+<p>When defining Star-Tree indexes, account for additional space per pre-aggregated cube:</p>
+<p>$$I_{star_tree} = S_{base_segment} \times \left( \prod_{d=1}^{M} \frac{|U_d|}{\kappa_d} \right) \times A_{metrics}$$</p>
+<p>Where $|U_d|$ is unique dimension cardinality, $\kappa_d$ is the bucketing factor, and $A_{metrics}$ is the aggregation function storage footprint ($8\text{ bytes per metric for SUM/MAX/MIN}$, variable for HyperLogLog / Theta Sketches). Bound star-tree amplification by setting <code>maxLeafRecords</code> between $10,000$ and $100,000$.</p>
+<hr />
+<h3>1.2 Pinot Server Sizing Matrix (Storage &amp; Ingestion Tier)</h3>
+<p>The following matrix assumes an average event size of $1\text{ KB}$, standard production indexing (Inverted on Filter Columns, Bloom filter on primary ID, Range on timestamp), and replication factor $R=3$.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Streaming Ingestion Rate</th>
+<th style="text-align: left;">Daily Uncompressed Volume</th>
+<th style="text-align: left;">Retention Window</th>
+<th style="text-align: left;">Usable Segment Footprint ($R=3$)</th>
+<th style="text-align: left;">Total NVMe Required ($30\%$ Headroom)</th>
+<th style="text-align: left;">Pinot Server Cluster Blueprint</th>
+<th style="text-align: left;">Off-Heap vs. Heap Allocation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>$10,000\text{ msgs/sec}$</strong></td>
+<td style="text-align: left;">$864\text{ GB/day}$</td>
+<td style="text-align: left;">$7\text{ Days}$</td>
+<td style="text-align: left;">$3.62\text{ TB}$</td>
+<td style="text-align: left;"><strong>$5.18\text{ TB}$</strong></td>
+<td style="text-align: left;">$4\times\text{ Nodes}$<br>$(16\text{ vCPU}, 64\text{ GB RAM})$</td>
+<td style="text-align: left;">Heap: $16\text{ GB}$<br>Off-Heap: $40\text{ GB}$<br>OS/Buffer: $8\text{ GB}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$50,000\text{ msgs/sec}$</strong></td>
+<td style="text-align: left;">$4.32\text{ TB/day}$</td>
+<td style="text-align: left;">$14\text{ Days}$</td>
+<td style="text-align: left;">$36.28\text{ TB}$</td>
+<td style="text-align: left;"><strong>$51.84\text{ TB}$</strong></td>
+<td style="text-align: left;">$8\times\text{ Nodes}$<br>$(32\text{ vCPU}, 128\text{ GB RAM})$</td>
+<td style="text-align: left;">Heap: $32\text{ GB}$<br>Off-Heap: $80\text{ GB}$<br>OS/Buffer: $16\text{ GB}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$100,000\text{ msgs/sec}$</strong></td>
+<td style="text-align: left;">$8.64\text{ TB/day}$</td>
+<td style="text-align: left;">$30\text{ Days}$</td>
+<td style="text-align: left;">$155.52\text{ TB}$</td>
+<td style="text-align: left;"><strong>$222.17\text{ TB}$</strong></td>
+<td style="text-align: left;">$16\times\text{ Nodes}$<br>$(64\text{ vCPU}, 256\text{ GB RAM})$</td>
+<td style="text-align: left;">Heap: $32\text{ GB}$<br>Off-Heap: $192\text{ GB}$<br>OS/Buffer: $32\text{ GB}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$250,000\text{ msgs/sec}$</strong></td>
+<td style="text-align: left;">$21.60\text{ TB/day}$</td>
+<td style="text-align: left;">$30\text{ Days}$</td>
+<td style="text-align: left;">$388.80\text{ TB}$</td>
+<td style="text-align: left;"><strong>$555.42\text{ TB}$</strong></td>
+<td style="text-align: left;">$32\times\text{ Nodes}$<br>$(64\text{ vCPU}, 256\text{ GB RAM})$</td>
+<td style="text-align: left;">Heap: $48\text{ GB}$<br>Off-Heap: $176\text{ GB}$<br>OS/Buffer: $32\text{ GB}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$500,000\text{ msgs/sec}$</strong></td>
+<td style="text-align: left;">$43.20\text{ TB/day}$</td>
+<td style="text-align: left;">$60\text{ Days}$</td>
+<td style="text-align: left;">$1,555.2\text{ TB}$</td>
+<td style="text-align: left;"><strong>$2.22\text{ PB}$</strong></td>
+<td style="text-align: left;">$64\times\text{ Nodes}$<br>$(64\text{ vCPU}, 512\text{ GB RAM})$</td>
+<td style="text-align: left;">Heap: $64\text{ GB}$<br>Off-Heap: $384\text{ GB}$<br>OS/Buffer: $64\text{ GB}$</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>1.3 Pinot Broker Sizing Matrix (Query Scatter-Gather Tier)</h3>
+<p>Pinot Brokers maintain segment routing tables, fan out queries to Servers, and perform final merging, sorting, and limit operations.</p>
+<p>$$Broker_{vCPU} = \left\lceil \frac{QPS_{peak} \times \left(T_{scatter_gather} + (N_{servers} \times C_{network_overhead})\right)}{1000} \right\rceil \times 1.5$$</p>
+<p>$$Broker_{Heap} = \left[ QPS_{concurrency} \times Limit_{avg} \times RowSize_{bytes} \times 2.5 \right] + MetadataFootprint$$</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Sustained Query Load (QPS)</th>
+<th style="text-align: left;">99th Latency Target</th>
+<th style="text-align: left;">Server Cluster Size</th>
+<th style="text-align: left;">Minimum Broker Instances</th>
+<th style="text-align: left;">Broker Machine Specifications</th>
+<th style="text-align: left;">Recommended Broker Heap</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>$\le 100\text{ QPS}$</strong></td>
+<td style="text-align: left;">$&lt; 50\text{ ms}$</td>
+<td style="text-align: left;">$4\text{ to }8\text{ Nodes}$</td>
+<td style="text-align: left;">$2\times\text{ Brokers}$ (HA)</td>
+<td style="text-align: left;">$8\text{ vCPU}, 32\text{ GB RAM}$</td>
+<td style="text-align: left;">$16\text{ GB Heap}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$100\text{ to }500\text{ QPS}$</strong></td>
+<td style="text-align: left;">$&lt; 100\text{ ms}$</td>
+<td style="text-align: left;">$8\text{ to }16\text{ Nodes}$</td>
+<td style="text-align: left;">$4\times\text{ Brokers}$</td>
+<td style="text-align: left;">$16\text{ vCPU}, 64\text{ GB RAM}$</td>
+<td style="text-align: left;">$32\text{ GB Heap}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$500\text{ to }2,000\text{ QPS}$</strong></td>
+<td style="text-align: left;">$&lt; 150\text{ ms}$</td>
+<td style="text-align: left;">$16\text{ to }32\text{ Nodes}$</td>
+<td style="text-align: left;">$8\times\text{ Brokers}$</td>
+<td style="text-align: left;">$32\text{ vCPU}, 64\text{ GB RAM}$</td>
+<td style="text-align: left;">$40\text{ GB Heap}$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>$&gt; 2,000\text{ QPS}$</strong></td>
+<td style="text-align: left;">$&lt; 250\text{ ms}$</td>
+<td style="text-align: left;">$32+\text{ Nodes}$</td>
+<td style="text-align: left;">$16+\times\text{ Brokers}$ (Behind NLB)</td>
+<td style="text-align: left;">$32\text{ vCPU}, 128\text{ GB RAM}$</td>
+<td style="text-align: left;">$64\text{ GB Heap}$</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>1.4 Controller and Minion Sizing Guidelines</h3>
+<ul>
+<li><strong>Pinot Controller (Metadata &amp; Helix Cluster Management):</strong><ul>
+<li>Deploy 3 nodes in an active-standby quorum using Apache Helix and Zookeeper.</li>
+<li><em>Standard Spec:</em> $8\text{ vCPU}, 32\text{ GB RAM}$, with $16\text{ GB Heap}$.</li>
+<li><em>Disk Requirement:</em> Controllers write segment metadata and manage table definitions. Standard $200\text{ GB}$ root SSD is sufficient. If controller-based segment validation tasks run frequently, ensure $500\text{ GB}$ NVMe scratch disk.</li>
+</ul>
+</li>
+<li><strong>Pinot Minion (Offline Aggregation, Compaction &amp; Purges):</strong><ul>
+<li>Minions execute segment merging, rollups, real-time-to-offline validation tasks, and primary key deduplication passes.</li>
+<li><em>Worker Size:</em> $16\text{ vCPU}, 64\text{ GB RAM}$, ephemeral NVMe storage equal to $3\times$ the largest single table partition size (e.g., $1\text{ TB}$ NVMe).</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2>2. Off-Heap Memory Allocation Matrix &amp; OS Tuning</h2>
+<p>Pinot uses Memory-Mapped Files (<code>mmap</code>) extensively for segment operations. Forward indexes, inverted indexes, and dictionary files are loaded into off-heap memory through virtual memory mapping. If the OS memory configuration or the JVM's direct memory limits are configured incorrectly, the process will crash with <code>SIGSEGV</code>, <code>Out of Memory Error: Direct buffer memory</code>, or system-wide memory thrashing.</p>
+<pre><code>+-------------------------------------------------------------------------+
+|                        TOTAL PHYSICAL SYSTEM RAM                        |
++------------------------------------+------------------------------------+
+|            JVM PROCESS             |           PAGE CACHE / OS          |
+|  +-------------------------------+ |  +-------------------------------+ |
+|  |     MANAGED JVM HEAP          | |  |       OS KERNEL &amp; BUFFERS     | |
+|  |  - Active Ingestion Buffers   | |  |  - Kernel TCP Buffers         | |
+|  |  - Real-time Consuming Segs   | |  |  - Slab Allocations           | |
+|  |  - Intermediate Query State   | |  |                               | |
+|  +-------------------------------+ |  +-------------------------------+ |
+|  |       OFF-HEAP DIRECT         | |  |      MMAP SEGMENT CACHE       | |
+|  |  - FST / Text Indices         | |  |  - Immutable Segment Files    | |
+|  |  - Netty ByteBuf Pools        | |  |  - Forward / Inverted Indices | |
+|  |  - Star-Tree Cube Aggregates  | |  |  - Dictionary Encodings       | |
+|  +-------------------------------+ |  +-------------------------------+ |
++------------------------------------+------------------------------------+
+</code></pre>
+<h3>2.1 Complete Linux Kernel <code>/etc/sysctl.conf</code> Configuration</h3>
+<p>Paste these kernel directives onto every Pinot Server and Broker node to avoid MMAP mapping limits and ensure low-latency network I/O:</p>
+<pre><code class="language-ini"># /etc/sysctl.conf - Apache Pinot Production Tuning
+
+# Maximum open memory map areas per process (Pinot maps thousands of segment index files)
+vm.max_map_count = 10485760
+
+# Reduce aggressive swapping; favor memory preservation for mmap page caches
+vm.swappiness = 1
+
+# Dirty memory ratios: Flush early and continuously to NVMe to avoid large write stalls
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 10
+
+# Disable Transparent Huge Pages (THP) compaction disruptions
+# Add &quot;transparent_hugepage=never&quot; to kernel bootline or runtime disable:
+# echo never &gt; /sys/kernel/mm/transparent_hugepage/enabled
+# echo never &gt; /sys/kernel/mm/transparent_hugepage/defrag
+
+# Max open file descriptors across the OS
+fs.file-max = 2097152
+
+# Network socket buffer max allocation for high-throughput Kafka ingestion &amp; broker fan-out
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 33554432
+net.core.wmem_default = 33554432
+net.core.somaxconn = 32768
+net.core.netdev_max_backlog = 10000
+
+# TCP window sizing and keepalive
+net.ipv4.tcp_rmem = 4096 87380 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_max_syn_backlog = 16384
+
+# Enable ephemeral port capacity for heavy broker-to-server fanouts
+net.ipv4.ip_local_port_range = 1024 65535
+</code></pre>
+<p>Apply immediately:</p>
+<pre><code class="language-bash">sudo sysctl -p
+</code></pre>
+<h3>2.2 System Limits <code>/etc/security/limits.d/99-pinot.conf</code></h3>
+<pre><code class="language-text">pinot   soft   nofile    1048576
+pinot   hard   nofile    1048576
+pinot   soft   nproc     524288
+pinot   hard   nproc     524288
+pinot   soft   memlock   unlimited
+pinot   hard   memlock   unlimited
+pinot   soft   core      unlimited
+pinot   hard   core      unlimited
+</code></pre>
+<hr />
+<h3>2.3 Off-Heap Calculation Matrix Formula</h3>
+<p>For a node with physical memory $M_{physical}$:</p>
+<ol>
+<li><strong>OS &amp; Page Cache Reservation ($M_{OS}$):</strong>
+    $$M_{OS} = \max(8\text{ GB}, M_{physical} \times 0.10)$$</li>
+<li><strong>Heap Allocation ($M_{Heap}$):</strong><ul>
+<li><em>Broker:</em> $M_{Heap} = \min(64\text{ GB}, M_{physical} \times 0.50)$</li>
+<li><em>Server:</em> $M_{Heap} = \min(48\text{ GB}, M_{physical} \times 0.25)$
+<em>(Real-time consuming segments buffer rows in heap before flushing. Allocate $1\text{ GB}$ of heap per $1\text{ million}$ consuming records across concurrent partitions).</em></li>
+</ul>
+</li>
+<li><strong>JVM Direct Memory (<code>-XX:MaxDirectMemorySize</code>):</strong>
+    $$M_{Direct} = M_{physical} - M_{Heap} - M_{OS}$$
+    This direct memory region accommodates Netty frame pooling, off-heap dictionaries, and custom aggregation scratch buffers.</li>
+</ol>
+<hr />
+<h2>3. JVM G1GC Production Configuration Swipe File</h2>
+<p>Pinot real-time engines experience continuous small allocations (deserializing Kafka JSON/Avro records) paired with transient allocations (large aggregation arrays for user queries). Standard parallel collectors trigger latency-killing Stop-The-World (STW) pauses. Use the <strong>Garbage-First (G1) Garbage Collector</strong> configured to prevent full heap fragmentation and manage humongous object allocations.</p>
+<h3>3.1 Pinot Server JVM Configuration (JDK 17 / JDK 21)</h3>
+<p>Place these environment options in <code>/etc/default/pinot-server</code> or within your Docker container entrypoint:</p>
+<pre><code class="language-bash">export JAVA_HOME=&quot;/usr/lib/jvm/java-17-openjdk-amd64&quot;
+export PINOT_SERVER_OPTS=&quot; \
+  -server \
+  -Xms32g \
+  -Xmx32g \
+  -XX:MaxDirectMemorySize=80g \
+  -XX:+UseG1GC \
+  -XX:G1HeapRegionSize=32m \
+  -XX:MaxGCPauseMillis=50 \
+  -XX:InitiatingHeapOccupancyPercent=45 \
+  -XX:G1ReservePercent=15 \
+  -XX:G1PeriodicGCInterval=0 \
+  -XX:G1MixedGCCountTarget=8 \
+  -XX:G1OldCSetRegionThresholdPercent=10 \
+  -XX:SurvivorRatio=8 \
+  -XX:MaxTenuringThreshold=15 \
+  -XX:ParallelGCThreads=32 \
+  -XX:ConcGCThreads=8 \
+  -XX:+ParallelRefProcEnabled \
+  -XX:+AlwaysPreTouch \
+  -XX:+UseNUMA \
+  -Dpinot.server.instance.realtime.alloc.offheap=true \
+  -XX:+UnlockDiagnosticVMOptions \
+  -XX:GuaranteedSafepointInterval=0 \
+  -XX:+HeapDumpOnOutOfMemoryError \
+  -XX:HeapDumpPath=/var/log/pinot/pinot_server_oom.hprof \
+  -Xlog:gc*,gc+phases=debug,gc+safepoint=info:file=/var/log/pinot/pinot_gc.log:time,uptime,pid:filecount=10,filesize=100M&quot;
+</code></pre>
+<h3>3.2 Pinot Broker JVM Configuration (JDK 17 / JDK 21)</h3>
+<p>Brokers manage high-concurrency request/response buffers and do not host segment columnar files. Configure for rapid collection of short-lived query result objects:</p>
+<pre><code class="language-bash">export JAVA_HOME=&quot;/usr/lib/jvm/java-17-openjdk-amd64&quot;
+export PINOT_BROKER_OPTS=&quot; \
+  -server \
+  -Xms32g \
+  -Xmx32g \
+  -XX:MaxDirectMemorySize=24g \
+  -XX:+UseG1GC \
+  -XX:G1HeapRegionSize=16m \
+  -XX:MaxGCPauseMillis=30 \
+  -XX:InitiatingHeapOccupancyPercent=40 \
+  -XX:G1ReservePercent=20 \
+  -XX:ParallelGCThreads=16 \
+  -XX:ConcGCThreads=4 \
+  -XX:+ParallelRefProcEnabled \
+  -XX:+AlwaysPreTouch \
+  -XX:+UseNUMA \
+  -XX:+HeapDumpOnOutOfMemoryError \
+  -XX:HeapDumpPath=/var/log/pinot/pinot_broker_oom.hprof \
+  -Xlog:gc*,gc+phases=debug:file=/var/log/pinot/pinot_broker_gc.log:time,uptime,pid:filecount=5,filesize=100M&quot;
+</code></pre>
+<h3>3.3 Flag Explanations &amp; Operational Rationale</h3>
+<ul>
+<li><code>-XX:G1HeapRegionSize=32m</code>: Increases region size to the maximum allowed. This stops incoming streaming record batches ($2\text{ to }10\text{ MB}$) from being tagged as "Humongous Objects," which are allocated directly into the old generation, bypass eden spaces, and trigger premature concurrent marking cycles.</li>
+<li><code>-XX:MaxGCPauseMillis=50</code>: Informs the G1GC heuristic engine to size young generation dynamically to target less than $50\text{ ms}$ pause duration.</li>
+<li><code>-XX:InitiatingHeapOccupancyPercent=45</code>: Lowers the threshold (default is $45$, often drifting higher in newer JVMs) to trigger background GC cycles earlier, preventing Old Generation exhaust under bursty query volume.</li>
+<li><code>-XX:G1ReservePercent=15</code>: Raises false-floor buffer from $10\%$ to $15\%$ to absorb unexpected spikes during large segment merges without falling back to a Stop-The-World Full GC.</li>
+<li><code>-XX:+AlwaysPreTouch</code>: Zeroes all allocated memory pages during process startup. Prevents page fault overhead during runtime execution under peak load.</li>
+</ul>
+<hr />
+<h2>4. Segment Balancing &amp; Storage Health Audit SQL/API Swipes</h2>
+<h3>4.1 Production Cluster Health Validation Script</h3>
+<p>Run this executable shell script on the management bastion host to identify unbalanced nodes, offline partitions, and mismatched Helix IdealStates.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+PINOT_CONTROLLER_URL=&quot;http://pinot-controller.internal.net:9000&quot;
+TABLE_NAME=&quot;user_click_events_REALTIME&quot;
+
+echo &quot;=== [1] AUDITING TABLE STATE &amp; SEGMENT BALANCE ===&quot;
+curl -s -X GET &quot;${PINOT_CONTROLLER_URL}/tables/${TABLE_NAME}/idealstate&quot; \
+  | jq -r '.records[] | to_entries[] | &quot;\(.key) -&gt; Instances: \(.value | keys | join(&quot;,&quot;))&quot;' \
+  | head -n 20
+
+echo &quot;=== [2] CHECKING SEGMENT STATUS DISCREPANCIES (EXTERNALVIEW vs IDEALSTATE) ===&quot;
+OFFLINE_SEGMENTS=$(curl -s -X GET &quot;${PINOT_CONTROLLER_URL}/tables/${TABLE_NAME}/leadertoken&quot; || true)
+
+curl -s -X GET &quot;${PINOT_CONTROLLER_URL}/debug/tables/${TABLE_NAME}&quot; | jq '{
+  tableName: .tableName,
+  segmentCount: .segmentNumbers,
+  unassignedSegments: [.segmentDebugInfos[] | select(.segmentState == &quot;OFFLINE&quot; or .segmentState == &quot;ERROR&quot;) | {segmentName, segmentState}]
+}'
+
+echo &quot;=== [3] CALCULATION OF SEGMENT DISTRIBUTION ACROSS SERVERS ===&quot;
+curl -s -X GET &quot;${PINOT_CONTROLLER_URL}/tables/${TABLE_NAME}/externalview&quot; \
+  | jq -r '.records[] | to_entries[] | .value | to_entries[] | .key' \
+  | sort \
+  | uniq -c \
+  | awk '{printf &quot;Server: %-35s Segments: %d\n&quot;, $2, $1}'
+
+echo &quot;=== [4] IDENTIFYING CONSUMPTION EXCEPTIONS ACROSS PARTITIONS ===&quot;
+curl -s -X GET &quot;${PINOT_CONTROLLER_URL}/tables/${TABLE_NAME}/pauseStatus&quot; | jq .
+</code></pre>
+<hr />
+<h3>4.2 Segment Rebalance Trigger &amp; Status Verification</h3>
+<p>When node imbalances occur after adding new Pinot Servers, invoke the Table Rebalance API:</p>
+<pre><code class="language-bash"># Execute a dry-run rebalance first to calculate segment movement topology
+curl -s -X POST &quot;${PINOT_CONTROLLER_URL}/tables/user_click_events_REALTIME/rebalance?dryRun=true&amp;reassignInstances=true&amp;includeConsuming=false&amp;downtime=false&quot; \
+  -H &quot;accept: application/json&quot; | jq '{
+    status: .status,
+    totalSegmentsToBeMoved: .totalSegmentsToBeMoved,
+    instanceAssignment: .instanceAssignment
+  }'
+
+# Trigger the non-blocking execution rebalance across the cluster
+curl -s -X POST &quot;${PINOT_CONTROLLER_URL}/tables/user_click_events_REALTIME/rebalance?dryRun=false&amp;reassignInstances=true&amp;includeConsuming=false&amp;downtime=false&quot; \
+  -H &quot;accept: application/json&quot; | jq .
+</code></pre>
+<hr />
+<h3>4.3 Pinot SQL Segment Audit Queries</h3>
+<p>Run via the Pinot Broker query console (<code>http://pinot-broker.internal.net:8099/query</code>) or curl:</p>
+<pre><code class="language-sql">-- 1. Identify segments containing out-of-order timestamps or skewed row distributions
+SELECT 
+    $segmentName,
+    count(*) AS total_rows,
+    min(event_timestamp) AS min_ts,
+    max(event_timestamp) AS max_ts,
+    (max(event_timestamp) - min(event_timestamp)) / 1000 / 60 AS window_duration_minutes
+FROM user_click_events_REALTIME
+GROUP BY $segmentName
+ORDER BY total_rows ASC
+LIMIT 50;
+
+-- 2. Audit primary key deduplication efficiency (for Upsert tables)
+SELECT 
+    $segmentName,
+    count(*) as total_records,
+    distinctcount(user_uuid) as unique_users,
+    (count(*) - distinctcount(user_uuid)) as overwritten_rows
+FROM customer_profiles_REALTIME
+GROUP BY $segmentName
+ORDER BY overwritten_rows DESC
+LIMIT 20;
+</code></pre>
+<hr />
+<h2>5. Real-Time Consumption Lag Monitoring &amp; Alert Playbooks</h2>
+<h3>5.1 Prometheus Real-Time Alerting Rules (<code>pinot_alerts.yml</code>)</h3>
+<p>Save the following rule definitions directly into your Prometheus / Alertmanager configuration:</p>
+<pre><code class="language-yaml">groups:
+  - name: pinot_production_alerts
+    rules:
+      - alert: PinotRealtimeConsumptionLagCritical
+        expr: pinot_server_realtime_offsetLag{table=~&quot;.*_REALTIME&quot;} &gt; 500000
+        for: 5m
+        labels:
+          severity: critical
+          tier: storage-realtime
+        annotations:
+          summary: &quot;Pinot Real-time Table Consumer Lagging Severely&quot;
+          description: &quot;Server {{ $labels.instance }} table {{ $labels.table }} partition {{ $labels.partition }} consumption lag has exceeded 500k messages for &gt; 5m. Current value: {{ $value }}.&quot;
+
+      - alert: PinotSegmentBuildingFailed
+        expr: rate(pinot_server_segmentBuildExceptions_Total[5m]) &gt; 0
+        for: 2m
+        labels:
+          severity: critical
+          tier: storage-realtime
+        annotations:
+          summary: &quot;Pinot Segment Committal / Build Exception&quot;
+          description: &quot;Server {{ $labels.instance }} is failing to convert in-memory consuming segments to immutable segments on disk for table {{ $labels.table }}.&quot;
+
+      - alert: PinotBrokerQueryLatencyP99High
+        expr: histogram_quantile(0.99, sum(rate(pinot_broker_queryLatencyMs_bucket[5m])) by (le, table)) &gt; 1500
+        for: 3m
+        labels:
+          severity: warning
+          tier: broker
+        annotations:
+          summary: &quot;Pinot Broker P99 Query Latency Exceeds SLA&quot;
+          description: &quot;Table {{ $labels.table }} P99 query latency is currently {{ $value }} ms (Threshold: 1500ms).&quot;
+
+      - alert: PinotControllerLeaderMissing
+        expr: sum(pinot_controller_isLeader) &lt; 1
+        for: 1m
+        labels:
+          severity: page
+          tier: controller
+        annotations:
+          summary: &quot;Pinot Cluster has no active Controller Leader&quot;
+          description: &quot;Helix active controller master is missing. Cluster state transitions, segment validations, and ingestion commits are halted.&quot;
+
+      - alert: PinotServerDirectMemoryThrashing
+        expr: jvm_buffer_total_capacity_bytes{pool=&quot;direct&quot;} / jvm_buffer_memory_used_bytes{pool=&quot;direct&quot;} &lt; 1.15
+        for: 5m
+        labels:
+          severity: warning
+          tier: storage-realtime
+        annotations:
+          summary: &quot;Pinot Server Approaching MaxDirectMemory Allocation&quot;
+          description: &quot;Instance {{ $labels.instance }} is within 15% of crashing due to Direct Memory exhaustion.&quot;
+</code></pre>
+<hr />
+<h3>5.2 Real-Time Consumption Lag Incident Playbook</h3>
+<h4>Triage Flowchart</h4>
+<pre><code>[Consumption Lag Alert Triggered]
+                │
+                ▼
+  Are other partitions lagging?
+     ├── NO  ──► [Examine Partition Imbalance / Single Slow Consumer / Host Hardware]
+     └── YES ──► Check Streaming Broker (Kafka/Kinesis)
+                     │
+         Kafka Ingestion Healthy?
+             ├── NO  ──► Check Upstream Network/Broker Congestion
+             └── YES ──► Check Pinot Server Host Metrics
+                             │
+            CPU / GC Thrashing?
+                 ├── YES ──► Increase CPU / Mitigate G1GC Long Pauses
+                 └── NO  ──► Check Segment Commit Blockades
+</code></pre>
+<h4>Step-by-Step Production Resolution</h4>
+<h5>Step 1: Isolate the Fault Domain</h5>
+<p>Query Prometheus or Controller endpoints to determine if all partitions or a single partition is lagging:</p>
+<pre><code class="language-bash">curl -s -X GET &quot;http://pinot-controller.internal.net:9000/tables/user_click_events_REALTIME/consumingSegmentsInfo&quot; | jq '{
+  segmentName: ._segmentName,
+  consumerState: ._consumerState,
+  lastConsumedTimestamp: ._lastConsumedTimestamp,
+  partitionOffsetMap: ._partitionToOffsetMap
+}'
+</code></pre>
+<h5>Step 2: Handle <code>SegmentBuildExceptions</code> (Disk Full or Bad Schema)</h5>
+<p>If the server's local NVMe disk is above $90\%$ utilization, the segment committer fails when attempting to create dictionary and column indices:
+1. Inspect the local server log:
+   <code>bash
+   grep -Ei "(Exception|Error|Failed to build segment)" /var/log/pinot/pinot-server.log | tail -n 20</code>
+2. If disk is full, immediately expand volume or temporarily trigger segment retention purge:
+   <code>bash
+   curl -X POST "http://pinot-controller.internal.net:9000/tables/user_click_events_REALTIME/purgeSegments"</code></p>
+<h5>Step 3: Clear Frozen/Deadlocked Consuming Segment</h5>
+<p>If a partition consumer enters an unrecoverable state due to corrupted Kafka payload schemas or an unreachable offset:
+1. Identify the stuck consuming segment:
+   ```bash
+   curl -s "http://pinot-controller.internal.net:9000/tables/user_click_events_REALTIME/consumingSegmentsInfo" \
+     | jq -r '.[] | select(._consumerState == "ERROR</p>
+</body>
+</html>

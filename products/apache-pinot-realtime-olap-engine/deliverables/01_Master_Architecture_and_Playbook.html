@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Pinot Real-Time OLAP Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Pinot Cluster Architecture &amp; Real-Time Ingestion Foundations</h1>
+<h2>1. Component Architecture &amp; Physical Topology</h2>
+<p>Apache Pinot is a distributed, columnar real-time OLAP datastore designed to execute low-latency (sub-100ms), high-throughput (100,000+ QPS) analytical queries directly against streaming event data and historical batch records. Pinot separates computing and metadata state by leveraging Apache Helix layered over Apache ZooKeeper.</p>
+<pre><code>                                  +-------------------+
+                                  |    Client / BI    |
+                                  +---------+---------+
+                                            |
+                                      HTTPS / PQL/SQL
+                                            v
+                                  +-------------------+
+                                  |   Pinot Broker    |
+                                  |  (Scatter-Gather) |
+                                  +---+-----------+---+
+                                      |           |
+            +-------------------------+           +-------------------------+
+            | Federated Routing                                             | Federated Routing
+            v                                                               v
++-----------------------+                                       +-----------------------+
+|  Pinot Server (RT)    |                                       | Pinot Server (Offline)|
+|  - Consuming Segments |                                       | - Immutable Segments  |
+|  - Committed Segments |                                       | - Segment Pruning     |
+|  - Local SSD Storage  |                                       | - Local SSD Storage   |
++-----------^-----------+                                       +-----------^-----------+
+            |                                                               |
+    Direct Stream Read                                            Direct Pull from Deep Store
+            |                                                               |
++-----------+-----------+       +-------------------+       +---------------+---------------+
+|     Apache Kafka      |       |  Pinot Controller |       |    Cloud Object Store (S3)    |
+| (Low-Level Partitions)|       | (Helix Controller)|       |   (Long-Term Immutable Deep   |
++-----------------------+       +---------+---------+       |            Store)             |
+                                          |                 +---------------+---------------+
+                                          v                                 ^
+                                +-------------------+                       |
+                                |  Apache ZooKeeper |                       |
+                                | (State &amp; Metadata)|                       |
+                                +-------------------+                       |
+                                          ^                                 |
+                                          |                                 |
+                                +---------+---------+                       |
+                                |   Pinot Minion    |                       |
+                                | (Compaction/Merge)+-----------------------+
+                                +-------------------+
+</code></pre>
+<h3>Component Roles &amp; Responsibilities</h3>
+<ol>
+<li><strong>Pinot Controller</strong>:</li>
+<li>Runs the Apache Helix Controller and embedded ZooKeeper client.</li>
+<li>Manages cluster state, cluster expansion, partition balance, and schema/table life cycles.</li>
+<li>Coordinates the <strong>Real-Time Segment Completion Protocol</strong> when a consuming segment reaches threshold limits (row count, duration, size).</li>
+<li>
+<p>Operates as an Active-Standby model using ZooKeeper leader election. Multiple Controllers can be deployed for High Availability (HA); only the Helix leader drives cluster state mutations.</p>
+</li>
+<li>
+<p><strong>Pinot Broker</strong>:</p>
+</li>
+<li>Accepts incoming SQL queries from applications via HTTP/JDBC.</li>
+<li>Collects table metadata and instance states from ZooKeeper via Helix watchers.</li>
+<li>Computes query execution plans: performs partition pruning, identifies segment locations across Pinot Servers, executes the scatter-gather operation, merges partial column results from servers, and returns tabular formats to the caller.</li>
+<li>
+<p>Operates completely stateless. Can be scaled horizontally behind a Layer 4 or Layer 7 Load Balancer.</p>
+</li>
+<li>
+<p><strong>Pinot Server</strong>:</p>
+</li>
+<li><strong>Real-Time Servers</strong>: Ingest live streaming feeds from message buses (Apache Kafka, Apache Pulsar). Hold <em>Consuming Segments</em> in volatile RAM (<code>RealtimeSegmentDataManager</code>), periodically commit them to disk as <em>Committed Segments</em> (immutable columnar format with dictionary encoding and forward/inverted indexes), and notify the Controller.</li>
+<li><strong>Offline Servers</strong>: Host immutable, batch-processed segments typically loaded through MapReduce, Spark, or the Minion ingestion/compaction engine.</li>
+<li>
+<p>Execute low-level vector scanning, dictionary scanning, projection, and aggregation over segment data files stored on local NVMe storage.</p>
+</li>
+<li>
+<p><strong>Pinot Minion</strong>:</p>
+</li>
+<li>Optional, horizontally scalable background worker nodes for asynchronous operational maintenance.</li>
+<li>
+<p>Executes tasks dispatched by the Controller: <code>MergeRollupTask</code> (merging many small segments into larger daily blocks), <code>RealtimeToOfflineSegmentsTask</code> (moving real-time windows to batch tiers), and <code>PurgeTask</code> (GDPR/compliance record elimination).</p>
+</li>
+<li>
+<p><strong>Apache ZooKeeper</strong>:</p>
+</li>
+<li>Source of truth for cluster configuration, instance registries, table definitions, schemas, physical segment allocations, and distributed locks.</li>
+<li>Direct dependency of Apache Helix; cluster metadata lives under the cluster-specific znode root (e.g., <code>/PinotCluster</code>).</li>
+</ol>
+<hr />
+<h3>Hardware, Resource, and JVM Sizing Matrix</h3>
+<p>Production deployment baseline designed to handle 50,000 ingest events/sec per real-time partition, 25,000 aggregate query QPS, and 50ms p95 latency.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Component</th>
+<th style="text-align: left;">Target Instances</th>
+<th style="text-align: left;">CPU Allocation</th>
+<th style="text-align: left;">Memory (RAM)</th>
+<th style="text-align: left;">Storage Specification</th>
+<th style="text-align: left;">JVM Garbage Collection Profile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Controller</strong></td>
+<td style="text-align: left;">3 (HA Active/Standby)</td>
+<td style="text-align: left;">8 vCPU</td>
+<td style="text-align: left;">32 GB</td>
+<td style="text-align: left;">250 GB Local NVMe</td>
+<td style="text-align: left;"><code>-Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=20</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Broker</strong></td>
+<td style="text-align: left;">6+ (Load Balanced)</td>
+<td style="text-align: left;">16 vCPU</td>
+<td style="text-align: left;">64 GB</td>
+<td style="text-align: left;">100 GB Local NVMe (Logs/Temp)</td>
+<td style="text-align: left;"><code>-Xms32g -Xmx32g -XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=45</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Server (Real-Time)</strong></td>
+<td style="text-align: left;">12+ (Tenant-isolated)</td>
+<td style="text-align: left;">32 vCPU</td>
+<td style="text-align: left;">128 GB to 256 GB</td>
+<td style="text-align: left;">2 TB to 4 TB PCIe Gen4 NVMe</td>
+<td style="text-align: left;"><code>-Xms64g -Xmx64g -XX:MaxDirectMemorySize=64g -XX:+UseG1GC</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Server (Offline)</strong></td>
+<td style="text-align: left;">8+ (Tenant-isolated)</td>
+<td style="text-align: left;">32 vCPU</td>
+<td style="text-align: left;">128 GB</td>
+<td style="text-align: left;">4 TB to 8 TB PCIe Gen4 NVMe</td>
+<td style="text-align: left;"><code>-Xms64g -Xmx64g -XX:MaxDirectMemorySize=64g -XX:+UseG1GC</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Minion</strong></td>
+<td style="text-align: left;">4+ (Task Dependent)</td>
+<td style="text-align: left;">16 vCPU</td>
+<td style="text-align: left;">32 GB</td>
+<td style="text-align: left;">1 TB Local Scratch SSD</td>
+<td style="text-align: left;"><code>-Xms16g -Xmx16g -XX:+UseG1GC</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>ZooKeeper</strong></td>
+<td style="text-align: left;">3 or 5 (Ensemble)</td>
+<td style="text-align: left;">4 vCPU</td>
+<td style="text-align: left;">16 GB</td>
+<td style="text-align: left;">500 GB Dedicated Low-Latency SSD</td>
+<td style="text-align: left;"><code>-Xms8g -Xmx8g -XX:+UseG1GC</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. ZooKeeper &amp; Apache Helix Coordination Mechanics</h2>
+<p>Pinot decouples the direct management of routing from its processing code by embedding <strong>Apache Helix</strong>. Helix models the cluster as a state machine where nodes are participants, resources are tables, and partitions map to segments.</p>
+<pre><code>Helix State Transitions:
+
+Consuming Segment (Low-Level Consumer):
+[OFFLINE]  ---&gt; (Helix instructs Server) ---&gt; [CONSUMING]
+                                                    |
+                                      (Commit Threshold Met)
+                                                    v
+[ONLINE]   &lt;--- (Controller validates)  &lt;--- [COMMITTING]
+
+Offline Segment:
+[OFFLINE]  ---&gt; (Segment Downloaded/MMap) ---&gt; [ONLINE]
+</code></pre>
+<h3>Helix State Models</h3>
+<ol>
+<li><strong><code>SegmentOnlineOfflineStateModel</code></strong>:</li>
+<li>Used predominantly for Offline tables and committed segments of Real-Time tables.</li>
+<li><strong>OFFLINE $\to$ ONLINE</strong>: Triggered when a segment is assigned to a Server. The Server downloads the segment archive from Deep Store (e.g., S3), unpacks it onto local disk, memory-maps (<code>mmap</code>) the columnar index files into process memory, and flags the partition as <code>ONLINE</code>.</li>
+<li><strong>ONLINE $\to$ OFFLINE</strong>: Drops segment pointers from memory maps, closes file handles, and releases local storage blocks.</li>
+<li>
+<p><strong>DROPPED</strong>: Completely purges physical index files from the server's local directory.</p>
+</li>
+<li>
+<p><strong><code>ConsumingStateModel</code></strong>:</p>
+</li>
+<li>Specialization designed for Low-Level Consumer (LLC) real-time streaming segments.</li>
+<li><strong>OFFLINE $\to$ CONSUMING</strong>: Server constructs an in-memory mutable index structure (<code>MutableSegmentImpl</code>), initiates a socket connection directly to the assigned Kafka partition, creates a consumer tracking specific starting offsets, and begins writing incoming event payloads to a dynamic volatile forward index.</li>
+<li><strong>CONSUMING $\to$ ONLINE</strong>: When ingestion thresholds hit limits, the server builds columnar indexes, writes the segment to disk, commits offsets, uploads the final immutable segment archive to the Controller/Deep Store, and shifts internal tracking to memory-mapped read paths.</li>
+</ol>
+<h3>ZooKeeper Znode Topology</h3>
+<p>Under the base cluster path (<code>/pinot-cluster</code>), the following tree layout governs state synchronization:</p>
+<pre><code>/pinot-cluster
+  ├── CONFIGS
+  │   ├── CLUSTER
+  │   ├── TABLE
+  │   │   ├── orders_REALTIME
+  │   │   └── orders_OFFLINE
+  │   └── INSTANCE
+  ├── INSTANCES
+  │   ├── Server_10.0.1.20_8098
+  │   │   ├── CURRENTSTATES
+  │   │   ├── ERRORS
+  │   │   ├── MESSAGES
+  │   │   └── STATUS
+  │   └── Broker_10.0.1.10_8099
+  ├── PROPERTYSTORE
+  │   ├── SCHEMAS
+  │   │   └── orders
+  │   └── SEGMENTS
+  │       ├── orders_REALTIME
+  │       │   ├── orders__0__0__20260330T1000Z
+  │       │   └── orders__1__0__20260330T1000Z
+  │       └── orders_OFFLINE
+  └── CONTROLLER
+      └── LEADER
+</code></pre>
+<h3>Failure Modes &amp; Fault Recovery Sequences</h3>
+<h4>Real-Time Server Failure During Consumption</h4>
+<ul>
+<li><strong>Detection</strong>: Pinot Server terminates or its ZooKeeper ephemeral session expires (<code>tickTime=2000</code>, <code>syncLimit=5</code>, default timeout 10,000ms).</li>
+<li><strong>Isolation</strong>: Helix Controller detects znode deletion under <code>/pinot-cluster/INSTANCES/Server_X_8098/STATUS</code>.</li>
+<li><strong>State Redistribution</strong>: Helix identifies the lost consuming segments that were assigned to the failed server. If replication factor $R &gt; 1$, sibling replicas continue consumption unobstructed. The Broker updates its routing table by pruning the failed server instance, routing in-flight queries exclusively to the operational replica.</li>
+<li><strong>Auto-healing</strong>: If the down server does not recover within the evacuation timeout window, Helix re-assigns the unassigned replica partition to a healthy server within the same real-time tenant pool. The new server identifies the last committed offset from ZooKeeper property stores and resumes consumer streaming from that offset.</li>
+</ul>
+<h4>Split-Brain Prevention</h4>
+<p>Pinot avoids partition desynchronization by strictly isolating cluster coordination to Apache Helix:
+* Only the active Helix Leader (tracked at <code>/pinot-cluster/CONTROLLER/LEADER</code>) processes segment completion.
+* If a Controller loses ZooKeeper connectivity, its ephemeral node vanishes. It abdicates write privileges immediately, closing administrative HTTP ports to segment commit requests.
+* A standby Pinot Controller claims <code>/pinot-cluster/CONTROLLER/LEADER</code> via an atomic ZooKeeper transaction, scans the property store, and assumes processing of the Segment Completion Protocol without data loss.</p>
+<hr />
+<h2>3. Real-Time vs. Offline Hybrid Table Topologies</h2>
+<p>To balance continuous real-time data consumption with cost-effective historical retention, Pinot leverages <strong>Hybrid Tables</strong>. A logical table (e.g., <code>orders</code>) is split internally into two distinct physical entities: <code>orders_REALTIME</code> and <code>orders_OFFLINE</code>.</p>
+<pre><code>Logical Query: SELECT SUM(order_total) FROM orders WHERE timestamp &gt; (NOW - 30 DAYS)
+                                       |
+                                       v
+                              Pinot Query Broker
+                                       |
+                 +---------------------+---------------------+
+                 | Time Boundary Service Calculation        |
+                 v                                           v
+    Query: timestamp &gt; TimeBoundary            Query: timestamp &lt;= TimeBoundary
+                 |                                           |
+                 v                                           v
+         orders_REALTIME                             orders_OFFLINE
+     [Active Kafka Ingest]                       [Immutable S3 Segments]
+</code></pre>
+<h3>Broker Time Boundary Service Mechanics</h3>
+<p>When a client queries the logical table <code>orders</code>, the Pinot Broker executes dynamic query split routing using the internal <code>TimeBoundaryService</code>:
+1. The Broker reads metadata to determine the offline segment with the latest timestamp: the <strong>Time Boundary</strong> (e.g., <code>T_boundary = 2026-03-30 08:00:00.000</code>).
+2. The Broker clones the query and alters predicates under the hood:
+   * <strong>Real-time Query Fragment</strong>: <code>SELECT SUM(order_total) FROM orders_REALTIME WHERE timestamp &gt; '2026-03-30 08:00:00.000'</code>
+   * <strong>Offline Query Fragment</strong>: <code>SELECT SUM(order_total) FROM orders_OFFLINE WHERE timestamp &lt;= '2026-03-30 08:00:00.000'</code>
+3. The fragments dispatch concurrently to their respective server sets.
+4. The Broker aggregates the partial sums and returns a single, unified, deduplicated dataset to the client. This pipeline guarantees zero double-counting across the boundary without requiring expensive distributed locking.</p>
+<h3>Storage Architecture &amp; Tiering</h3>
+<p>Pinot enforces a tiered storage paradigm:
+* <strong>Real-Time Tier (Local Storage)</strong>: Current segments (0 to 7 days) reside directly on local Server NVMe drives to sustain sub-second aggregations.
+* <strong>Cold/Deep Storage Tier</strong>: Segments older than 7 days can be moved to cheaper storage classes (e.g., local multi-terabyte HDD pools or direct-access Cloud Storage like Amazon S3 or Google Cloud Storage) by updating the <code>tierConfigs</code> array within the offline table configuration.</p>
+<pre><code>Real-Time Stream -&gt; Local NVMe (Real-Time Server)
+                          |
+                   (Rollup/Merge via Minion)
+                          v
+                    Deep Store (S3 Archive)
+                          |
+             (Tiering Rule: Age &gt; 90 Days)
+                          v
+            Offline Cold Servers (Low-Cost Disk)
+</code></pre>
+<hr />
+<h2>4. End-to-End Real-Time Ingestion from Apache Kafka</h2>
+<p>Pinot uses a <strong>Low-Level Consumer (LLC)</strong> design. Each partition of an Apache Kafka topic maps directly to a discrete consuming segment assigned to a specific Pinot Real-Time Server replica. High-Level Consumer (HLC) is fully deprecated because it prevents fine-grained partition offset control, causes non-deterministic segment sizing, and cannot prevent duplicate data on server crashes.</p>
+<h3>Segment Completion Protocol Sequence</h3>
+<p>When a segment hits threshold limits defined by <code>realtime.segment.flush.threshold.rows</code> or <code>realtime.segment.flush.threshold.time</code>:
+1. <strong>Hold &amp; Freeze</strong>: The Server stops pulling from the Kafka partition. It freezes the volatile memory buffer.
+2. <strong>Commit Request</strong>: The Server sends a <code>segmentCommitStart</code> HTTP request to the Lead Controller, passing its current consumed Kafka offset.
+3. <strong>Leader Selection</strong>: If replicas have divergent offsets, the Controller picks the replica with the highest offset that can build the segment, promoting it to the <em>committer</em>.
+4. <strong>Build &amp; Upload</strong>: The committer packages the immutable columnar segment file, writes it locally, and uploads it via an HTTP POST multipart payload to the Controller.
+5. <strong>Deep Store Commit</strong>: The Controller transfers the segment to permanent storage (S3/GCS) and registers segment state as <code>ONLINE</code> inside ZooKeeper.
+6. <strong>Peer Sync</strong>: Secondary replicas pull the identical finished segment from the Controller/Deep Store or build their own version to match the exact byte offset, shifting local states to <code>ONLINE</code>.</p>
+<pre><code>Server 1 (Replica A)            Pinot Controller (Helix)          Server 2 (Replica B)
+       |                                   |                                |
+       |-- 1. segmentCommit(Offset 5000) -&gt;|                                |
+       |                                   |&lt;- 1. segmentCommit(Offset 5000)|
+       |&lt;-- 2. Winner: You are committer --|                                |
+       |                                   |-- 2. Wait for committer ------&gt;|
+       |-- 3. POST /upload Segment Archive&gt;|                                |
+       |    (Controller saves to S3)       |                                |
+       |&lt;-- 4. Commit Success -------------|                                |
+       |                                   |-- 4. Download and catch up ---&gt;|
+</code></pre>
+<h3>Production Data Pipeline Setup</h3>
+<p>The following sections define a complete, end-to-end configuration for an ecommerce event stream, ready for immediate cluster deployment.</p>
+<h4>Step 1: Kafka Cluster Setup &amp; Seed Generation</h4>
+<p>Execute the following shell commands against your Kafka deployment to provision the <code>order-events</code> topic:</p>
+<pre><code class="language-bash"># Create dedicated high-throughput topic with 4 partitions and 3-way replication
+kafka-topics.sh --bootstrap-server kafka:9092 \
+  --create \
+  --topic order-events \
+  --partitions 4 \
+  --replication-factor 3 \
+  --config retention.ms=604800000 \
+  --config segment.bytes=1073741824
+
+# Verify topic partition distribution
+kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic order-events
+</code></pre>
+<h4>Step 2: Pinot Schema Configuration</h4>
+<p>Save this content locally as <code>orders_schema.json</code>. It maps data types, handles JSON payload storage, explicitly designates ingest timestamps, and uses standard epoch-millisecond configurations.</p>
+<pre><code class="language-json">{
+  &quot;schemaName&quot;: &quot;orders&quot;,
+  &quot;dimensionFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;payment_status&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;payment_method&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;merchant_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;device_fingerprint&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;client_metadata_json&quot;,
+      &quot;dataType&quot;: &quot;JSON&quot;
+    }
+  ],
+  &quot;metricFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_amount&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;tax_amount&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;discount_amount&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;item_count&quot;,
+      &quot;dataType&quot;: &quot;INT&quot;
+    }
+  ],
+  &quot;dateTimeFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_timestamp&quot;,
+      &quot;dataType&quot;: &quot;TIMESTAMP&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    }
+  ]
+}
+</code></pre>
+<h4>Step 3: Pinot Real-Time Table Configuration</h4>
+<p>Save this file locally as <code>orders_realtime_table_config.json</code>. It connects directly to Kafka, provisions inverted, Bloom filter, and Range indexes, and establishes precise segment flush thresholds.</p>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;orders&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;order_timestamp&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;30&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;segmentAssignmentStrategy&quot;: &quot;BalanceNumSegmentAssignmentStrategy&quot;,
+    &quot;schemaName&quot;: &quot;orders&quot;,
+    &quot;replication&quot;: &quot;2&quot;,
+    &quot;replicasPerPartition&quot;: &quot;2&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;DefaultTenant&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;invertedIndexColumns&quot;: [
+      &quot;customer_id&quot;,
+      &quot;merchant_id&quot;,
+      &quot;payment_status&quot;,
+      &quot;payment_method&quot;
+    ],
+    &quot;bloomFilterColumns&quot;: [
+      &quot;order_id&quot;
+    ],
+    &quot;rangeIndexColumns&quot;: [
+      &quot;order_amount&quot;,
+      &quot;order_timestamp&quot;
+    ],
+    &quot;jsonIndexColumns&quot;: [
+      &quot;client_metadata_json&quot;
+    ],
+    &quot;noDictionaryColumns&quot;: [
+      &quot;tax_amount&quot;,
+      &quot;discount_amount&quot;
+    ],
+    &quot;nullHandlingEnabled&quot;: false,
+    &quot;streamConfigs&quot;: {
+      &quot;streamType&quot;: &quot;kafka&quot;,
+      &quot;stream.kafka.topic.name&quot;: &quot;order-events&quot;,
+      &quot;stream.kafka.broker.list&quot;: &quot;kafka:9092&quot;,
+      &quot;stream.kafka.consumer.type&quot;: &quot;lowLevel&quot;,
+      &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;smallest&quot;,
+      &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+      &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka.KafkaJSONMessageDecoder&quot;,
+      &quot;realtime.segment.flush.threshold.rows&quot;: &quot;500000&quot;,
+      &quot;realtime.segment.flush.threshold.time&quot;: &quot;6h&quot;,
+      &quot;realtime.segment.flush.threshold.segment.size&quot;: &quot;500M&quot;
+    }
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<hr />
+<h2>5. Production Deployment Playbook &amp; Verification Runbook</h2>
+<h3>Infrastructure Orchestration (Docker Compose Deployment)</h3>
+<p>Deploy this standard stack (<code>docker-compose.yml</code>) containing Zookeeper, Kafka, Pinot Controller, Broker, and Server components with production-like internal network endpoints.</p>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  zookeeper:
+    image: zookeeper:3.9.1
+    container_name: pinot-zookeeper
+    ports:
+      - &quot;2181:2181&quot;
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_PORT: 2181
+      ZOO_SERVERS: server.1=zookeeper:2888:3888;2181
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: pinot-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - &quot;9092:9092&quot;
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+
+  pinot-controller:
+    image: apachepinot/pinot:1.1.0
+    container_name: pinot-controller
+    command: &quot;StartController -config /opt/pinot/conf/controller.conf&quot;
+    restart: unless-stopped
+    ports:
+      - &quot;9000:9000&quot;
+    environment:
+      JAVA_OPTS: &quot;-Dplugins.dir=/opt/pinot/plugins -Xms2g -Xmx2g -XX:+UseG1GC&quot;
+    entrypoint:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/pinot/conf /tmp/pinot-controller-data
+        cat &lt;&lt;EOF &gt; /opt/pinot/conf/controller.conf
+        controller.helix.cluster.name=PinotCluster
+        controller.port=9000
+        controller.data.dir=/tmp/pinot-controller-data
+        controller.zk.str=zookeeper:2181
+        EOF
+        /opt/pinot/bin/pinot-admin.sh StartController -configFileName /opt/pinot/conf/controller.conf
+    depends_on:
+      - zookeeper
+
+  pinot-broker:
+    image: apachepinot/pinot:1.1.0
+    container_name: pinot-broker
+    restart: unless-stopped
+    ports:
+      - &quot;8099:8099&quot;
+    environment:
+      JAVA_OPTS: &quot;-Dplugins.dir=/opt/pinot/plugins -Xms2g -Xmx2g -XX:+UseG1GC&quot;
+    entrypoint:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/pinot/conf
+        cat &lt;&lt;EOF &gt; /opt/pinot/conf/broker.conf
+        pinot.broker.helix.cluster.name=PinotCluster
+        pinot.broker.routing.table.builder.factory.default=random
+        EOF
+        /opt/pinot/bin/pinot-admin.sh StartBroker -zkAddress zookeeper:2181 -configFileName /opt/pinot/conf/broker.conf
+    depends_on:
+      - pinot-controller
+
+  pinot-server:
+    image: apachepinot/pinot:1.1.0
+    container_name: pinot-server
+    restart: unless-stopped
+    ports:
+      - &quot;8098:8098&quot;
+    environment:
+      JAVA_OPTS: &quot;-Dplugins.dir=/opt/pinot/plugins -Xms4g -Xmx4g -XX:MaxDirectMemorySize=4g -XX:+UseG1GC&quot;
+    entrypoint:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/pinot/conf /tmp/pinot-server-data /tmp/pinot-server-segment
+        cat &lt;&lt;EOF &gt; /opt/pinot/conf/server.conf
+        pinot.server.instance.dataDir=/tmp/pinot-server-data
+        pinot.server.instance.segmentTarDir=/tmp/pinot-server-segment
+        EOF
+        /opt/pinot/bin/pinot-admin.sh StartServer -zkAddress zookeeper:2181 -configFileName /opt/pinot/conf/server.conf
+    depends_on:
+      - pinot-broker
+</code></pre>
+<h3>Execution Runbook</h3>
+<p>Save all steps in a pipeline script or run them manually in your shell.</p>
+<h4>Phase 1: Initialize System Infrastructure</h4>
+<pre><code class="language-bash"># Launch the Pinot cluster, ZooKeeper, and Kafka brokers
+docker compose -f docker-compose.yml up -d
+
+# Block until the Controller REST API returns HTTP status 200
+until curl -s -f -o /dev/null &quot;http://localhost:9000/health&quot;; do
+  echo &quot;Awaiting Pinot Controller initialization...&quot;
+  sleep 3
+done
+echo &quot;Pinot Controller is online.&quot;
+</code></pre>
+<h4>Phase 2: Create Kafka Topics and Apply Schemas</h4>
+<pre><code class="language-bash"># Provision the streaming topic
+docker exec -i pinot-kafka kafka-topics.sh \
+  --bootstrap-server kafka:9092 \
+  --create \
+  --topic order-events \
+  --partitions 4 \
+  --replication-factor 1
+
+# Register the Pinot Schema
+curl -X POST &quot;http://localhost:9000/schemas&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d @orders_schema.json
+
+# Register the Real-Time Table definition
+curl -X POST &quot;http://localhost:9000/tables&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d @orders_realtime_table_config.json
+</code></pre>
+<h4>Phase 3: Push Ingestion Workload</h4>
+<p>Run a background stream directly into Kafka to confirm real-time ingestion mechanics:</p>
+<pre><code class="language-bash">docker exec -i pinot-kafka kafka-console-producer.sh \
+  --bootstrap-server kafka:9092 \
+  --topic order-events &lt;&lt; 'EOF'
+{&quot;order_id&quot;:&quot;ord-001&quot;,&quot;customer_id&quot;:&quot;cust-101&quot;,&quot;payment_status&quot;:&quot;AUTHORIZED&quot;,&quot;payment_method&quot;:&quot;CREDIT_CARD&quot;,&quot;merchant_id&quot;:&quot;merch-500&quot;,&quot;device_fingerprint&quot;:&quot;a8f11c7&quot;,&quot;client_metadata_json&quot;:&quot;{\&quot;ip\&quot;:\&quot;192.168.1.1\&quot;,\&quot;os\&quot;:\&quot;iOS\&quot;}&quot;,&quot;order_amount&quot;:149.99,&quot;tax_amount&quot;:12.00,&quot;discount_amount&quot;:0.0,&quot;item_count&quot;:2,&quot;order_timestamp&quot;:1774864800000}
+{&quot;order_id&quot;:&quot;ord-002&quot;,&quot;customer_id&quot;:&quot;cust-102&quot;,&quot;payment_status&quot;:&quot;SETTLED&quot;,&quot;payment_method&quot;:&quot;PAYPAL&quot;,&quot;merchant_id&quot;:&quot;merch-501&quot;,&quot;device_fingerprint&quot;:&quot;b9e22d8&quot;,&quot;client_metadata_json&quot;:&quot;{\&quot;ip\&quot;:\&quot;10.0.0.12\&quot;,\&quot;os\&quot;:\&quot;Android\&quot;}&quot;,&quot;order_amount&quot;:45.50,&quot;tax_amount&quot;:3.64,&quot;discount_amount&quot;:5.0,&quot;item_count&quot;:1,&quot;order_timestamp&quot;:1774864805000}
+{&quot;order_id&quot;:&quot;ord-003&quot;,&quot;customer_id&quot;:&quot;cust-103&quot;,&quot;payment_status&quot;:&quot;DECLINED&quot;,&quot;payment_method&quot;:&quot;DEBIT_CARD&quot;,&quot;merchant_id&quot;:&quot;merch-500&quot;,&quot;device_fingerprint&quot;:&quot;c0d33e9&quot;,&quot;client_metadata_json&quot;:&quot;{\&quot;ip\&quot;:\&quot;172.16.0.45\&quot;,\&quot;os\&quot;:\&quot;macOS\&quot;}&quot;,&quot;order_amount&quot;:1250.00,&quot;tax_amount&quot;:100.00,&quot;discount_amount&quot;:50.0,&quot;item_count&quot;:5,&quot;order_timestamp&quot;:1774864810000}
+EOF
+</code></pre>
+<h4>Phase 4: Query Execution &amp; Health Validation</h4>
+<p>```bash</p>
+<h1>Confirm segment assignment and consumption state across the partitions</h1>
+<p>curl -s "http://localhost:9000/tables/orders/idealstate" | grep -B 2 -A 5 "CONSUMING"</p>
+<h1>Query the real-time broker endpoint using ANSI SQL</h1>
+<p>curl -s -X POST "http://localhost:8099/query/sql" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sql": "SELECT payment_status, COUNT(*) as</p>
+</body>
+</html>

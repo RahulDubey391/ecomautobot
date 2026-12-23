@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Apache Pinot Real-Time OLAP Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production Table Configs, Schema Definitions &amp; StarTree Indexes</h1>
+<p>This deliverable contains battle-tested, copy-paste JSON schema definitions, table configurations, StarTree indexing definitions, advanced inverted/JSON/FST index strategies, and LLM automation prompts for high-throughput, low-latency Apache Pinot deployments.</p>
+<hr />
+<h2>1. Enterprise Real-Time Upsert Pipeline</h2>
+<p>Upsert tables maintain mutable real-time state over streaming data (e.g., order tracking, dynamic inventory, live user status). These configurations enforce primary keys, strict comparison columns to eliminate out-of-order message overwrites, and memory-managed segment snapshots to prevent expensive cold rebuilds.</p>
+<h3>1.1 Full Upsert Schema (<code>orders_full_upsert_schema.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;schemaName&quot;: &quot;orders_full_upsert&quot;,
+  &quot;dimensionFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;customer_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;merchant_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;status&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;payment_method&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;country_code&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    }
+  ],
+  &quot;metricFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;order_total&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;discount_applied&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;tax_amount&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    },
+    {
+      &quot;name&quot;: &quot;item_count&quot;,
+      &quot;dataType&quot;: &quot;INT&quot;
+    }
+  ],
+  &quot;dateTimeFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;event_timestamp_ms&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    }
+  ],
+  &quot;primaryKeyColumns&quot;: [
+    &quot;order_id&quot;
+  ]
+}
+</code></pre>
+<h3>1.2 Full Upsert Table Configuration (<code>orders_full_upsert_realtime_table_config.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;orders_full_upsert&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;event_timestamp_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;90&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;segmentAssignmentStrategy&quot;: &quot;BalanceNumSegmentAssignmentStrategy&quot;,
+    &quot;schemaName&quot;: &quot;orders_full_upsert&quot;,
+    &quot;replication&quot;: &quot;3&quot;,
+    &quot;replicasPerPartition&quot;: &quot;3&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;DefaultTenant&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;invertedIndexColumns&quot;: [
+      &quot;status&quot;,
+      &quot;payment_method&quot;,
+      &quot;country_code&quot;
+    ],
+    &quot;bloomFilterColumns&quot;: [
+      &quot;order_id&quot;,
+      &quot;customer_id&quot;
+    ],
+    &quot;nullHandlingEnabled&quot;: true
+  },
+  &quot;upsertConfig&quot;: {
+    &quot;mode&quot;: &quot;FULL&quot;,
+    &quot;comparisonColumn&quot;: &quot;event_timestamp_ms&quot;,
+    &quot;hashFunction&quot;: &quot;MURMUR3&quot;,
+    &quot;enableSnapshot&quot;: true,
+    &quot;enablePreload&quot;: true,
+    &quot;metadataManagerConfigs&quot;: {
+      &quot;maxNumRecordsPerSegment&quot;: &quot;5000000&quot;
+    }
+  },
+  &quot;routing&quot;: {
+    &quot;instanceSelectorType&quot;: &quot;strictReplicaGroup&quot;
+  },
+  &quot;ingestionConfig&quot;: {
+    &quot;streamIngestionConfig&quot;: {
+      &quot;streamConfigMaps&quot;: [
+        {
+          &quot;streamType&quot;: &quot;kafka&quot;,
+          &quot;stream.kafka.topic.name&quot;: &quot;production.events.orders.v1&quot;,
+          &quot;stream.kafka.broker.list&quot;: &quot;kafka-broker-1.production.internal:9092,kafka-broker-2.production.internal:9092,kafka-broker-3.production.internal:9092&quot;,
+          &quot;stream.kafka.consumer.type&quot;: &quot;lowlevel&quot;,
+          &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;largest&quot;,
+          &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+          &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder&quot;,
+          &quot;realtime.segment.flush.threshold.rows&quot;: &quot;1000000&quot;,
+          &quot;realtime.segment.flush.threshold.time&quot;: &quot;6h&quot;,
+          &quot;realtime.segment.flush.threshold.segment.size&quot;: &quot;200M&quot;
+        }
+      ]
+    }
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<h3>1.3 Partial Upsert Table Configuration (<code>orders_partial_upsert_realtime_table_config.json</code>)</h3>
+<p>Partial upsert enables discrete mutation strategies across incoming events. A status transition event does not overwrite the original discount or purchase metrics; instead, discrete column handlers execute in-place state reconciliation.</p>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;orders_partial_upsert&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;event_timestamp_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;180&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;segmentAssignmentStrategy&quot;: &quot;BalanceNumSegmentAssignmentStrategy&quot;,
+    &quot;schemaName&quot;: &quot;orders_full_upsert&quot;,
+    &quot;replication&quot;: &quot;3&quot;,
+    &quot;replicasPerPartition&quot;: &quot;3&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;DefaultTenant&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;bloomFilterColumns&quot;: [
+      &quot;order_id&quot;
+    ],
+    &quot;nullHandlingEnabled&quot;: true
+  },
+  &quot;upsertConfig&quot;: {
+    &quot;mode&quot;: &quot;PARTIAL&quot;,
+    &quot;comparisonColumn&quot;: &quot;event_timestamp_ms&quot;,
+    &quot;hashFunction&quot;: &quot;MURMUR3&quot;,
+    &quot;enableSnapshot&quot;: true,
+    &quot;defaultPartialUpsertStrategy&quot;: &quot;OVERWRITE&quot;,
+    &quot;partialUpsertStrategies&quot;: {
+      &quot;item_count&quot;: &quot;INCREMENT&quot;,
+      &quot;order_total&quot;: &quot;INCREMENT&quot;,
+      &quot;discount_applied&quot;: &quot;MAX&quot;,
+      &quot;status&quot;: &quot;OVERWRITE&quot;,
+      &quot;payment_method&quot;: &quot;IGNORE&quot;
+    }
+  },
+  &quot;routing&quot;: {
+    &quot;instanceSelectorType&quot;: &quot;strictReplicaGroup&quot;
+  },
+  &quot;ingestionConfig&quot;: {
+    &quot;streamIngestionConfig&quot;: {
+      &quot;streamConfigMaps&quot;: [
+        {
+          &quot;streamType&quot;: &quot;kafka&quot;,
+          &quot;stream.kafka.topic.name&quot;: &quot;production.events.orders.delta.v1&quot;,
+          &quot;stream.kafka.broker.list&quot;: &quot;kafka-broker-1.production.internal:9092,kafka-broker-2.production.internal:9092&quot;,
+          &quot;stream.kafka.consumer.type&quot;: &quot;lowlevel&quot;,
+          &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;largest&quot;,
+          &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+          &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder&quot;,
+          &quot;realtime.segment.flush.threshold.rows&quot;: &quot;1000000&quot;,
+          &quot;realtime.segment.flush.threshold.time&quot;: &quot;4h&quot;
+        }
+      ]
+    }
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<hr />
+<h2>2. Advanced Indexing Suite: JSON, FST, Bloom, Range &amp; Lucene Text</h2>
+<p>Deploying raw indexes on every column degrades throughput and inflates memory footprint. The configuration below implements optimized index allocations for polymorphic payloads, exact substring queries, range evaluations, and unbounded text search.</p>
+<h3>2.1 Polymorphic Event Schema (<code>telemetry_events_schema.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;schemaName&quot;: &quot;telemetry_events&quot;,
+  &quot;dimensionFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;event_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;session_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;device_uuid&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;url_domain&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;payload_raw&quot;,
+      &quot;dataType&quot;: &quot;JSON&quot;
+    },
+    {
+      &quot;name&quot;: &quot;error_stack_trace&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    }
+  ],
+  &quot;metricFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;latency_ms&quot;,
+      &quot;dataType&quot;: &quot;INT&quot;
+    },
+    {
+      &quot;name&quot;: &quot;http_status&quot;,
+      &quot;dataType&quot;: &quot;INT&quot;
+    }
+  ],
+  &quot;dateTimeFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;recorded_at_epoch_ms&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    }
+  ]
+}
+</code></pre>
+<h3>2.2 Advanced Indexing Table Configuration (<code>telemetry_events_realtime_table_config.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;telemetry_events&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;recorded_at_epoch_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;30&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;schemaName&quot;: &quot;telemetry_events&quot;,
+    &quot;replication&quot;: &quot;2&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;DefaultTenant&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;bloomFilterConfigs&quot;: {
+      &quot;event_id&quot;: {
+        &quot;fpp&quot;: 0.01,
+        &quot;maxSizeInBytes&quot;: 1048576,
+        &quot;loadOnHeap&quot;: false
+      },
+      &quot;session_id&quot;: {
+        &quot;fpp&quot;: 0.03,
+        &quot;maxSizeInBytes&quot;: 524288,
+        &quot;loadOnHeap&quot;: false
+      }
+    },
+    &quot;fstIndexColumns&quot;: [
+      &quot;url_domain&quot;
+    ],
+    &quot;rangeIndexColumns&quot;: [
+      &quot;latency_ms&quot;,
+      &quot;http_status&quot;,
+      &quot;recorded_at_epoch_ms&quot;
+    ],
+    &quot;jsonIndexConfigs&quot;: {
+      &quot;payload_raw&quot;: {
+        &quot;maxLevels&quot;: 5,
+        &quot;excludeArray&quot;: false,
+        &quot;disableCrossArrayUnnest&quot;: true,
+        &quot;includePaths&quot;: [
+          &quot;$.user.id&quot;,
+          &quot;$.user.tier&quot;,
+          &quot;$.telemetry.metrics[*].name&quot;,
+          &quot;$.telemetry.metrics[*].value&quot;,
+          &quot;$.network.ip&quot;
+        ],
+        &quot;excludePaths&quot;: [
+          &quot;$.payload_raw.debug_blobs&quot;
+        ]
+      }
+    }
+  },
+  &quot;fieldConfigList&quot;: [
+    {
+      &quot;name&quot;: &quot;error_stack_trace&quot;,
+      &quot;encodingType&quot;: &quot;RAW&quot;,
+      &quot;indexTypes&quot;: [
+        &quot;TEXT&quot;
+      ],
+      &quot;properties&quot;: {
+        &quot;textIndexUseCompoundFile&quot;: &quot;true&quot;,
+        &quot;rawIndexWriterVersion&quot;: &quot;4&quot;,
+        &quot;enableQueryCache&quot;: &quot;true&quot;
+      }
+    },
+    {
+      &quot;name&quot;: &quot;device_uuid&quot;,
+      &quot;encodingType&quot;: &quot;DICTIONARY&quot;,
+      &quot;indexTypes&quot;: [
+        &quot;INVERTED&quot;
+      ]
+    }
+  ],
+  &quot;ingestionConfig&quot;: {
+    &quot;streamIngestionConfig&quot;: {
+      &quot;streamConfigMaps&quot;: [
+        {
+          &quot;streamType&quot;: &quot;kafka&quot;,
+          &quot;stream.kafka.topic.name&quot;: &quot;telemetry.ingest.production&quot;,
+          &quot;stream.kafka.broker.list&quot;: &quot;kafka-broker-1.production.internal:9092,kafka-broker-2.production.internal:9092&quot;,
+          &quot;stream.kafka.consumer.type&quot;: &quot;lowlevel&quot;,
+          &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;largest&quot;,
+          &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+          &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder&quot;,
+          &quot;realtime.segment.flush.threshold.rows&quot;: &quot;2000000&quot;,
+          &quot;realtime.segment.flush.threshold.time&quot;: &quot;8h&quot;
+        }
+      ]
+    }
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<hr />
+<h2>3. High-Performance StarTree V2 Indexing Engine</h2>
+<p>StarTree V2 pre-aggregates dimensions along defined split orders during segment creation. It reduces point-lookup aggregation scan cost from $\mathcal{O}(N)$ down to $\mathcal{O}(\log M)$, solving p99 tail latency spikes on dashboards with billions of records.</p>
+<pre><code>Incoming Stream
+      │
+      ▼
+┌──────────────┐
+│ Raw Segment  │ ── (Scans millions of docs) ──&gt; High CPU / Slow p99 Latency
+└──────────────┘
+      │
+      ▼
+┌────────────────────────────────────────────────────────┐
+│               StarTree V2 Index Tree                   │
+│                                                        │
+│                  [Root: All Data]                      │
+│                    /          \                        │
+│         [Region: US]          [Region: EU]             │
+│            /     \                /     \              │
+│       [Web]    [Mobile]      [Web]    [Mobile]         │
+│         │         │            │         │             │
+│     *Agg: SUM  *Agg: SUM    *Agg: SUM  *Agg: SUM       │
+│     *HLL: CPC  *HLL: CPC    *HLL: CPC  *HLL: CPC       │
+└────────────────────────────────────────────────────────┘
+      │
+      ▼
+Sub-50ms Constant P99 Query Resolution
+</code></pre>
+<h3>3.1 Ad Analytics Table with Embedded StarTree V2 (<code>ad_analytics_realtime_table_config.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;ad_analytics&quot;,
+  &quot;tableType&quot;: &quot;REALTIME&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;impression_time_ms&quot;,
+    &quot;timeType&quot;: &quot;MILLISECONDS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;365&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;schemaName&quot;: &quot;ad_analytics&quot;,
+    &quot;replication&quot;: &quot;3&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;DefaultTenant&quot;
+  },
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;starTreeIndexConfigs&quot;: [
+      {
+        &quot;dimensionsSplitOrder&quot;: [
+          &quot;campaign_id&quot;,
+          &quot;advertiser_id&quot;,
+          &quot;country_code&quot;,
+          &quot;device_type&quot;,
+          &quot;placement_type&quot;
+        ],
+        &quot;skipStarNodeCreationForDimensions&quot;: [
+          &quot;placement_type&quot;
+        ],
+        &quot;functionColumnPairs&quot;: [
+          &quot;SUM__impressions&quot;,
+          &quot;SUM__clicks&quot;,
+          &quot;SUM__cost_micros&quot;,
+          &quot;SUM__revenue_micros&quot;,
+          &quot;MAX__bid_price&quot;,
+          &quot;DISTINCTCOUNTHLL__user_uuid&quot;
+        ],
+        &quot;maxLeafRecords&quot;: 10000
+      },
+      {
+        &quot;dimensionsSplitOrder&quot;: [
+          &quot;advertiser_id&quot;,
+          &quot;device_type&quot;
+        ],
+        &quot;skipStarNodeCreationForDimensions&quot;: [],
+        &quot;functionColumnPairs&quot;: [
+          &quot;SUM__clicks&quot;,
+          &quot;SUM__cost_micros&quot;,
+          &quot;COUNT__*&quot;
+        ],
+        &quot;maxLeafRecords&quot;: 5000
+      }
+    ]
+  },
+  &quot;fieldConfigList&quot;: [
+    {
+      &quot;name&quot;: &quot;user_uuid&quot;,
+      &quot;encodingType&quot;: &quot;RAW&quot;,
+      &quot;indexTypes&quot;: [],
+      &quot;properties&quot;: {}
+    }
+  ],
+  &quot;ingestionConfig&quot;: {
+    &quot;streamIngestionConfig&quot;: {
+      &quot;streamConfigMaps&quot;: [
+        {
+          &quot;streamType&quot;: &quot;kafka&quot;,
+          &quot;stream.kafka.topic.name&quot;: &quot;production.ads.impressions.v2&quot;,
+          &quot;stream.kafka.broker.list&quot;: &quot;kafka-broker-1.production.internal:9092,kafka-broker-2.production.internal:9092&quot;,
+          &quot;stream.kafka.consumer.type&quot;: &quot;lowlevel&quot;,
+          &quot;stream.kafka.consumer.prop.auto.offset.reset&quot;: &quot;largest&quot;,
+          &quot;stream.kafka.consumer.factory.class.name&quot;: &quot;org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory&quot;,
+          &quot;stream.kafka.decoder.class.name&quot;: &quot;org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder&quot;,
+          &quot;realtime.segment.flush.threshold.rows&quot;: &quot;5000000&quot;,
+          &quot;realtime.segment.flush.threshold.time&quot;: &quot;12h&quot;
+        }
+      ]
+    }
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<h3>3.2 Corresponding Ad Analytics Schema (<code>ad_analytics_schema.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;schemaName&quot;: &quot;ad_analytics&quot;,
+  &quot;dimensionFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;campaign_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;advertiser_id&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;country_code&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;device_type&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;placement_type&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    },
+    {
+      &quot;name&quot;: &quot;user_uuid&quot;,
+      &quot;dataType&quot;: &quot;STRING&quot;
+    }
+  ],
+  &quot;metricFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;impressions&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;
+    },
+    {
+      &quot;name&quot;: &quot;clicks&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;
+    },
+    {
+      &quot;name&quot;: &quot;cost_micros&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;
+    },
+    {
+      &quot;name&quot;: &quot;revenue_micros&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;
+    },
+    {
+      &quot;name&quot;: &quot;bid_price&quot;,
+      &quot;dataType&quot;: &quot;DOUBLE&quot;
+    }
+  ],
+  &quot;dateTimeFieldSpecs&quot;: [
+    {
+      &quot;name&quot;: &quot;impression_time_ms&quot;,
+      &quot;dataType&quot;: &quot;LONG&quot;,
+      &quot;format&quot;: &quot;1:MILLISECONDS:EPOCH&quot;,
+      &quot;granularity&quot;: &quot;1:MILLISECONDS&quot;
+    }
+  ]
+}
+</code></pre>
+<hr />
+<h2>4. Cold/Warm Hybrid Lakehouse Tiering Configuration</h2>
+<p>To run cost-effective architectures at petabyte scale, recent segments reside on local NVMe instances (<code>realtime_tier</code>), while historical offline segments are dynamically mapped to cloud object storage (<code>historical_s3_tier</code>).</p>
+<pre><code>Real-Time (Past 14 Days)                   Historical (15+ Days)
+┌─────────────────────────────┐           ┌─────────────────────────────┐
+│ Pinot Server Worker Nodes   │           │ Low-Cost Storage Node Pool  │
+│ Local NVMe Instances        │           │ AWS S3 / GCS Cloud Lake     │
+│ [pinot-realtime-nvme]       │           │ [pinot-cold-s3]             │
+└─────────────────────────────┘           └─────────────────────────────┘
+               ▲                                         ▲
+               │                                         │
+               └─────────────── Table Tiering ───────────┘
+</code></pre>
+<h3>4.1 Hybrid Tiering Table Configuration Fragment (<code>tiered_lakehouse_table_config.json</code>)</h3>
+<pre><code class="language-json">{
+  &quot;tableName&quot;: &quot;customer_engagements&quot;,
+  &quot;tableType&quot;: &quot;OFFLINE&quot;,
+  &quot;segmentsConfig&quot;: {
+    &quot;timeColumnName&quot;: &quot;activity_date_epoch_days&quot;,
+    &quot;timeType&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeUnit&quot;: &quot;DAYS&quot;,
+    &quot;retentionTimeValue&quot;: &quot;1095&quot;,
+    &quot;segmentPushType&quot;: &quot;APPEND&quot;,
+    &quot;schemaName&quot;: &quot;customer_engagements&quot;,
+    &quot;replication&quot;: &quot;2&quot;
+  },
+  &quot;tenants&quot;: {
+    &quot;broker&quot;: &quot;DefaultTenant&quot;,
+    &quot;server&quot;: &quot;hot_tenant_nvme&quot;
+  },
+  &quot;tierConfigs&quot;: [
+    {
+      &quot;name&quot;: &quot;historical_s3_tier&quot;,
+      &quot;segmentSelectorType&quot;: &quot;time&quot;,
+      &quot;segmentAge&quot;: &quot;14d&quot;,
+      &quot;storageType&quot;: &quot;pinot_server&quot;,
+      &quot;serverTag&quot;: &quot;cold_tenant_storage&quot;
+    }
+  ],
+  &quot;tableIndexConfig&quot;: {
+    &quot;loadMode&quot;: &quot;MMAP&quot;,
+    &quot;invertedIndexColumns&quot;: [
+      &quot;channel_source&quot;,
+      &quot;account_tier&quot;
+    ]
+  },
+  &quot;metadata&quot;: {
+    &quot;customConfigs&quot;: {}
+  }
+}
+</code></pre>
+<hr />
+<h2>5. Automated Schema &amp; Index Generator System Prompts</h2>
+<p>Use the following system prompt and user template directly in your LLM pipeline or developer CLI to transform raw JSON records, production query profiles, and SLA targets into verified Pinot configurations.</p>
+<h3>5.1 System Prompt (<code>pinot_optimizer_llm_system_prompt.txt</code>)</h3>
+<pre><code class="language-text">You are an Principal Apache Pinot Distributed Systems and Storage Architect.
+Your task is to take:
+1. A raw JSON event payload sample or DDL schema.
+2. A list of production analytical SQL queries along with query latency SLAs.
+3. Traffic scale parameters (Kafka ingest rows/sec, segment retention requirements).
+
+You must emit STRICT, production-grade Apache Pinot Schema and Table Config JSON files.
+
+Rules for schema and table generation:
+- No comments within the JSON output; only raw, valid, parseable JSON code blocks.
+- Primary keys must be enforced if mutations/updates are observed in queries.
+- Optimize column data types: use LONG for epoch milliseconds, avoid excessive metric types for dimension values.
+- Apply INVERTED indexes for low-to-medium cardinality dimensions used in WHERE / GROUP BY clauses.
+- Apply BLOOM filters specifically for point-lookup identifiers (e.g., entity_id, user_id, order_id).
+- Apply FST indexes for string columns queried with REGEXP_LIKE, wildcard prefixes/suffixes, or LIKE patterns.
+- Apply JSON indexes with concrete includePaths / excludePaths to nested objects to prevent leaf explosion.
+- Construct StarTree V2 configs ONLY when queries demand aggregates (SUM, COUNT, MAX, DISTINCTCOUNTHLL) over high-dimensional spaces with grouping sets.
+- Ensure the dimensionsSplitOrder reflects the true cardinality: highest-cardinality dimension first, down to lowest cardinality.
+- For upsert configs, explicitly specify `comparisonColumn`, `hashFunction: &quot;MURMUR3&quot;`, and enforce `enableSnapshot: true`.
+- Set realtime segment flush thresholds based on ingestion rate:
+  * &lt;10,000 rows/sec: threshold rows = 1,000,000, threshold time = 4h
+  * &gt;10,000 rows/sec: threshold rows = 5,000,000, threshold time = 8h, segment size = 500M
+</code></pre>
+<h3>5.2 Few-Shot Prompt Execution Template</h3>
+<pre><code class="language-text">[INPUT PAYLOAD SAMPLE]
+{
+  &quot;transaction_id&quot;: &quot;tx-883912048&quot;,
+  &quot;store_id&quot;: &quot;store-east-44&quot;,
+  &quot;cashier_id&quot;: &quot;emp-2094&quot;,
+  &quot;customer_profile&quot;: {
+    &quot;loyalty_tier&quot;: &quot;PLATINUM&quot;,
+    &quot;postal_code&quot;: &quot;10001&quot;
+  },
+  &quot;payment&quot;: {
+    &quot;type&quot;: &quot;CREDIT_CARD&quot;,
+    &quot;processor&quot;: &quot;STRIPE&quot;,
+    &quot;auth_code&quot;: &quot;AUTH_9921&quot;
+  },
+  &quot;subtotal&quot;: 142.50,
+  &quot;tax&quot;: 12.82,
+  &quot;total&quot;: 155.32,
+  &quot;timestamp&quot;: 1709294400000
+}
+
+[PRODUCTION QUERIES &amp; SLAS]
+Query 1 (SLA: &lt; 20ms):
+SELECT store_id, SUM(total), COUNT(*) 
+FROM retail_transactions 
+WHERE timestamp &gt;= 1709251200000 
+GROUP BY store_id;
+
+Query 2 (SLA: &lt; 5ms):
+SELECT * FROM retail_transactions WHERE transaction_id = 'tx-883912048';
+
+Query 3 (SLA: &lt; 50ms):
+SELECT customer_profile.loyalty_tier, payment.type, SUM(total)
+FROM retail_transactions
+WHERE timestamp &gt;= 1708646400000
+GROUP BY customer_profile.loyalty_tier, payment.type;
+
+[INGESTION PROFILE]
+Ingest Rate: 15,000 events/second
+Kafka Broker: kafka.internal:9092
+Topic: production.pos.transactions
+Retention: 180 Days
+
+Generate:
+1. `retail_transactions_schema.json`
+2. `retail_transactions_realtime_table_config.json`
+</code></pre>
+<hr />
+<h2>6. Table &amp; Index Comparison Strategy</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Index Type</th>
+<th style="text-align: left;">Typical Memory Footprint</th>
+<th style="text-align: left;">Write / Ingest Cost</th>
+<th style="text-align: left;">Ideal Query Patterns</th>
+<th style="text-align: left;">Anti-Patterns</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Inverted Index</strong></td>
+<td style="text-align: left;">Moderate (~10–30% of column size)</td>
+<td style="text-align: left;">Low</td>
+<td style="text-align: left;">Multi-predicate filtering (<code>WHERE status = 'PAID' AND env = 'PROD'</code>)</td>
+<td style="text-align: left;">Extreme unique cardinality (e.g., UUIDs)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Bloom Filter</strong></td>
+<td style="text-align: left;">Very Low (~1–2MB per 1M items @ 1% FPP)</td>
+<td style="text-align: left;">Very Low</td>
+<td style="text-align: left;">Point lookups on high cardinality (<code>WHERE order_id = 'XYZ'</code>)</td>
+<td style="text-align: left;">Range queries or low-cardinality status columns</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>JSON Index</strong></td>
+<td style="text-align: left;">High (Expands leaf nodes to flat keys)</td>
+<td style="text-align: left;">High (Increases CPU during parsing)</td>
+<td style="text-align: left;">Querying arbitrary keys within nested blobs (<code>JSON_EXTRACT_SCALAR</code>)</td>
+<td style="text-align: left;">Predictable flat columns; unbounded polymorphic logs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>FST Index</strong></td>
+<td style="text-align: left;">Moderate</td>
+<td style="text-align: left;">Moderate to High</td>
+<td style="text-align: left;">Prefix, suffix, and exact regular expressions (<code>LIKE '%domain.com'</code>)</td>
+<td style="text-align: left;">Columns that are strictly filtered via exact equality</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>StarTree V2</strong></td>
+<td style="text-align: left;">High (Additional segment storage overhead 20–60%)</td>
+<td style="text-align: left;">High (Computes aggregates during segment build)</td>
+<td style="text-align: left;">Real-time multi-dimensional slice-and-dice (<code>SUM(x) ... GROUP BY y, z</code>)</td>
+<td style="text-align: left;">Tables with only point lookups or ad-hoc raw row dumping</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Lucene Text</strong></td>
+<td style="text-align: left;">High</td>
+<td style="text-align: left;">High (Tokenization, posting list creation)</td>
+<td style="text-align: left;">Unstructured free-text search (<code>TEXT_MATCH(body, 'crash AND kernel')</code>)</td>
+<td style="text-align: left;">Exact numeric filtering, low-entropy status codes</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>7. Direct Ingestion Deployment &amp; Validation Runbook</h2>
+<p>Deploy your schemas and table configurations to a live cluster and validate ingestion health using the steps below.</p>
+<h3>Step 1: Push Schema to Pinot Controller</h3>
+<pre><code class="language-bash">curl -X POST \
+  &quot;http://pinot-controller.production.internal:9000/schemas&quot; \
+  -H &quot;accept: application/json&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d @orders_full_upsert_schema.json
+</code></pre>
+<p><em>Expected Response:</em></p>
+<pre><code class="language-json">{&quot;status&quot;:&quot;Table orders_full_upsert successfully added&quot;}
+</code></pre>
+<h3>Step 2: Push Real-Time Table Configuration</h3>
+<pre><code class="language-bash">curl -X POST \
+  &quot;http://pinot-controller.production.internal:9000/tables&quot; \
+  -H &quot;accept: application/json&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d @orders_full_upsert_realtime_table_config.json
+</code></pre>
+<p><em>Expected Response:</em></p>
+<pre><code class="language-json">{&quot;status&quot;:&quot;Table orders_full_upsert_REALTIME successfully added&quot;}
+</code></pre>
+<h3>Step 3: Validate Upsert Metadata and Consumption Status</h3>
+<p>Query the table consumption status endpoint to ensure partitions are consuming without offset lag or metadata out-of-memory errors:</p>
+<pre><code class="language-bash">curl -X GET \
+  &quot;http://pinot-controller.production.internal:9000/tables/orders_full_upsert_REALTIME/consumingSegmentsInfo&quot; \
+  -H &quot;accept: application/json&quot;
+</code></pre>
+<p>Verify upsert primary-key partition allocation and segment memory consumption:</p>
+<pre><code class="language-bash">curl -X GET \
+  &quot;http://pinot-controller.production.internal:9000/tables/orders_full_upsert_REALTIME/metadata&quot; \
+  -H &quot;accept: application/json&quot;
+</code></pre>
+<h3>Step 4: Validate StarTree Index Utilization</h3>
+<p>Run a query with <code>EXPLAIN PLAN FOR</code> to verify that execution leverages the StarTree index instead of a full segment scan:</p>
+<p>```bash
+curl -X POST \
+  "http://pinot-broker.production.internal:8099/query/sql" \
+  -H "Content-Type: application/json" \
+  -d '{"sql": "EXPLAIN PLAN FOR SELECT campaign_id, SUM(impressions) FROM ad_analytics WHERE campaign_id = '\''cmp-90</p>
+</body>
+</html>
