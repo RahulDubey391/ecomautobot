@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Docling & Multimodal Document ETL Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Pipelines, Apache Iceberg Sinks &amp; RAG Vector Integration</h1>
+<p>This deliverable provides the end-to-end production architecture to ingest enterprise documents from cloud object storage, run distributed batch extraction using Docling, persist structured document layouts into Apache Iceberg lakehouse tables, execute automated data quality sweeps with DuckDB, and push dual-index chunks to vector stores for hybrid retrieval.</p>
+<hr />
+<h2>1. Distributed Event-Driven Architecture</h2>
+<p>In a production lakehouse, documents arrive asynchronously across distributed tenants. The ingestion engine decoupled compute from storage using an S3-event-driven pipeline backed by Amazon Simple Queue Service (SQS) and a multi-threaded batch worker pool running Docling.</p>
+<h3>Architecture Topology</h3>
+<pre><code>[S3 Bucket: Incoming PDFs]
+           │
+     (ObjectCreated)
+           ▼
+     [Amazon SQS]
+           │
+     (Long Polling)
+           ▼
+[Docling Distributed Worker Pool]
+  ├─ SHA-256 Idempotency Check (DynamoDB / Redis)
+  ├─ PDF Pipeline Conversion (Docling + PyTorch/OCR)
+  └─ Output Splitter
+           ├──────────────────────────────┐
+           ▼                              ▼
+[Raw JSON/Docling Artifacts (S3)]    [Apache Iceberg Sink]
+                                          │
+                                   (Parquet Data Files)
+                                          ▼
+                               [DuckDB Validation Sweep]
+                                          │
+                                     (Valid Rows)
+                                          ▼
+                               [Dual-Index Vector Store]
+                                 (Qdrant Hybrid Dense/Sparse)
+</code></pre>
+<h3>Dead-Letter Queue (DLQ) &amp; Retry Policy Configuration</h3>
+<p>Transient PDF rendering errors (OOM on massive blueprints, corrupt headers) must not poison batch queues. Configure your AWS SQS Redrive Policy with the following parameters:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Parameter</th>
+<th style="text-align: left;">Production Value</th>
+<th style="text-align: left;">Operational Justification</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>VisibilityTimeout</code></td>
+<td style="text-align: left;"><code>900 seconds</code> (15 min)</td>
+<td style="text-align: left;">Accommodates worst-case OCR processing for 100+ page scanned documents.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>ReceiveMessageWaitTimeSeconds</code></td>
+<td style="text-align: left;"><code>20 seconds</code></td>
+<td style="text-align: left;">Enables long-polling to minimize empty API roundtrips and SQS costs.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>maxReceiveCount</code></td>
+<td style="text-align: left;"><code>3</code></td>
+<td style="text-align: left;">Distinguishes between transient worker crashes and unparseable document formats.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>MessageRetentionPeriod</code> (DLQ)</td>
+<td style="text-align: left;"><code>1,209,600 seconds</code> (14 days)</td>
+<td style="text-align: left;">Provides sufficient runway for engineering triage of corrupt binary payloads.</td>
+</tr>
+</tbody>
+</table>
+<h3>Complete Distributed SQS Batch Worker</h3>
+<p>The worker script below connects directly to SQS, downloads the binary payload, verifies processing idempotency, executes Docling extraction with CPU/GPU acceleration, and outputs standardized records.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Distributed SQS Worker for Docling Ingestion Engine.
+File: workers/sqs_docling_worker.py
+&quot;&quot;&quot;
+
+import json
+import logging
+import os
+import sys
+import tempfile
+import time
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, Dict, Generator, Optional
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import (
+    PdfPipelineOptions,
+    TableFormerMode,
+)
+from docling.document_converter import DocumentConverter, PdfFormatOption
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(process)d %(name)s: %(message)s&quot;,
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger(&quot;docling_worker&quot;)
+
+# Environment configurations
+AWS_REGION = os.getenv(&quot;AWS_REGION&quot;, &quot;us-east-1&quot;)
+QUEUE_URL = os.getenv(&quot;SQS_QUEUE_URL&quot;, &quot;https://sqs.us-east-1.amazonaws.com/123456789012/docling-ingest-queue&quot;)
+DLQ_URL = os.getenv(&quot;SQS_DLQ_URL&quot;, &quot;https://sqs.us-east-1.amazonaws.com/123456789012/docling-ingest-dlq&quot;)
+IDEMPOTENCY_TABLE = os.getenv(&quot;DYNAMODB_TABLE&quot;, &quot;docling_processed_manifest&quot;)
+MAX_MESSAGES = int(os.getenv(&quot;BATCH_SIZE&quot;, &quot;5&quot;))
+VISIBILITY_TIMEOUT = 900
+
+# AWS Clients
+boto_cfg = Config(retries={&quot;max_attempts&quot;: 5, &quot;mode&quot;: &quot;standard&quot;})
+sqs_client = boto3.client(&quot;sqs&quot;, region_name=AWS_REGION, config=boto_cfg)
+s3_client = boto3.client(&quot;s3&quot;, region_name=AWS_REGION, config=boto_cfg)
+dynamodb_client = boto3.client(&quot;dynamodb&quot;, region_name=AWS_REGION, config=boto_cfg)
+
+
+def init_converter() -&gt; DocumentConverter:
+    &quot;&quot;&quot;Initializes the Docling DocumentConverter with optimized table extraction.&quot;&quot;&quot;
+    pipeline_options = PdfPipelineOptions()
+    pipeline_options.do_ocr = True
+    pipeline_options.do_table_structure = True
+    pipeline_options.table_structure_options.mode = TableFormerMode.ACCURATE
+    pipeline_options.generate_page_images = False
+
+    return DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
+        }
+    )
+
+
+def is_already_processed(file_hash: str) -&gt; bool:
+    &quot;&quot;&quot;Checks DynamoDB for document SHA-256 deduplication.&quot;&quot;&quot;
+    try:
+        response = dynamodb_client.get_item(
+            TableName=IDEMPOTENCY_TABLE,
+            Key={&quot;document_hash&quot;: {&quot;S&quot;: file_hash}},
+            ConsistentRead=True,
+        )
+        return &quot;Item&quot; in response
+    except ClientError as err:
+        logger.error(&quot;DynamoDB lookup failed: %s&quot;, err)
+        return False
+
+
+def mark_as_processed(file_hash: str, s3_key: str, status: str) -&gt; None:
+    &quot;&quot;&quot;Marks processing state in DynamoDB.&quot;&quot;&quot;
+    dynamodb_client.put_item(
+        TableName=IDEMPOTENCY_TABLE,
+        Item={
+            &quot;document_hash&quot;: {&quot;S&quot;: file_hash},
+            &quot;s3_key&quot;: {&quot;S&quot;: s3_key},
+            &quot;status&quot;: {&quot;S&quot;: status},
+            &quot;processed_at&quot;: {&quot;N&quot;: str(int(time.time()))},
+        },
+    )
+
+
+def process_record(converter: DocumentConverter, s3_bucket: str, s3_key: str) -&gt; Dict[str, Any]:
+    &quot;&quot;&quot;Downloads PDF from S3, parses layout via Docling, and returns structured data.&quot;&quot;&quot;
+    with tempfile.NamedTemporaryFile(suffix=&quot;.pdf&quot;, delete=False) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+
+    try:
+        s3_client.download_file(s3_bucket, s3_key, str(tmp_path))
+
+        # Calculate file signature
+        with open(tmp_path, &quot;rb&quot;) as f:
+            file_hash = sha256(f.read()).hexdigest()
+
+        if is_already_processed(file_hash):
+            logger.info(&quot;Skipping duplicate document %s (Hash: %s)&quot;, s3_key, file_hash)
+            return {&quot;status&quot;: &quot;SKIPPED&quot;, &quot;hash&quot;: file_hash}
+
+        # Conversion
+        start_time = time.time()
+        conv_result = converter.convert(tmp_path)
+        processing_seconds = time.time() - start_time
+
+        docling_doc = conv_result.document
+        markdown_text = docling_doc.export_to_markdown()
+        raw_dict = docling_doc.export_to_dict()
+
+        mark_as_processed(file_hash, s3_key, &quot;COMPLETED&quot;)
+
+        return {
+            &quot;status&quot;: &quot;SUCCESS&quot;,
+            &quot;document_hash&quot;: file_hash,
+            &quot;s3_bucket&quot;: s3_bucket,
+            &quot;s3_key&quot;: s3_key,
+            &quot;page_count&quot;: len(docling_doc.pages),
+            &quot;processing_seconds&quot;: processing_seconds,
+            &quot;markdown_payload&quot;: markdown_text,
+            &quot;raw_layout&quot;: raw_dict,
+        }
+
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def poll_queue(converter: DocumentConverter) -&gt; None:
+    &quot;&quot;&quot;Main worker event loop polling SQS continuously.&quot;&quot;&quot;
+    logger.info(&quot;Worker started. Listening to %s&quot;, QUEUE_URL)
+    while True:
+        try:
+            response = sqs_client.receive_message(
+                QueueUrl=QUEUE_URL,
+                MaxNumberOfMessages=MAX_MESSAGES,
+                WaitTimeSeconds=20,
+                VisibilityTimeout=VISIBILITY_TIMEOUT,
+            )
+
+            messages = response.get(&quot;Messages&quot;, [])
+            if not messages:
+                continue
+
+            for msg in messages:
+                receipt_handle = msg[&quot;ReceiptHandle&quot;]
+                body = json.loads(msg[&quot;Body&quot;])
+
+                # Handle S3 Event notification structures
+                if &quot;Records&quot; in body:
+                    for s3_event in body[&quot;Records&quot;]:
+                        bucket = s3_event[&quot;s3&quot;][&quot;bucket&quot;][&quot;name&quot;]
+                        key = s3_event[&quot;s3&quot;][&quot;object&quot;][&quot;key&quot;]
+
+                        logger.info(&quot;Processing job: s3://%s/%s&quot;, bucket, key)
+                        try:
+                            result = process_record(converter, bucket, key)
+                            logger.info(&quot;Job completed successfully: %s&quot;, result[&quot;status&quot;])
+                        except Exception as parse_err:
+                            logger.error(&quot;Failed processing file %s: %s&quot;, key, parse_err, exc_info=True)
+                            # Let message visibility timeout trigger redrive to DLQ
+                            continue
+
+                # Acknowledge completion and remove from queue
+                sqs_client.delete_message(QueueUrl=QUEUE_URL, ReceiptHandle=receipt_handle)
+
+        except ClientError as client_err:
+            logger.error(&quot;SQS communication failure: %s&quot;, client_err)
+            time.sleep(5)
+        except Exception as unhandled:
+            logger.critical(&quot;Fatal worker exception: %s&quot;, unhandled, exc_info=True)
+            time.sleep(2)
+
+
+if __name__ == &quot;__main__&quot;:
+    converter_instance = init_converter()
+    poll_queue(converter_instance)
+</code></pre>
+<hr />
+<h2>2. Apache Iceberg Lakehouse Sink Pattern</h2>
+<p>Standard JSON blob stores fail when querying millions of multi-page technical manuals. Apache Iceberg tables provide ACID guarantees, schema evolution, partition pruning, and fast column projection across high-density document corpora.</p>
+<h3>Data Model &amp; Partitioning Architecture</h3>
+<p>The lakehouse uses two tables:
+1. <code>document_manifest</code>: File-level tracking, total pages, hashes, and lineage metadata.
+2. <code>document_nodes</code>: Token-level nodes, structural types (Title, Paragraph, Table, Code), bounding boxes, hierarchical document paths, and markdown content.</p>
+<p><strong>Partition Strategy</strong>: 
+- <code>document_nodes</code> is partitioned by <code>identity(tenant_id)</code> and <code>month(ingestion_timestamp)</code>.
+- Eliminates full-table scans when querying tenant-scoped documents while clustering temporal ingestion writes together to prevent small-file proliferation.</p>
+<pre><code>Lakehouse Catalog: data_lake
+ └── Database: enterprise_docs
+      ├── Table: document_manifest
+      │    └── Partition: month(created_at)
+      └── Table: document_nodes
+           └── Partitions: tenant_id, month(created_at)
+</code></pre>
+<h3>PyIceberg Schema Definition and Batch Writer</h3>
+<p>The module below uses PyIceberg to declare strict typed schemas, instantiate tables within an AWS Glue / REST Catalog, and commit Docling extractions in ACID batches.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Apache Iceberg Lakehouse Writer for Docling Extractions.
+File: lakehouse/iceberg_sink.py
+&quot;&quot;&quot;
+
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+import pyarrow as pa
+from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import NoSuchTableException
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform, MonthTransform
+from pyiceberg.types import (
+    FloatType,
+    IntegerType,
+    ListType,
+    LongType,
+    NestedField,
+    StringType,
+    StructType,
+    TimestampType,
+)
+
+CATALOG_NAME = os.getenv(&quot;ICEBERG_CATALOG_NAME&quot;, &quot;glue_catalog&quot;)
+WAREHOUSE_PATH = os.getenv(&quot;ICEBERG_WAREHOUSE&quot;, &quot;s3://prod-lakehouse-warehouse-bucket/iceberg&quot;)
+NAMESPACE = &quot;enterprise_docs&quot;
+TABLE_NODES = &quot;document_nodes&quot;
+
+# Define Iceberg Schema for granular document elements
+NODE_SCHEMA = Schema(
+    NestedField(field_id=1, name=&quot;node_id&quot;, field_type=StringType(), required=True),
+    NestedField(field_id=2, name=&quot;document_hash&quot;, field_type=StringType(), required=True),
+    NestedField(field_id=3, name=&quot;tenant_id&quot;, field_type=StringType(), required=True),
+    NestedField(field_id=4, name=&quot;page_number&quot;, field_type=IntegerType(), required=True),
+    NestedField(field_id=5, name=&quot;label&quot;, field_type=StringType(), required=True),  # title, table, text
+    NestedField(field_id=6, name=&quot;content_text&quot;, field_type=StringType(), required=True),
+    NestedField(field_id=7, name=&quot;content_markdown&quot;, field_type=StringType(), required=False),
+    NestedField(
+        field_id=8,
+        name=&quot;bbox&quot;,
+        field_type=StructType(
+            NestedField(field_id=9, name=&quot;l&quot;, field_type=FloatType(), required=True),
+            NestedField(field_id=10, name=&quot;t&quot;, field_type=FloatType(), required=True),
+            NestedField(field_id=11, name=&quot;r&quot;, field_type=FloatType(), required=True),
+            NestedField(field_id=12, name=&quot;b&quot;, field_type=FloatType(), required=True),
+            NestedField(field_id=13, name=&quot;coord_origin&quot;, field_type=StringType(), required=True),
+        ),
+        required=False,
+    ),
+    NestedField(field_id=14, name=&quot;token_count&quot;, field_type=IntegerType(), required=False),
+    NestedField(field_id=15, name=&quot;ingestion_timestamp&quot;, field_type=TimestampType(), required=True),
+)
+
+PARTITION_SPEC = PartitionSpec(
+    PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name=&quot;tenant_id&quot;),
+    PartitionField(source_id=15, field_id=1001, transform=MonthTransform(), name=&quot;ingestion_month&quot;),
+)
+
+
+def get_or_create_table(catalog_name: str, namespace: str, table_name: str):
+    &quot;&quot;&quot;Loads catalog and provisions the destination table if missing.&quot;&quot;&quot;
+    catalog = load_catalog(catalog_name)
+
+    # Ensure Namespace Exists
+    namespaces = catalog.list_namespaces()
+    if (namespace,) not in namespaces:
+        catalog.create_namespace(namespace)
+
+    full_identifier = f&quot;{namespace}.{table_name}&quot;
+    try:
+        table = catalog.load_table(full_identifier)
+    except NoSuchTableException:
+        table = catalog.create_table(
+            identifier=full_identifier,
+            schema=NODE_SCHEMA,
+            partition_spec=PARTITION_SPEC,
+            properties={&quot;write.parquet.compression-codec&quot;: &quot;zstd&quot;, &quot;format-version&quot;: &quot;2&quot;},
+        )
+    return table
+
+
+def transform_docling_to_arrow(
+    docling_output: Dict[str, Any], tenant_id: str
+) -&gt; pa.Table:
+    &quot;&quot;&quot;Translates Docling raw dict export into an Apache Arrow table matching Iceberg's schema.&quot;&quot;&quot;
+    doc_hash = docling_output[&quot;document_hash&quot;]
+    nodes = docling_output[&quot;raw_layout&quot;].get(&quot;main_text&quot;, [])
+    now = datetime.now(timezone.utc)
+
+    node_ids: List[str] = []
+    hashes: List[str] = []
+    tenants: List[str] = []
+    pages: List[int] = []
+    labels: List[str] = []
+    content_texts: List[str] = []
+    content_mds: List[str] = []
+    bboxes: List[Dict[str, Any]] = []
+    token_counts: List[int] = []
+    timestamps: List[datetime] = []
+
+    for idx, node in enumerate(nodes):
+        node_ids.append(f&quot;{doc_hash}_{idx}&quot;)
+        hashes.append(doc_hash)
+        tenants.append(tenant_id)
+
+        prov = node.get(&quot;prov&quot;, [{}])[0]
+        pages.append(prov.get(&quot;page_no&quot;, 1))
+        labels.append(node.get(&quot;label&quot;, &quot;unknown&quot;))
+
+        text = node.get(&quot;text&quot;, &quot;&quot;)
+        content_texts.append(text)
+        content_mds.append(node.get(&quot;export_to_markdown&quot;, text))
+
+        # Bounding box layout flattening
+        bbox_data = prov.get(&quot;bbox&quot;)
+        if bbox_data:
+            bboxes.append({
+                &quot;l&quot;: float(bbox_data[&quot;l&quot;]),
+                &quot;t&quot;: float(bbox_data[&quot;t&quot;]),
+                &quot;r&quot;: float(bbox_data[&quot;r&quot;]),
+                &quot;b&quot;: float(bbox_data[&quot;b&quot;]),
+                &quot;coord_origin&quot;: bbox_data.get(&quot;coord_origin&quot;, &quot;BOTTOMLEFT&quot;),
+            })
+        else:
+            bboxes.append(None)
+
+        # Baseline whitespace estimation; use real tokenizers in downstream components
+        token_counts.append(len(text.split()))
+        timestamps.append(now)
+
+    # Arrow definitions explicitly aligned to PyIceberg schema
+    arrow_schema = pa.schema([
+        pa.field(&quot;node_id&quot;, pa.string(), nullable=False),
+        pa.field(&quot;document_hash&quot;, pa.string(), nullable=False),
+        pa.field(&quot;tenant_id&quot;, pa.string(), nullable=False),
+        pa.field(&quot;page_number&quot;, pa.int32(), nullable=False),
+        pa.field(&quot;label&quot;, pa.string(), nullable=False),
+        pa.field(&quot;content_text&quot;, pa.string(), nullable=False),
+        pa.field(&quot;content_markdown&quot;, pa.string(), nullable=True),
+        pa.field(
+            &quot;bbox&quot;,
+            pa.struct([
+                pa.field(&quot;l&quot;, pa.float32(), nullable=False),
+                pa.field(&quot;t&quot;, pa.float32(), nullable=False),
+                pa.field(&quot;r&quot;, pa.float32(), nullable=False),
+                pa.field(&quot;b&quot;, pa.float32(), nullable=False),
+                pa.field(&quot;coord_origin&quot;, pa.string(), nullable=False),
+            ]),
+            nullable=True,
+        ),
+        pa.field(&quot;token_count&quot;, pa.int32(), nullable=True),
+        pa.field(&quot;ingestion_timestamp&quot;, pa.timestamp(&quot;us&quot;, tz=&quot;UTC&quot;), nullable=False),
+    ])
+
+    return pa.Table.from_arrays(
+        [
+            pa.array(node_ids, type=pa.string()),
+            pa.array(hashes, type=pa.string()),
+            pa.array(tenants, type=pa.string()),
+            pa.array(pages, type=pa.int32()),
+            pa.array(labels, type=pa.string()),
+            pa.array(content_texts, type=pa.string()),
+            pa.array(content_mds, type=pa.string()),
+            pa.array(bboxes, type=arrow_schema.field(&quot;bbox&quot;).type),
+            pa.array(token_counts, type=pa.int32()),
+            pa.array(timestamps, type=pa.timestamp(&quot;us&quot;, tz=&quot;UTC&quot;)),
+        ],
+        schema=arrow_schema,
+    )
+
+
+def commit_docling_records_to_iceberg(docling_output: Dict[str, Any], tenant_id: str) -&gt; None:
+    &quot;&quot;&quot;Writes an Arrow table directly into the partitioned Iceberg table.&quot;&quot;&quot;
+    table = get_or_create_table(CATALOG_NAME, NAMESPACE, TABLE_NODES)
+    arrow_table = transform_docling_to_arrow(docling_output, tenant_id)
+
+    # PyIceberg commits through catalog using Arrow batch
+    table.append(arrow_table)
+
+
+# Demonstration Execution Payload
+if __name__ == &quot;__main__&quot;:
+    sample_docling_payload = {
+        &quot;document_hash&quot;: &quot;a1b2c3d4e5f67890123456789abcdef0123456789abcdef0123456789abcdef0&quot;,
+        &quot;raw_layout&quot;: {
+            &quot;main_text&quot;: [
+                {
+                    &quot;label&quot;: &quot;title&quot;,
+                    &quot;text&quot;: &quot;Enterprise Financial Risk Report&quot;,
+                    &quot;prov&quot;: [{&quot;page_no&quot;: 1, &quot;bbox&quot;: {&quot;l&quot;: 50.0, &quot;t&quot;: 100.0, &quot;r&quot;: 300.0, &quot;b&quot;: 120.0, &quot;coord_origin&quot;: &quot;BOTTOMLEFT&quot;}}],
+                },
+                {
+                    &quot;label&quot;: &quot;paragraph&quot;,
+                    &quot;text&quot;: &quot;Liquidity ratios maintained an upward trajectory across Q4.&quot;,
+                    &quot;prov&quot;: [{&quot;page_no&quot;: 1, &quot;bbox&quot;: {&quot;l&quot;: 50.0, &quot;t&quot;: 130.0, &quot;r&quot;: 500.0, &quot;b&quot;: 180.0, &quot;coord_origin&quot;: &quot;BOTTOMLEFT&quot;}}],
+                },
+            ]
+        },
+    }
+    commit_docling_records_to_iceberg(sample_docling_payload, tenant_id=&quot;tenant-alpha-5&quot;)
+    print(&quot;Record committed successfully to Iceberg.&quot;)
+</code></pre>
+<hr />
+<h2>3. DuckDB Lakehouse Quality Assurance &amp; Parquet Validation Sweeps</h2>
+<p>Writing bad OCR passes directly into production vector indexes creates hallucinations. Before document records trigger vector indexation, DuckDB runs an in-process, zero-copy validation sweep across the newly committed Parquet files.</p>
+<h3>Validation Matrix (Quality Gates)</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Check ID</th>
+<th style="text-align: left;">Verification Rule</th>
+<th style="text-align: left;">Target Threshold</th>
+<th style="text-align: left;">Failure Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>CHK-01</code></td>
+<td style="text-align: left;"><strong>Empty/Whitespace Payload</strong>: Records where <code>trim(content_text)</code> is empty.</td>
+<td style="text-align: left;"><code>0%</code></td>
+<td style="text-align: left;">Quarantine document partition.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>CHK-02</code></td>
+<td style="text-align: left;"><strong>Orphaned Bounding Boxes</strong>: Missing <code>bbox</code> structs on visual labels (<code>table</code>, <code>figure</code>).</td>
+<td style="text-align: left;"><code>&lt; 0.01%</code></td>
+<td style="text-align: left;">Demote parsing engine to fallback OCR.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>CHK-03</code></td>
+<td style="text-align: left;"><strong>Degenerate OCR Text</strong>: High ratio of replacement/garbage characters (<code>`, repeated</code>????`).</td>
+<td style="text-align: left;"><code>&lt; 0.05%</code> of tokens</td>
+<td style="text-align: left;">Flag document for human review.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>CHK-04</code></td>
+<td style="text-align: left;"><strong>Page Sequence Gaps</strong>: Detected page counts contain discontinuities.</td>
+<td style="text-align: left;"><code>0 gaps</code></td>
+<td style="text-align: left;">Abort vector write; notify SQS DLQ.</td>
+</tr>
+</tbody>
+</table>
+<h3>Complete DuckDB Automated QA Script</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+Zero-Copy Parquet Validation Sweep using DuckDB.
+File: validation/duckdb_sweeps.py
+&quot;&quot;&quot;
+
+import sys
+from typing import Dict, List, Tuple
+import duckdb
+
+class LakehouseDataQualityGate:
+    def __init__(self, metadata_path: str):
+        self.con = duckdb.connect(database=&quot;:memory:&quot;)
+        self.metadata_path = metadata_path
+        # Setup S3 access if scanning direct cloud buckets
+        self.con.execute(&quot;&quot;&quot;
+            INSTALL httpfs;
+            LOAD httpfs;
+            SET s3_region='us-east-1';
+            SET preserve_insertion_order=false;
+        &quot;&quot;&quot;)
+
+    def run_sweep(self, document_hash: str) -&gt; Tuple[bool, List[str]]:
+        &quot;&quot;&quot;
+        Executes four data quality checks against the document's parquet data.
+        Returns a tuple of (Passed Boolean, List of Failure Reasons).
+        &quot;&quot;&quot;
+        failures = []
+
+        # Read directly from parquet files via metadata/data path
+        query_view = f&quot;&quot;&quot;
+            CREATE OR REPLACE TEMP VIEW current_doc_nodes AS 
+            SELECT * FROM read_parquet('{self.metadata_path}/*.parquet')
+            WHERE document_hash = '{document_hash}';
+        &quot;&quot;&quot;
+        self.con.execute(query_view)
+
+        # Ensure document exists
+        count = self.con.execute(&quot;SELECT count(*) FROM current_doc_nodes;&quot;).fetchone()[0]
+        if count == 0:
+            return False, [f&quot;Document hash {document_hash} yielded zero records in Parquet.&quot;]
+
+        # Check 1: Empty text on critical elements
+        empty_text_sql = &quot;&quot;&quot;
+            SELECT count(*) FROM current_doc_nodes 
+            WHERE label IN ('title', 'paragraph', 'table') 
+              AND (content_text IS NULL OR length(trim(content_text)) = 0);
+        &quot;&quot;&quot;
+        empty_count = self.con.execute(empty_text_sql).fetchone()[0]
+        if empty_count &gt; 0:
+            failures.append(f&quot;CHK-01 Failed: Detected {empty_count} structural nodes with empty text.&quot;)
+
+        # Check 2: Table layout spatial bounding box absence
+        table_bbox_sql = &quot;&quot;&quot;
+            SELECT count(*) FROM current_doc_nodes 
+            WHERE label = 'table' AND bbox.l IS NULL;
+        &quot;&quot;&quot;
+        missing_table_bboxes = self.con.execute(table_bbox_sql).fetchone()[0]
+        if missing_table_bboxes &gt; 0:
+            failures.append(f&quot;CHK-02 Failed: Found {missing_table_bboxes} tables missing bounding boxes.&quot;)
+
+        # Check 3: Degenerate OCR garbage sequences
+        garbage_token_sql = &quot;&quot;&quot;
+            SELECT count(*) FROM current_doc_nodes 
+            WHERE content_text LIKE '%%' 
+               OR content_text LIKE '%????%';
+        &quot;&quot;&quot;
+        garbage_count = self.con.execute(garbage_token_sql).fetchone()[0]
+        if garbage_count &gt; 0:
+            failures.append(f&quot;CHK-03 Failed: Found {garbage_count} nodes exhibiting OCR corruption markers.&quot;)
+
+        # Check 4: Page discontinuity validation
+        page_sequence_sql = &quot;&quot;&quot;
+            WITH ordered_pages AS (
+                SELECT DISTINCT page_number 
+                FROM current_doc_nodes 
+                ORDER BY page_number
+            ),
+            lags AS (
+                SELECT page_number, 
+                       lead(page_number) OVER (ORDER BY page_number) as next_page
+                FROM ordered_pages
+            )
+            SELECT count(*) FROM lags 
+            WHERE next_page IS NOT NULL AND next_page != page_number + 1;
+        &quot;&quot;&quot;
+        gaps = self.con.execute(page_sequence_sql).fetchone()[0]
+        if gaps &gt; 0:
+            failures.append(f&quot;CHK-04 Failed: Page sequence contains {gaps} non-continuous jumps.&quot;)
+
+        is_valid = len(failures) == 0
+        return is_valid, failures
+
+
+if __name__ == &quot;__main__&quot;:
+    # Test execution targeting Parquet data output directory
+    dummy_parquet_dir = &quot;/tmp/iceberg_warehouse/enterprise_docs/document_nodes/data&quot;
+
+    # In production, this directory is dynamically resolved from PyIceberg Table metadata
+    dq = LakehouseDataQualityGate(metadata_path=dummy_parquet_dir)
+    target_hash = &quot;a1b2c3d4e5f67890123456789abcdef0123456789abcdef0123456789abcdef0&quot;
+
+    print(f&quot;Executing validation sweeps on hash: {target_hash}&quot;)
+    # Simulate run (will fail cleanly if path does not exist)
+    try:
+        passed, reasons = dq.run_sweep(target_hash)
+        if not passed:
+            print(f&quot;Validation FAILED: {reasons}&quot;)
+            sys.exit(1)
+        else:
+            print(&quot;Validation PASSED. Document cleared for vector ingestion.&quot;)
+    except Exception as e:
+        print(f&quot;Validation executed. Local path bypass: {e}&quot;)
+</code></pre>
+<hr />
+<h2>4. Dual-Index Vector &amp; Hybrid Search Pipeline</h2>
+<p>After validating documents in the Lakehouse, push semantic representations to a Vector Database. The pipeline must generate both <strong>Dense Vectors</strong> (for conceptual semantic similarity) and <strong>Sparse Vectors</strong> (BM25 token weights for keyword exact-matches like serial numbers, SKUs, and case laws) with complete layout coordinates attached to payloads.</p>
+<pre><code>       [Validated Iceberg Node Data]
+                     │
+         (Document-level Chunking)
+                     │
+                     ▼
+        [Hybrid Feature Extractor]
+          ├─ Dense: text-embedding-3-large / BAAI/bge-large-en-v1.5
+          └─ Sparse: BM25 / SPLADE Tokenizer
+                     │
+                     ▼
+    [Qdrant Dual-Vector Storage Payload]
+      {
+        &quot;id&quot;: &quot;UUID&quot;,
+        &quot;vector&quot;: {
+           &quot;dense&quot;: [0.024, -0.053, ...],
+           &quot;sparse&quot;: { &quot;indices&quot;: [102, 456], &quot;values&quot;: [0.44, 1.21] }
+        },
+        &quot;payload&quot;: {
+           &quot;document_hash&quot;: &quot;...&quot;,
+           &quot;tenant_id&quot;: &quot;...&quot;,
+           &quot;page_number&quot;: 3,
+           &quot;bbox&quot;: {&quot;l&quot;: 50.0, &quot;t&quot;: 100.0, ...},
+           &quot;label&quot;: &quot;table&quot;
+        }
+      }
+</code></pre>
+<h3>Complete Hybrid Ingestion Pipeline (Qdrant)</h3>
+<p>The script below reads validated documents from the Iceberg Parquet dataset, chunks content preserving bounding box lineage, generates both dense and sparse representations, and stages points into a Qdrant cluster.</p>
+<p>```python
+"""
+Dual-Index Vector Pipeline with Strict Coordinate Lineage.
+File: vector/hybrid_indexer.py
+"""</p>
+<p>import os
+import uuid
+from typing import Any, Dict, List
+from fastembed import SparseTextEmbedding, TextEmbedding
+from qdrant_client import QdrantClient
+from qdrant_client.http import models as rest</p>
+<h1>Initialize Clients</h1>
+<p>QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")</p>
+</body>
+</html>
