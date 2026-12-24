@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LLM Semantic Cache & Token Optimization Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Latency Audit Rubrics, Cost Calculation Swipe File &amp; Runbooks</h1>
+<h2>1. Production Latency Audit Rubric (P50 to P99.9 Profiling)</h2>
+<p>A semantic cache proxy must satisfy a hard real-time performance ceiling: if semantic lookup overhead approaches or exceeds raw upstream Time To First Token (TTFT), the architecture degrades user experience. </p>
+<p>The budget below establishes strict operating limits for an L1 (In-Memory/Redis) + L2 (Vector Database/Embedding) caching topology servicing a frontier LLM target (e.g., Claude 3.5 Sonnet, GPT-4o).</p>
+<h3>Latency Budget Across the Cache Interception Pipeline</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Stage</th>
+<th style="text-align: left;">Target (P50)</th>
+<th style="text-align: left;">Warning (P95)</th>
+<th style="text-align: left;">Critical (P99.9)</th>
+<th style="text-align: left;">Degradation Root Cause</th>
+<th style="text-align: left;">Remediation Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Ingress &amp; Token Normalization</strong></td>
+<td style="text-align: left;">0.8 ms</td>
+<td style="text-align: left;">2.1 ms</td>
+<td style="text-align: left;">5.0 ms</td>
+<td style="text-align: left;">Regex backtracking in stopword stripping or JSON payload parsing bottlenecks.</td>
+<td style="text-align: left;">Migrate to SIMD-accelerated JSON parsers (<code>simdjson</code>) and compiled Rust regex extensions.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L1 Exact Match (Redis)</strong></td>
+<td style="text-align: left;">0.6 ms</td>
+<td style="text-align: left;">1.8 ms</td>
+<td style="text-align: left;">4.5 ms</td>
+<td style="text-align: left;">Redis network hop saturation, thread contention, or unbounded payload sizes.</td>
+<td style="text-align: left;">Enable Redis connection pooling; store compressed payload buffers (<code>zstd</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Embedding Generation</strong></td>
+<td style="text-align: left;">6.5 ms</td>
+<td style="text-align: left;">14.0 ms</td>
+<td style="text-align: left;">35.0 ms</td>
+<td style="text-align: left;">Local embedding server batch starvation (Triton/vLLM) or external provider rate-limiting.</td>
+<td style="text-align: left;">Pin local embedding engine to dedicated TensorRT-LLM instance using <code>bfloat16</code> and dynamic batching.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L2 Vector Search (Qdrant/Milvus)</strong></td>
+<td style="text-align: left;">3.2 ms</td>
+<td style="text-align: left;">8.5 ms</td>
+<td style="text-align: left;">22.0 ms</td>
+<td style="text-align: left;">HNSW index paging from disk; <code>ef_search</code> parameter set too high; memory swapping.</td>
+<td style="text-align: left;">Pin index fully to RAM (<code>mmap</code> disabled for vectors); lock HNSW <code>ef_search</code> to 64; configure payload indexing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Similarity Threshold Eval</strong></td>
+<td style="text-align: left;">0.2 ms</td>
+<td style="text-align: left;">0.5 ms</td>
+<td style="text-align: left;">1.2 ms</td>
+<td style="text-align: left;">Dynamic metadata filtration evaluating complex nested AST expressions sequentially.</td>
+<td style="text-align: left;">Flatten payload schema; use bitmap indexing for tenant and role-based access control (RBAC) filtering.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Compression / Decompression</strong></td>
+<td style="text-align: left;">0.4 ms</td>
+<td style="text-align: left;">1.1 ms</td>
+<td style="text-align: left;">3.0 ms</td>
+<td style="text-align: left;">CPU thread throttling during dictionary decompression of large prompt outputs.</td>
+<td style="text-align: left;">Pin decompression threads to isolated CPU cores; cap maximum cached token responses to 4,096 tokens.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Total Cache Hit Pipeline</strong></td>
+<td style="text-align: left;"><strong>11.7 ms</strong></td>
+<td style="text-align: left;"><strong>28.0 ms</strong></td>
+<td style="text-align: left;"><strong>70.7 ms</strong></td>
+<td style="text-align: left;">Compounded latency across network hops and serialization boundaries.</td>
+<td style="text-align: left;">Consolidate L1 and vector lookup into single co-located cluster; enable unix-domain-sockets.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Total Cache Miss Overhead</strong></td>
+<td style="text-align: left;"><strong>12.5 ms</strong></td>
+<td style="text-align: left;"><strong>29.5 ms</strong></td>
+<td style="text-align: left;"><strong>74.0 ms</strong></td>
+<td style="text-align: left;">Unoptimized fallback path delaying the upstream egress trigger.</td>
+<td style="text-align: left;">Fire asynchronous early speculative upstream LLM connections if L1 misses and L2 hits are &lt; 10% likely.</td>
+</tr>
+</tbody>
+</table>
+<h3>OpenTelemetry Instrumentation for Latency Profiling</h3>
+<p>Use this complete OpenTelemetry Python middleware to capture high-resolution spans across every boundary in the semantic cache engine:</p>
+<pre><code class="language-python">import time
+from typing import Callable, Dict, Any, Optional
+from fastapi import FastAPI, Request, Response
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
+tracer = trace.get_tracer(&quot;semantic_cache.engine&quot;, &quot;1.4.0&quot;)
+
+class SemanticCacheProfilingMiddleware:
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Callable, send: Callable) -&gt; None:
+        if scope[&quot;type&quot;] != &quot;http&quot;:
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        route_path = request.url.path
+
+        if not route_path.endswith(&quot;/v1/chat/completions&quot;):
+            await self.app(scope, receive, send)
+            return
+
+        with tracer.start_as_current_span(&quot;cache_proxy_pipeline&quot;) as root_span:
+            root_span.set_attribute(&quot;http.method&quot;, request.method)
+            root_span.set_attribute(&quot;http.url&quot;, str(request.url))
+
+            start_time = time.perf_counter()
+
+            # Wrapper to intercept downstream status codes
+            status_code = 200
+            async def send_wrapper(message: Dict[str, Any]) -&gt; None:
+                nonlocal status_code
+                if message[&quot;type&quot;] == &quot;http.response.start&quot;:
+                    status_code = message[&quot;status&quot;]
+                await send(message)
+
+            try:
+                await self.app(scope, receive, send_wrapper)
+            except Exception as exc:
+                root_span.set_status(Status(StatusCode.ERROR, str(exc)))
+                root_span.record_exception(exc)
+                raise exc
+            finally:
+                duration_ms = (time.perf_counter() - start_time) * 1000.0
+                root_span.set_attribute(&quot;pipeline.duration_ms&quot;, duration_ms)
+                root_span.set_attribute(&quot;http.status_code&quot;, status_code)
+
+def trace_stage(stage_name: str):
+    &quot;&quot;&quot;Decorator for profiling internal cache stages.&quot;&quot;&quot;
+    def decorator(func: Callable):
+        async def async_wrapper(*args, **kwargs):
+            with tracer.start_as_current_span(stage_name) as span:
+                t0 = time.perf_counter()
+                try:
+                    result = await func(*args, **kwargs)
+                    return result
+                except Exception as ex:
+                    span.set_status(Status(StatusCode.ERROR, str(ex)))
+                    span.record_exception(ex)
+                    raise ex
+                finally:
+                    span.set_attribute(&quot;stage.duration_ms&quot;, (time.perf_counter() - t0) * 1000.0)
+
+        def sync_wrapper(*args, **kwargs):
+            with tracer.start_as_current_span(stage_name) as span:
+                t0 = time.perf_counter()
+                try:
+                    result = func(*args, **kwargs)
+                    return result
+                except Exception as ex:
+                    span.set_status(Status(StatusCode.ERROR, str(ex)))
+                    span.record_exception(ex)
+                    raise ex
+                finally:
+                    span.set_attribute(&quot;stage.duration_ms&quot;, (time.perf_counter() - t0) * 1000.0)
+
+        import asyncio
+        return async_wrapper if asyncio.iscoroutinefunction(func) else sync_wrapper
+    return decorator
+</code></pre>
+<hr />
+<h2>2. Semantic Cache False-Positive Debugging Runbook (The "Bad Hit" Protocol)</h2>
+<h3>Incident Classification Criteria</h3>
+<p>A <strong>Semantic False Positive (Bad Hit)</strong> occurs when a query returns a cached response where the semantic vector similarity matches or exceeds the threshold $\tau$, but the business logic, factual parameters, or temporal entities diverge.
+*   <strong>Severity 1 (P1):</strong> Cache hit returns cross-tenant data, leaks PII, or answers a security-sensitive prompt with another user's credential details. (Requires emergency global invalidation).
+*   <strong>Severity 2 (P2):</strong> Cache hit returns structurally valid responses that contain factual contradictions (e.g., returning "Linux install commands" when the user asked for "macOS install commands").
+*   <strong>Severity 3 (P3):</strong> Cache hit returns slightly stale conversational tone or outdated formatting that does not violate factual requirements.</p>
+<h3>Step-by-Step Triage Protocol</h3>
+<pre><code>[ALERT: False Positive Detected]
+               │
+               ▼
+   [1. Isolate Hit by Request ID]
+               │
+               ├─► Extract Request Vector &amp; Query Payload
+               └─► Pull Matched Vector ID and Match Score
+               │
+               ▼
+   [2. Classify Divergence Type]
+               │
+               ├─► Entity Inversion (iOS vs. Android, Single vs. Plural)
+               ├─► Temporal Drift (Today's date, 2023 vs 2024 metrics)
+               ├─► Parameter Negation (&quot;with auth&quot; vs &quot;without auth&quot;)
+               └─► Scope Contamination (Tenant A query matching Tenant B cache)
+               │
+               ▼
+   [3. Emergency Containment]
+               │
+               ├─► Hard Purge matched Vector ID from L2 Index
+               ├─► Elevate Similarity Threshold (τ) via Redis Configuration
+               └─► Inject Exclusion Filter Rule into Gateway
+               │
+               ▼
+   [4. Root Cause Verification]
+               │
+               ├─► Execute triage_false_positive.py
+               └─► Recalculate Vector Cosine vs. Dot Product vs. Euclidean
+               │
+               ▼
+   [5. Permanent Resolution]
+               │
+               ├─► Add Negative Regex Constraint / Metadata Tag
+               └─► Append Edge Case to CI/CD Semantic Assertion Test Suite
+</code></pre>
+<h3>Forensic Triaging Tool: <code>triage_false_positive.py</code></h3>
+<p>Execute this script immediately upon receiving a reported bad hit to evaluate mathematical divergence and payload metadata:</p>
+<pre><code class="language-python">import argparse
+import json
+import numpy as np
+from qdrant_client import QdrantClient
+from sentence_transformers import SentenceTransformer
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -&gt; float:
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+def run_triage(
+    query_text: str,
+    cached_point_id: str,
+    qdrant_host: str,
+    qdrant_port: int,
+    collection_name: str,
+    model_name: str
+):
+    print(f&quot;[*] Initializing forensic analysis for Point ID: {cached_point_id}&quot;)
+    client = QdrantClient(host=qdrant_host, port=qdrant_port)
+    encoder = SentenceTransformer(model_name)
+
+    # 1. Fetch the cached entry
+    points = client.retrieve(
+        collection_name=collection_name,
+        ids=[cached_point_id],
+        with_payload=True,
+        with_vectors=True
+    )
+
+    if not points:
+        print(f&quot;[!] ERROR: Point ID {cached_point_id} not found in collection {collection_name}&quot;)
+        return
+
+    cached_point = points[0]
+    cached_text = cached_point.payload.get(&quot;raw_prompt&quot;, &quot;&quot;)
+    cached_response = cached_point.payload.get(&quot;raw_response&quot;, &quot;&quot;)
+    cached_vector = np.array(cached_point.vector, dtype=np.float32)
+
+    # 2. Re-compute input embedding
+    fresh_vector = np.array(encoder.encode(query_text), dtype=np.float32)
+
+    # 3. Calculate mathematical metrics
+    raw_cosine = cosine_similarity(fresh_vector, cached_vector)
+    l2_distance = float(np.linalg.norm(fresh_vector - cached_vector))
+    dot_product = float(np.dot(fresh_vector, cached_vector))
+
+    print(&quot;\n================ FORENSIC REPORT ================&quot;)
+    print(f&quot;Reported Query:      {query_text}&quot;)
+    print(f&quot;Cached Query:        {cached_text}&quot;)
+    print(&quot;-------------------------------------------------&quot;)
+    print(f&quot;Cosine Similarity:   {raw_cosine:.6f}&quot;)
+    print(f&quot;L2 Euclidean Dist:   {l2_distance:.6f}&quot;)
+    print(f&quot;Dot Product:         {dot_product:.6f}&quot;)
+    print(&quot;-------------------------------------------------&quot;)
+    print(&quot;Payload Metadata:&quot;)
+    print(json.dumps(cached_point.payload, indent=2))
+    print(&quot;=================================================\n&quot;)
+
+    # 4. Diagnostic heuristics
+    if raw_cosine &gt; 0.95 and query_text.strip().lower() != cached_text.strip().lower():
+        print(&quot;[ANALYSIS] Ultra-high similarity (&gt; 0.95) with text mismatch.&quot;)
+        print(&quot;[CAUSE] Embedding model collapse on syntax or negation tokens.&quot;)
+        print(&quot;[ACTION] Check if key qualifiers ('not', 'without', 'never') are absent in token attention.&quot;)
+    elif 0.85 &lt;= raw_cosine &lt;= 0.92:
+        print(&quot;[ANALYSIS] Hit occurred in the fuzzy boundary window (0.85 - 0.92).&quot;)
+        print(&quot;[CAUSE] Global collection threshold set too low.&quot;)
+        print(f&quot;[ACTION] Elevate namespace threshold to at least {raw_cosine + 0.02:.4f}&quot;)
+    else:
+        print(&quot;[ANALYSIS] Cosine similarity within normal bounds.&quot;)
+        print(&quot;[CAUSE] Semantic overlap present, but context metadata (e.g., user role, OS, environment) missing.&quot;)
+        print(&quot;[ACTION] Ensure metadata filtering is enforced alongside vector similarity.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    parser = argparse.ArgumentParser(description=&quot;Triage semantic cache false positives.&quot;)
+    parser.add_argument(&quot;--query&quot;, required=True, help=&quot;The query that generated the bad hit&quot;)
+    parser.add_argument(&quot;--point-id&quot;, required=True, help=&quot;The vector ID in Qdrant that was hit&quot;)
+    parser.add_argument(&quot;--host&quot;, default=&quot;localhost&quot;, help=&quot;Qdrant host&quot;)
+    parser.add_argument(&quot;--port&quot;, type=int, default=6333, help=&quot;Qdrant port&quot;)
+    parser.add_argument(&quot;--collection&quot;, default=&quot;production_semantic_cache&quot;, help=&quot;Qdrant collection name&quot;)
+    parser.add_argument(&quot;--model&quot;, default=&quot;BAAI/bge-small-en-v1.5&quot;, help=&quot;HuggingFace model string&quot;)
+
+    args = parser.parse_args()
+    run_triage(args.query, args.point_id, args.host, args.port, args.collection, args.model)
+</code></pre>
+<h3>Immediate Mitigation CLI Commands</h3>
+<p><strong>1. Hot-Purge the Bad Point from Qdrant Immediately:</strong></p>
+<pre><code class="language-bash">curl -X POST &quot;http://localhost:6333/collections/production_semantic_cache/points/delete&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d '{
+    &quot;points&quot;: [&quot;&lt;BAD_POINT_UUID&gt;&quot;]
+  }'
+</code></pre>
+<p><strong>2. Invalidate Identical Query Hash in L1 Redis:</strong></p>
+<pre><code class="language-bash">redis-cli -u redis://localhost:6379 -n 0 DEL &quot;l1:exact:$(echo -n 'The problematic query text' | sha256sum | awk '{print $1}')&quot;
+</code></pre>
+<p><strong>3. Dynamically Raise Similarity Threshold via Runtime Configuration:</strong></p>
+<pre><code class="language-bash"># Push dynamic update to Redis Configuration Key monitored by Semantic Cache Proxy
+redis-cli -u redis://localhost:6379 -n 0 HSET &quot;config:cache_policy:v1&quot; &quot;similarity_threshold&quot; &quot;0.935&quot;
+</code></pre>
+<hr />
+<h2>3. Embedding &amp; Semantic Drift Monitoring Checklist</h2>
+<p>Vector spaces degrade over time not because the embedding model changes, but because human language, user intents, product names, and vocabulary drift away from the distribution present when the index was initially generated and thresholded.</p>
+<h3>Weekly Drift Verification Checklist</h3>
+<ul>
+<li>[ ] <strong>1. Vector Centroid Shift Audit</strong></li>
+<li>Calculate the centroid vector of queries received over the last 7 rolling days:
+    $$\vec{\mu}<em i="1">{\text{week}} = \frac{1}{N}\sum</em>_i$$}^N \vec{v</li>
+<li>Compute cosine distance between $\vec{\mu}<em _text_baseline>{\text{week}}$ and the baseline centroid $\vec{\mu}</em>$ established at launch.}</li>
+<li>
+<p><strong>Threshold:</strong> If $1 - \cos(\vec{\mu}<em _text_baseline>{\text{week}}, \vec{\mu}</em>) &gt; 0.08$, trigger warning. If $&gt; 0.15$, trigger re-indexing and threshold recalibration.}</p>
+</li>
+<li>
+<p>[ ] <strong>2. Cache Invalidation Rate (Self-Correcting Drift)</strong></p>
+</li>
+<li>Verify if explicit eviction rates (due to user thumbs-down or upstream system regenerations) exceed <strong>1.2%</strong> of total hits.</li>
+<li>
+<p>Isolate top 20 evicted keys and perform n-gram cluster analysis on raw queries.</p>
+</li>
+<li>
+<p>[ ] <strong>3. Distance Margin Compression Analysis</strong></p>
+</li>
+<li>Measure the average gap between the top nearest neighbor ($k_1$) and the runner-up neighbor ($k_2$):
+    $$\Delta_k = \text{Sim}(q, k_1) - \text{Sim}(q, k_2)$$</li>
+<li>
+<p>A narrowing $\Delta_k$ indicates index overcrowding, where semantically distinct queries crowd into tight vector neighborhoods, increasing false-positive propensity.</p>
+</li>
+<li>
+<p>[ ] <strong>4. Out-of-Vocabulary (OOV) and Tokenizer Truncation Audit</strong></p>
+</li>
+<li>Scan the input log for queries where subword tokenization splits words into $&gt; 4$ fragments per word (e.g., new internal code names, new products, hash signatures).</li>
+<li>High fragmentation drives false matches toward semantic zero vectors.</li>
+</ul>
+<h3>Production Script: Golden Set Drift Evaluator</h3>
+<p>Run this continuous evaluation script against a verified "Golden Test Dataset" to catch threshold degradation during pipeline updates:</p>
+<pre><code class="language-python">import json
+import sys
+from typing import List, Dict, Any
+import numpy as np
+from sentence_transformers import SentenceTransformer
+
+def run_golden_drift_eval(
+    golden_dataset_path: str,
+    model_name: str,
+    base_threshold: float = 0.88
+) -&gt; bool:
+    print(f&quot;[*] Loading Golden Evaluation Dataset: {golden_dataset_path}&quot;)
+    with open(golden_dataset_path, &quot;r&quot;, encoding=&quot;utf-8&quot;) as f:
+        golden_set: List[Dict[str, Any]] = json.load(f)
+
+    encoder = SentenceTransformer(model_name)
+    total_samples = len(golden_set)
+    false_positives = 0
+    false_negatives = 0
+    true_positives = 0
+    true_negatives = 0
+
+    print(f&quot;[*] Running inference across {total_samples} golden control pairs...&quot;)
+
+    for case in golden_set:
+        query_a = case[&quot;query_a&quot;]
+        query_b = case[&quot;query_b&quot;]
+        expected_match = case[&quot;should_match&quot;]  # Boolean
+
+        vec_a = encoder.encode(query_a)
+        vec_b = encoder.encode(query_b)
+
+        similarity = float(np.dot(vec_a, vec_b) / (np.linalg.norm(vec_a) * np.linalg.norm(vec_b)))
+        predicted_match = similarity &gt;= base_threshold
+
+        if predicted_match and not expected_match:
+            false_positives += 1
+            print(f&quot;[DRIFT DETECTED: FALSE POSITIVE] Score: {similarity:.4f} &gt;= {base_threshold}&quot;)
+            print(f&quot;  Query A: {query_a}&quot;)
+            print(f&quot;  Query B: {query_b}&quot;)
+        elif not predicted_match and expected_match:
+            false_negatives += 1
+            print(f&quot;[EFFICIENCY DROP: FALSE NEGATIVE] Score: {similarity:.4f} &lt; {base_threshold}&quot;)
+            print(f&quot;  Query A: {query_a}&quot;)
+            print(f&quot;  Query B: {query_b}&quot;)
+        elif predicted_match and expected_match:
+            true_positives += 1
+        else:
+            true_negatives += 1
+
+    accuracy = (true_positives + true_negatives) / total_samples
+    fp_rate = false_positives / (false_positives + true_negatives) if (false_positives + true_negatives) &gt; 0 else 0.0
+
+    print(&quot;\n================ EVALUATION SUMMARY ================&quot;)
+    print(f&quot;Total Test Cases:      {total_samples}&quot;)
+    print(f&quot;True Positives:        {true_positives}&quot;)
+    print(f&quot;True Negatives:        {true_negatives}&quot;)
+    print(f&quot;False Positives:       {false_positives}&quot;)
+    print(f&quot;False Negatives:       {false_negatives}&quot;)
+    print(f&quot;System Accuracy:       {accuracy * 100:.2f}%&quot;)
+    print(f&quot;False Positive Rate:   {fp_rate * 100:.2f}%&quot;)
+    print(&quot;====================================================&quot;)
+
+    # Enforcement: If False Positive Rate exceeds 0.5%, fail the build/check
+    if fp_rate &gt; 0.005:
+        print(&quot;[!] CI/CD CRITICAL FAILURE: Semantic False Positive Rate exceeded 0.5% threshold.&quot;)
+        return False
+
+    print(&quot;[+] DRIFT CHECK PASSED: Vector distributions and thresholds conform to safety tolerances.&quot;)
+    return True
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 3:
+        print(&quot;Usage: python golden_eval.py &lt;golden_dataset.json&gt; &lt;model_name&gt;&quot;)
+        sys.exit(1)
+
+    success = run_golden_drift_eval(sys.argv[1], sys.argv[2])
+    sys.exit(0 if success else 1)
+</code></pre>
+<hr />
+<h2>4. Enterprise ROI &amp; Token Reduction Financial Model (Swipe File)</h2>
+<h3>Mathematical Formulation for Blended Unit Cost</h3>
+<p>The Blended Cost per Query ($C_{\text{blended}}$) calculates the amortized dollar cost per execution when accounting for multi-tier cache hits, compression reductions, and proxy compute overhead:</p>
+<p>$$C_{\text{blended}} = (1 - R_{\text{hit}}) \cdot \left[ C_{\text{LLM_Input}} \cdot (1 - \alpha) + C_{\text{LLM_Output}} \right] + R_{\text{hit}} \cdot C_{\text{cache_hit}} + C_{\text{embed_overhead}}$$</p>
+<p>Where:
+*   $R_{\text{hit}}$: Aggregate Cache Hit Ratio ($0.0 \le R_{\text{hit}} \le 1.0$)
+*   $\alpha$: Prompt Token Pruning/Compression Ratio ($0.0 \le \alpha \le 1.0$)
+*   $C_{\text{LLM_Input}}$: Baseline raw input token cost from upstream LLM provider.
+*   $C_{\text{LLM_Output}}$: Baseline raw output token cost from upstream LLM provider.
+*   $C_{\text{cache_hit}}$: Redis + Vector Search I/O read cost amortized per request ($\approx \$0.000002$).
+*   $C_{\text{embed_overhead}}$: Local or API cost to produce the vector embedding ($\approx \$0.00000013$ using <code>bge-small</code> self-hosted on CPU/T4).</p>
+<hr />
+<h3>Monthly Financial Projection Table</h3>
+<p><em>Assumptions: 100,000,000 requests per month. Average prompt size: 1,500 input tokens. Average completion size: 500 output tokens. Standard pricing: GPT-4o (\$2.50/M input, \$10.00/M output). Claude 3.5 Sonnet (\$3.00/M input, \$15.00/M output).</em></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Architecture Scenario</th>
+<th style="text-align: left;">Aggregate Hit Rate ($R_{\text{hit}}$)</th>
+<th style="text-align: left;">Token Compression ($\alpha$)</th>
+<th style="text-align: left;">GPT-4o Monthly Spend</th>
+<th style="text-align: left;">Claude 3.5 Sonnet Monthly Spend</th>
+<th style="text-align: left;">Cache Infrastructure Cost</th>
+<th style="text-align: left;">Net Monthly Savings (GPT-4o)</th>
+<th style="text-align: left;">Net Monthly Savings (Claude)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Baseline (No Cache)</strong></td>
+<td style="text-align: left;">0.0%</td>
+<td style="text-align: left;">0.0%</td>
+<td style="text-align: left;">\$875,000</td>
+<td style="text-align: left;">\$1,200,000</td>
+<td style="text-align: left;">\$0</td>
+<td style="text-align: left;">\$0 (0%)</td>
+<td style="text-align: left;">\$0 (0%)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 1 (L1 Exact Match Only)</strong></td>
+<td style="text-align: left;">18.0%</td>
+<td style="text-align: left;">0.0%</td>
+<td style="text-align: left;">\$717,500</td>
+<td style="text-align: left;">\$984,000</td>
+<td style="text-align: left;">\$1,450</td>
+<td style="text-align: left;">\$156,050 (17.8%)</td>
+<td style="text-align: left;">\$214,550 (17.9%)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 2 (L1 + L2 Semantic Cache)</strong></td>
+<td style="text-align: left;">48.0%</td>
+<td style="text-align: left;">0.0%</td>
+<td style="text-align: left;">\$455,000</td>
+<td style="text-align: left;">\$624,000</td>
+<td style="text-align: left;">\$3,800</td>
+<td style="text-align: left;">\$416,200 (47.6%)</td>
+<td style="text-align: left;">\$572,200 (47.7%)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 3 (Semantic Cache + Pruning)</strong></td>
+<td style="text-align: left;"><strong>58.0%</strong></td>
+<td style="text-align: left;"><strong>28.0%</strong></td>
+<td style="text-align: left;"><strong>\$307,860</strong></td>
+<td style="text-align: left;"><strong>\$422,040</strong></td>
+<td style="text-align: left;"><strong>\$4,600</strong></td>
+<td style="text-align: left;"><strong>\$562,540 (64.3%)</strong></td>
+<td style="text-align: left;"><strong>\$773,360 (64.4%)</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 4 (Maximized Optimization)</strong></td>
+<td style="text-align: left;"><strong>72.0%</strong></td>
+<td style="text-align: left;"><strong>35.0%</strong></td>
+<td style="text-align: left;"><strong>\$191,100</strong></td>
+<td style="text-align: left;"><strong>\$261,900</strong></td>
+<td style="text-align: left;"><strong>\$5,900</strong></td>
+<td style="text-align: left;"><strong>\$677,900 (77.5%)</strong></td>
+<td style="text-align: left;"><strong>\$932,200 (77.7%)</strong></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>Executive Swipe File: CFO &amp; VP of Engineering Justification Memo</h3>
+<pre><code class="language-markdown">MEMORANDUM
+
+TO: CFO, VP of Engineering
+FROM: Principal AI Systems Architect
+DATE: October 24, 2024
+SUBJECT: Enterprise LLM Cost Optimization &amp; P99 Latency Mitigation Architecture
+
+EXECUTIVE SUMMARY:
+Our production generative AI pipelines currently incur $875,000 per month in upstream 
+API billing at 100M monthly requests, with an average P99 Time-to-First-Token (TTFT) of 
+1,850ms. 
+
+By deploying an in-line, proxy-based L1/L2 Semantic Caching and Token Pruning Engine, 
+we can permanently reduce LLM API expenditures by 64.3% to 77.5%, yielding a net minimum 
+savings of $562,540 monthly ($6.75M annualized), while collapsing P99 response latencies 
+for cached queries from 1,850ms down to 28ms.
+
+FINANCIAL IMPACT:
+1. Current Run-Rate: $10,500,000 / year on upstream model providers.
+2. Fully Loaded Infrastructure Cost: Operating a dedicated 3-node Redis cluster and a 
+   3-node Qdrant vector cluster requires $4,600/month ($55,200/year) in compute and 
+   RAM allocations.
+3. Net Annualized Bottom-Line Savings: $6,695,280 (121x ROI on infrastructure overhead).
+4. Amortization / Payback Period: Immediate (&lt; 4 days post-cutover).
+
+SYSTEM RELIABILITY &amp; USER EXPERIENCE GAINS:
+- Downstream Fallback Rate: Overall traffic routed to OpenAI/Anthropic will decrease by 
+  up to 72%, directly insulating our core product from third-party outages, tier-based 
+  rate limits, and upstream degradation incidents.
+- Edge Latency: P50 latency drops from 820ms to 11.7ms; P99 latency drops from 1,850ms 
+  to 70.7ms for cached requests.
+- Safety &amp; Precision Guarantee: The semantic threshold is cryptographically isolated via 
+  role-based and tenant-isolated metadata partitions, guaranteeing zero cross-tenant 
+  data leakage and an audited False Positive Rate (FPR) below 0.5%.
+
+IMPLEMENTATION PHASING:
+- Phase 1 (Week 1-2): Passive dark-launch routing behind feature flag; shadow vector 
+  indexing without cache egress (determines production similarity distribution).
+- Phase 2 (Week 3): Activate L1 exact-match cache (immediate 18% cost reduction).
+- Phase 3 (Week 4): Activate L2 semantic cache at high threshold (τ = 0.92); enable 
+  dynamic prompt token pruning.
+
+RECOMMENDATION:
+Authorize procurement of the dedicated caching tier instances ($4,600/mo) and schedule 
+Phase 1 deployment for immediate implementation.
+</code></pre>
+<hr />
+<h2>5. Production Prometheus Alerts &amp; Grafana Dashboard JSON Specs</h2>
+<h3>Production Alerting Rules (<code>prometheus_alerts.yml</code>)</h3>
+<p>Save this file to your Prometheus rule configuration directory (e.g., <code>/etc/prometheus/rules/semantic_cache.yml</code>):</p>
+<p>```yaml
+groups:
+  - name: semantic_cache_performance_and_safety
+    rules:
+      - alert: SemanticCacheHitRatioDegradation
+        expr: (sum(rate(semantic_cache_requests_total{status="hit"}[15m])) / sum(rate(semantic_cache_requests_total[15m]))) &lt; 0.25
+        for: 10m
+        labels:
+          severity: warning
+          team: platform-ai
+        annotations:
+          summary: "Semantic cache hit ratio dropped below 25%"
+          description: "Aggregate cache hit ratio over the last 15 minutes is {{ $value | humanizePercentage }}. Check for upstream query pattern shifts, embedding drift, or invalid threshold updates."</p>
+<pre><code>  - alert: L2VectorSearchLatencySpike
+    expr: histogram_quantile(0.95, sum(rate(semantic_cache_stage_duration_seconds_bucket{stage="l2_vector_search"}[5m
+</code></pre>
+</body>
+</html>

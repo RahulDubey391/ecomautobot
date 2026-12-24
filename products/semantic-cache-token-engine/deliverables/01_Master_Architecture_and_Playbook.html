@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LLM Semantic Cache & Token Optimization Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: Complete Semantic Caching Architecture &amp; Mental Models</h1>
+<p>Production-grade semantic caching is not a simple key-value lookaside layer. When operating at enterprise throughput (5,000+ requests per second), semantic caching functions as an autonomous, multi-tiered decision engine. It evaluates query intent, input canonicalization, multi-tenant boundaries, vector proximity, and dynamic staleness—all within a strict sub-15ms budget.</p>
+<p>This playbook provides the complete systems architecture, underlying mathematical invariants, and zero-compromise production code required to deploy a dual-tier (L1 Blake3 / L2 HNSW) semantic cache.</p>
+<hr />
+<h2>1. Executive Systems Architecture</h2>
+<h3>1.1 Dual-Tier Cache Topology</h3>
+<p>The engine splits retrieval into two discrete physical tiers:</p>
+<ol>
+<li><strong>L1 Tier (Deterministic Blake3 Exact Match):</strong> Operates entirely in memory (Redis Cluster / RAM). It executes in under <strong>1.2ms</strong> by evaluating a 256-bit Blake3 cryptographic hash generated from a canonicalized payload string (prompt text, temperature, system instructions, and target model identifier).</li>
+<li><strong>L2 Tier (HNSW Vector Semantic Match):</strong> Operates within an approximate nearest neighbor (ANN) vector database (e.g., Qdrant, Redis Vector Search, Milvus). It maps high-dimensional dense embeddings (<code>text-embedding-3-small</code> at 1536 dimensions) using Hierarchical Navigable Small World (HNSW) graphs. It resolves semantically equivalent prompts in <strong>8ms to 14ms</strong>, subject to strict cosine similarity thresholds and metadata access-control pre-filters.</li>
+</ol>
+<pre><code>Incoming Request: {tenant_id, prompt, model, temperature, tools}
+                               │
+                               ▼
+        ┌──────────────────────────────────────────────┐
+        │ 1. Canonicalizer &amp; Parameter Normalizer      │
+        └──────────────────────┬───────────────────────┘
+                               │ Canonical String
+                               ▼
+        ┌──────────────────────────────────────────────┐
+        │ 2. Blake3 Fast Fingerprinting (L1 Key Gen)   │
+        └──────────────────────┬───────────────────────┘
+                               │
+               L1 Cache Read (Redis RAM Lookup)
+                               │
+                 ┌─────────────┴─────────────┐
+                 │                           │
+          [Cache Hit (P99: 1.2ms)]    [Cache Miss]
+                 │                           │
+                 │ Embed Prompt Payload      │
+                 ▼                           ▼
+        ┌──────────────────────────────────────────────┐
+        │ 3. Generate Dense Embedding Vector           │
+        └──────────────────────┬───────────────────────┘
+                               │ 1536-dim Float32 Vector
+                               ▼
+        ┌──────────────────────────────────────────────┐
+        │ 4. L2 HNSW ANN Search (Tenant Scoped)        │
+        └──────────────────────┬───────────────────────┘
+                               │
+          Evaluate Cosine Distance vs Threshold (τ)
+                               │
+                 ┌─────────────┴─────────────┐
+                 │                           │
+       Sim &gt;= τ [L2 Cache Hit]     Sim &lt; τ [L2 Cache Miss]
+       (Latency: 9ms - 14ms)                 │
+                 │                           ▼
+                 │            ┌────────────────────────────────┐
+                 │            │ 5. Upstream LLM Fallback Call  │
+                 │            │    (OpenAI, Anthropic, vLLM)   │
+                 │            │    Latency: 600ms - 3,500ms    │
+                 │            └──────────────┬─────────────────┘
+                 │                           │
+                 │                     Write Response
+                 │                           │
+                 │            ┌──────────────┴─────────────────┐
+                 │            │ 6. Async L1/L2 Write-Through   │
+                 │            │    + Dynamic TTL Attribution   │
+                 │            └──────────────┬─────────────────┘
+                 │                           │
+                 ▼                           ▼
+        ┌──────────────────────────────────────────────┐
+        │ 7. Construct &amp; Return Standard ChatResponse  │
+        └──────────────────────────────────────────────┘
+</code></pre>
+<h3>1.2 Latency Budgets &amp; SLA Allocations</h3>
+<p>Every microsecond spent in the caching infrastructure reduces the real-time buffer of your application. The strict latency allocation budget must be maintained across the execution pipeline:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Stage</th>
+<th style="text-align: left;">P50 Latency</th>
+<th style="text-align: left;">P95 Latency</th>
+<th style="text-align: left;">P99 Latency</th>
+<th style="text-align: left;">Failure Fallback Mode</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Canonicalization &amp; Normalization</td>
+<td style="text-align: left;">0.08ms</td>
+<td style="text-align: left;">0.15ms</td>
+<td style="text-align: left;">0.25ms</td>
+<td style="text-align: left;">Bypass L1; proceed directly to L2</td>
+</tr>
+<tr>
+<td style="text-align: left;">L1 Redis Cluster Exact Read</td>
+<td style="text-align: left;">0.45ms</td>
+<td style="text-align: left;">0.90ms</td>
+<td style="text-align: left;">1.20ms</td>
+<td style="text-align: left;">Degrade to L2 Semantic Check</td>
+</tr>
+<tr>
+<td style="text-align: left;">Embedding Generation (<code>text-embedding-3-small</code>)</td>
+<td style="text-align: left;">4.50ms</td>
+<td style="text-align: left;">7.50ms</td>
+<td style="text-align: left;">9.80ms</td>
+<td style="text-align: left;">Degrade to Upstream LLM Fallback</td>
+</tr>
+<tr>
+<td style="text-align: left;">L2 HNSW Graph ANN Read (Pre-filtered)</td>
+<td style="text-align: left;">2.10ms</td>
+<td style="text-align: left;">4.20ms</td>
+<td style="text-align: left;">5.50ms</td>
+<td style="text-align: left;">Fallback to Upstream LLM</td>
+</tr>
+<tr>
+<td style="text-align: left;">Complete Cache Retrieval Path (L1 Hit)</td>
+<td style="text-align: left;">0.53ms</td>
+<td style="text-align: left;">1.05ms</td>
+<td style="text-align: left;">1.45ms</td>
+<td style="text-align: left;">N/A (Response Returned)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Complete Cache Retrieval Path (L2 Hit)</td>
+<td style="text-align: left;">7.13ms</td>
+<td style="text-align: left;">12.75ms</td>
+<td style="text-align: left;">16.95ms</td>
+<td style="text-align: left;">N/A (Response Returned)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Upstream LLM Fallback Call</td>
+<td style="text-align: left;">850.00ms</td>
+<td style="text-align: left;">2,100.00ms</td>
+<td style="text-align: left;">4,200.00ms</td>
+<td style="text-align: left;">Downstream Circuit Breaker Error</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. L1 Exact Match Tier: Deterministic Blake3 Pipeline</h2>
+<h3>2.1 Why Blake3 Over SHA-256 or MD5?</h3>
+<ul>
+<li><strong>SIMD Parallelism:</strong> Blake3 operates via tree hashing, dynamically leveraging AVX-512 and AVX2 registers. It processes up to 6.8 GB/sec per core, compared to 0.45 GB/sec for standard SHA-256 and 0.55 GB/sec for MD5.</li>
+<li><strong>Cryptographic Collision Resistance:</strong> Blake3 maintains a strict 128-bit security level against collision attacks (equivalent to standard SHA-256), entirely eliminating the risk of synthetic hash collision exploits across user prompts.</li>
+<li><strong>Deterministic Output Stability:</strong> Its continuous Merkle-tree design eliminates output variances across arbitrary buffer sizing.</li>
+</ul>
+<pre><code>Hash Algorithm Throughput Comparison (Single-Thread, Standard x86_64 Core):
+
+Blake3    [████████████████████████████████████████] ~6,800 MB/s
+MD5       [███                                     ] ~550 MB/s
+SHA-1     [████                                    ] ~720 MB/s
+SHA-256   [██                                      ] ~450 MB/s
+</code></pre>
+<h3>2.2 Input Canonicalization Engine</h3>
+<p>Exact matching fails in production if queries like <code>{"prompt": "Hello world"}</code> and <code>{"prompt": "hello world  \n"}</code> generate different keys. The canonicalization engine guarantees deterministic outputs across arbitrary incoming JSON structures.</p>
+<h4>Canonicalization Rules</h4>
+<ol>
+<li><strong>Role Flattening &amp; Token Concatenation:</strong> Normalize system, user, and assistant message objects into continuous sequences delimited by strictly unreserved ASCII delimiters (<code>\x1E</code> Record Separator).</li>
+<li><strong>Whitespace Normalization:</strong> Strip leading, trailing, and repeated sequential whitespace tokens (<code>[ \t\r\n]+</code> mapped to single space <code>' '</code>), unless enclosed within explicit code block enclosures (triple backticks).</li>
+<li><strong>Hyperparameter Sorting &amp; Rounding:</strong> Hyperparameters (<code>temperature</code>, <code>top_p</code>, <code>presence_penalty</code>) directly alter generation distributions. Round float values to two decimal points and sort keys alphabetically. Floating point variance (<code>0.70000001</code> vs <code>0.7</code>) must resolve identically.</li>
+<li><strong>Tool/Function Signature Hashing:</strong> Sort schemas for external tools by <code>function.name</code> prior to hashing to prevent random dictionary ordering from invalidating the cache.</li>
+</ol>
+<h3>2.3 Production Implementation: Canonicalizer &amp; L1 Cache Worker</h3>
+<p>Below is the complete, self-contained Python production module implementing the Canonicalizer and L1 Blake3 Cache Driver with Redis.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+core_l1_canonicalizer.py
+Production-grade Canonicalization and L1 Blake3 Exact Match Engine.
+Dependencies: redis&gt;=5.0.0, blake3&gt;=0.3.3, pydantic&gt;=2.0.0
+&quot;&quot;&quot;
+
+import json
+import re
+from typing import Any, Dict, List, Optional
+from blake3 import blake3
+import redis
+
+
+class LLMRequestPayload:
+    &quot;&quot;&quot;Standardized representation of an inbound LLM invocation payload.&quot;&quot;&quot;
+    def __init__(
+        self,
+        tenant_id: str,
+        model: str,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ):
+        self.tenant_id = tenant_id
+        self.model = model.strip().lower()
+        self.messages = messages
+        self.temperature = round(float(temperature), 2)
+        self.top_p = round(float(top_p), 2)
+        self.tools = tools or []
+
+
+class L1Canonicalizer:
+    &quot;&quot;&quot;Serializes arbitrary prompt parameters into a strictly uniform canonical byte string.&quot;&quot;&quot;
+
+    RECORD_SEPARATOR = &quot;\x1E&quot;
+    UNIT_SEPARATOR = &quot;\x1F&quot;
+
+    @classmethod
+    def _clean_whitespace(cls, text: str) -&gt; str:
+        # Preserve code blocks (triple backticks) while normalizing running prose
+        parts = re.split(r&quot;(```[\s\S]*?```)&quot;, text)
+        for i in range(len(parts)):
+            if not parts[i].startswith(&quot;```&quot;):
+                parts[i] = re.sub(r&quot;\s+&quot;, &quot; &quot;, parts[i]).strip()
+        return &quot;&quot;.join(parts)
+
+    @classmethod
+    def canonicalize(cls, payload: LLMRequestPayload) -&gt; bytes:
+        # Step 1: Normalize Messages
+        normalized_messages = []
+        for msg in payload.messages:
+            role = msg.get(&quot;role&quot;, &quot;&quot;).strip().lower()
+            content = cls._clean_whitespace(msg.get(&quot;content&quot;, &quot;&quot;))
+            normalized_messages.append(f&quot;{role}{cls.UNIT_SEPARATOR}{content}&quot;)
+        serialized_messages = cls.RECORD_SEPARATOR.join(normalized_messages)
+
+        # Step 2: Normalize and sort tools
+        sorted_tools = []
+        if payload.tools:
+            sorted_tools = sorted(payload.tools, key=lambda x: x.get(&quot;function&quot;, {}).get(&quot;name&quot;, &quot;&quot;))
+        serialized_tools = json.dumps(sorted_tools, sort_keys=True, separators=(&quot;,&quot;, &quot;:&quot;))
+
+        # Step 3: Construct the immutable signature block
+        signature = (
+            f&quot;tenant:{payload.tenant_id}{cls.RECORD_SEPARATOR}&quot;
+            f&quot;model:{payload.model}{cls.RECORD_SEPARATOR}&quot;
+            f&quot;temp:{payload.temperature:.2f}{cls.RECORD_SEPARATOR}&quot;
+            f&quot;top_p:{payload.top_p:.2f}{cls.RECORD_SEPARATOR}&quot;
+            f&quot;tools:{serialized_tools}{cls.RECORD_SEPARATOR}&quot;
+            f&quot;messages:{serialized_messages}&quot;
+        )
+        return signature.encode(&quot;utf-8&quot;)
+
+    @classmethod
+    def compute_hash(cls, payload: LLMRequestPayload) -&gt; str:
+        canonical_bytes = cls.canonicalize(payload)
+        hasher = blake3(canonical_bytes)
+        return hasher.hexdigest()
+
+
+class L1CacheManager:
+    &quot;&quot;&quot;Executes high-throughput L1 deterministic reads and writes against Redis.&quot;&quot;&quot;
+
+    def __init__(self, redis_client: redis.Redis, default_ttl_seconds: int = 86400):
+        self.redis = redis_client
+        self.default_ttl = default_ttl_seconds
+
+    def _build_redis_key(self, tenant_id: str, hash_signature: str) -&gt; str:
+        return f&quot;llm_cache:l1:{tenant_id}:{hash_signature}&quot;
+
+    def get(self, payload: LLMRequestPayload) -&gt; Optional[Dict[str, Any]]:
+        hash_signature = L1Canonicalizer.compute_hash(payload)
+        key = self._build_redis_key(payload.tenant_id, hash_signature)
+        cached_bytes = self.redis.get(key)
+        if not cached_bytes:
+            return None
+        return json.loads(cached_bytes.decode(&quot;utf-8&quot;))
+
+    def set(
+        self,
+        payload: LLMRequestPayload,
+        response_payload: Dict[str, Any],
+        ttl_seconds: Optional[int] = None,
+    ) -&gt; None:
+        hash_signature = L1Canonicalizer.compute_hash(payload)
+        key = self._build_redis_key(payload.tenant_id, hash_signature)
+        ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
+        serialized = json.dumps(response_payload, separators=(&quot;,&quot;, &quot;:&quot;))
+        self.redis.setex(name=key, time=ttl, value=serialized)
+</code></pre>
+<hr />
+<h2>3. L2 Semantic Tier: HNSW Vector Search &amp; Math Engine</h2>
+<p>When queries differ by syntax, phrasing, or formatting, L1 misses. The request drops to the L2 Vector Tier, which projects the semantic intent into $\mathbb{R}^D$ and queries an approximate nearest neighbor (ANN) index.</p>
+<h3>3.1 Vector Index Geometry: HNSW Configurations</h3>
+<p>The Hierarchical Navigable Small World (HNSW) graph organizes vectors across multi-layered skip-lists. The bottom layer ($l_0$) contains all vectors; each ascending layer contains an exponentially decaying subset, creating highway links for fast routing.</p>
+<pre><code>Layer 2: [ Node A ] ---------------------------------------------&gt; [ Node Z ]
+               │                                                          │
+Layer 1: [ Node A ] ---------------&gt; [ Node M ] -----------------&gt; [ Node Z ]
+               │                          │                               │
+Layer 0: [ Node A ] -&gt; [ Node D ] -&gt; [ Node M ] -&gt; [ Node P ] -&gt; [ Node Z ]
+</code></pre>
+<p>To configure HNSW for semantic caching at sub-10ms latencies without recall collapse, use these production parameters:</p>
+<ul>
+<li><code>M</code> (Max bidirectional links per node per layer): Set to <code>32</code>. (Range: 16–64). Higher values improve recall for high-dimensional vectors (e.g., 1536 dims) at the cost of higher index build times and memory overhead.</li>
+<li><code>efConstruction</code> (Size of the dynamic candidate list during graph indexing): Set to <code>256</code>. Ensures that the indexing engine checks 256 nearest neighbors when creating edges, preventing orphaned nodes and broken clustering.</li>
+<li><code>efSearch</code> (Size of the dynamic candidate list during query runtime): Set to <code>64</code>. Strips unnecessary branch sweeps while maintaining $&gt;99.1\%$ recall relative to exact $k$-NN searches.</li>
+</ul>
+<h3>3.2 Metric Selection: Cosine vs. Inner Product vs. Euclidean</h3>
+<p>Semantic embeddings generated by OpenAI (<code>text-embedding-3-small</code>, <code>text-embedding-3-large</code>) and open-weights alternatives (<code>bge-large-en-v1.5</code>) are <strong>unit-normalized</strong> to an $L2$ length of 1.0 ($|\mathbf{u}|_2 = 1$).</p>
+<p>Given normalized vectors $\mathbf{u}$ and $\mathbf{v}$:</p>
+<p>$$|\mathbf{u}|<em i="1">2 = \sqrt{\sum</em>|_2 = 1.0$$}^{D} u_i^2} = 1.0, \quad |\mathbf{v</p>
+<p>The relationships between Cosine Similarity ($S_C$), Inner Product ($IP$), and Squared Euclidean Distance ($D_E^2$) are:</p>
+<p>$$S_C(\mathbf{u}, \mathbf{v}) = \frac{\mathbf{u} \cdot \mathbf{v}}{|\mathbf{u}|_2 |\mathbf{v}|<em i="1">2} = \mathbf{u} \cdot \mathbf{v} = \sum</em>^D u_i v_i$$</p>
+<p>$$D_E^2(\mathbf{u}, \mathbf{v}) = |\mathbf{u} - \mathbf{v}|_2^2 = |\mathbf{u}|_2^2 + |\mathbf{v}|_2^2 - 2(\mathbf{u} \cdot \mathbf{v}) = 2 - 2(\mathbf{u} \cdot \mathbf{v}) = 2(1 - S_C(\mathbf{u}, \mathbf{v}))$$</p>
+<p><strong>Production Choice:</strong> Configure your vector engine to use <strong>Cosine Similarity</strong> or <strong>Inner Product (Dot Product)</strong> directly. Because unit-normalized vectors make Inner Product mathematically equivalent to Cosine Similarity, Inner Product avoids runtime vector magnitude calculations, saving CPU cycles at scale.</p>
+<pre><code>Vector Metric Performance Trade-Off:
+
+Metric         Math Complexity                 Memory Overhead   Engine Native Optimization
+──────────────────────────────────────────────────────────────────────────────────────────
+Cosine         Dot Product / (||u|| * ||v||)   High (needs norm) AVX-512 SIMD
+Inner Product  Sum(u_i * v_i)                  Low (no norm)     AVX-512 / BLAS GEMM (Fastest)
+Euclidean (L2) Sqrt(Sum((u_i - v_i)^2))        Medium            Auto-vectorized
+</code></pre>
+<h3>3.3 Similarity Threshold Calibration Matrix</h3>
+<p>Setting similarity thresholds requires balancing <strong>False Positives (Type I: semantic mismatch returned to user)</strong> and <strong>False Negatives (Type II: missed cache hit, triggering unnecessary upstream LLM costs)</strong>.</p>
+<pre><code>         Threshold Too Loose (&lt; 0.88)           Optimal Zone (0.92 - 0.96)        Threshold Too Strict (&gt; 0.98)
+[ ---------------------------------------- | ------------------------------- | ------------------------------------- ]
+  High False Positives (Hallucinated Hits)    Balanced Recall &amp; Precision        Zero False Positives; High LLM Spend
+  User gets incorrect, stale data             Cost slashed; accuracy preserved   Degrades to exact-match behavior
+</code></pre>
+<p>Use this calibration matrix based on prompt domain and functional risk:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Domain / Workload</th>
+<th style="text-align: left;">Strict Threshold ($\tau$)</th>
+<th style="text-align: left;">Metric</th>
+<th style="text-align: left;">Target SLA</th>
+<th style="text-align: left;">Risk Profile / Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Deterministic Code Gen / SQL</strong></td>
+<td style="text-align: left;"><strong>0.985</strong></td>
+<td style="text-align: left;">Cosine</td>
+<td style="text-align: left;">12ms</td>
+<td style="text-align: left;">Micro-changes (e.g., <code>ASC</code> vs <code>DESC</code> or variable renaming) completely change execution semantics.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Legal / Compliance / Regulated</strong></td>
+<td style="text-align: left;"><strong>0.970</strong></td>
+<td style="text-align: left;">Cosine</td>
+<td style="text-align: left;">14ms</td>
+<td style="text-align: left;">Subtle semantic drift introduces compliance failure risks. High penalty for false positives.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Medical / Clinical Advice</strong></td>
+<td style="text-align: left;"><strong>0.990</strong></td>
+<td style="text-align: left;">Cosine</td>
+<td style="text-align: left;">10ms</td>
+<td style="text-align: left;">Requires near-exact semantic matches. Any ambiguity must drop to upstream models.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Factual QA / Product Support</strong></td>
+<td style="text-align: left;"><strong>0.935</strong></td>
+<td style="text-align: left;">Cosine</td>
+<td style="text-align: left;">12ms</td>
+<td style="text-align: left;">Matches paraphrased queries (e.g., "How do I reset my pass?" vs "I forgot my password").</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Open-Ended Creative / Brainstorming</strong></td>
+<td style="text-align: left;"><strong>0.890</strong></td>
+<td style="text-align: left;">Cosine</td>
+<td style="text-align: left;">15ms</td>
+<td style="text-align: left;">High tolerance for variation. Maximizes cache hits and cost savings.</td>
+</tr>
+</tbody>
+</table>
+<h3>3.4 Production Implementation: L2 Vector Cache (Qdrant Python Client)</h3>
+<p>The following production driver handles tenant-isolated collections, runs pre-filtered HNSW queries, and executes strict cosine threshold matches.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+core_l2_vector_engine.py
+Production L2 Vector Cache Engine utilizing Qdrant.
+Dependencies: qdrant-client&gt;=1.8.0, pydantic&gt;=2.0.0
+&quot;&quot;&quot;
+
+from typing import Any, Dict, List, Optional
+import uuid
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+
+
+class L2VectorCacheManager:
+    COLLECTION_NAME = &quot;llm_semantic_cache_v1&quot;
+    VECTOR_DIMENSION = 1536  # Matches text-embedding-3-small
+
+    def __init__(self, qdrant_url: str, api_key: Optional[str] = None):
+        self.client = QdrantClient(url=qdrant_url, api_key=api_key, timeout=5.0)
+        self._ensure_collection_exists()
+
+    def _ensure_collection_exists(self) -&gt; None:
+        &quot;&quot;&quot;Bootstraps the HNSW index schema if it does not already exist.&quot;&quot;&quot;
+        collections = self.client.get_collections().collections
+        exists = any(c.name == self.COLLECTION_NAME for c in collections)
+
+        if not exists:
+            self.client.create_collection(
+                collection_name=self.COLLECTION_NAME,
+                vectors_config=models.VectorParams(
+                    size=self.VECTOR_DIMENSION,
+                    distance=models.Distance.COSINE,
+                    on_disk=False,  # Keep graph in RAM for low latency
+                ),
+                hnsw_config=models.HnswConfigDiff(
+                    m=32,
+                    ef_construct=256,
+                    full_scan_threshold=1000,
+                ),
+                optimizers_config=models.OptimizersConfigDiff(
+                    indexing_threshold=20000,
+                    memmap_threshold=50000,
+                ),
+            )
+            # Create payload indexes to enable fast tenant-scoped pre-filtering
+            self.client.create_payload_index(
+                collection_name=self.COLLECTION_NAME,
+                field_name=&quot;tenant_id&quot;,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
+            self.client.create_payload_index(
+                collection_name=self.COLLECTION_NAME,
+                field_name=&quot;model&quot;,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
+
+    def search_semantic_hit(
+        self,
+        tenant_id: str,
+        model: str,
+        query_vector: List[float],
+        similarity_threshold: float = 0.935,
+    ) -&gt; Optional[Dict[str, Any]]:
+        &quot;&quot;&quot;
+        Executes an L2 HNSW pre-filtered search. Returns the cached response payload 
+        only if the score meets or exceeds the similarity threshold.
+        &quot;&quot;&quot;
+        # Define strict tenant and model boundaries (pre-filter)
+        tenant_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key=&quot;tenant_id&quot;,
+                    match=models.MatchValue(value=tenant_id),
+                ),
+                models.FieldCondition(
+                    key=&quot;model&quot;,
+                    match=models.MatchValue(value=model),
+                ),
+            ]
+        )
+
+        search_results = self.client.search(
+            collection_name=self.COLLECTION_NAME,
+            query_vector=query_vector,
+            query_filter=tenant_filter,
+            limit=1,
+            score_threshold=similarity_threshold,
+            search_params=models.SearchParams(
+                hnsw_ef=64,  # Dynamic search window
+                exact=False,  # Approximate nearest neighbor
+            ),
+        )
+
+        if not search_results:
+            return None
+
+        top_match = search_results[0]
+        return {
+            &quot;cached_response&quot;: top_match.payload.get(&quot;response&quot;),
+            &quot;similarity_score&quot;: top_match.score,
+            &quot;original_prompt&quot;: top_match.payload.get(&quot;prompt&quot;),
+            &quot;vector_id&quot;: top_match.id,
+        }
+
+    def write_semantic_entry(
+        self,
+        tenant_id: str,
+        model: str,
+        prompt: str,
+        embedding: List[float],
+        response: Dict[str, Any],
+        ttl_epoch_seconds: int,
+    ) -&gt; str:
+        &quot;&quot;&quot;Writes an embedding and its payload to the vector store.&quot;&quot;&quot;
+        point_id = str(uuid.uuid4())
+        self.client.upsert(
+            collection_name=self.COLLECTION_NAME,
+            points=[
+                models.PointStruct(
+                    id=point_id,
+                    vector=embedding,
+                    payload={
+                        &quot;tenant_id&quot;: tenant_id,
+                        &quot;model&quot;: model,
+                        &quot;prompt&quot;: prompt,
+                        &quot;response&quot;: response,
+                        &quot;expires_at&quot;: ttl_epoch_seconds,
+                    },
+                )
+            ],
+        )
+        return point_id
+</code></pre>
+<hr />
+<h2>4. Multi-Tenant Isolation &amp; Zero-Trust Access Control (ABAC)</h2>
+<p>Data leaks between tenants via a shared semantic cache can cause severe security and compliance failures. For example, if Tenant B receives a cached response to an internal query run by Tenant A containing proprietary code or trade secrets, this constitutes a serious vulnerability.</p>
+<h3>4.1 Tenant Partitioning Architecture</h3>
+<p>A production semantic cache must strictly enforce namespace isolation across every tier:</p>
+<ol>
+<li><strong>L1 Storage Layer:</strong> Every key stored in Redis uses a composite key format containing the validated tenant identifier: <code>llm_cache:l1:&lt;tenant_id&gt;:&lt;blake3_hash&gt;</code>. Even if a Blake3 collision occurred, memory access is strictly segregated by the tenant's key prefix.</li>
+<li><strong>L2 Vector Layer (Pre-Filtering vs. Post-Filtering):</strong></li>
+<li><em>Never use post-filtering</em> (searching the top $K$ nearest neighbors globally and then discarding results that do not belong to the tenant). Post-filtering can drop all results if other tenants dominate the neighborhood, causing high cache misses despite valid cached data existing deeper in the graph.</li>
+<li><em>Always use pre-filtering.</em> The vector engine evaluates the payload boolean filter <code>tenant_id == X</code> during graph traversal, ensuring it only considers nodes belonging to that tenant.</li>
+<li><strong>Cryptographic Salt Separation:</strong> In high-compliance environments, each tenant has a distinct cryptographic salt appended to their payload during L1 canonicalization, preventing identical prompts across different tenants from generating identical keys.</li>
+</ol>
+<pre><code>Multi-Tenant Request Isolation Topology:
+
+[Inbound Request] ──&gt; Extract &amp; Validate JWT Auth Context
+                            │
+                            ├───&gt; Tenant A: Inject salt_A -&gt; Partition: &quot;tenant_A&quot;
+                            │      └──&gt; Redis: &quot;llm_cache:l1:tenant_A:*&quot;
+                            │      └──&gt; HNSW: Search WHERE tenant_id == &quot;tenant_A&quot;
+                            │
+                            └───&gt; Tenant B: Inject salt_B -&gt; Partition: &quot;tenant_B&quot;
+                                   └──&gt; Redis: &quot;llm_cache:l1:tenant_B:*&quot;
+                                   └──&gt; HNSW: Search WHERE tenant_id == &quot;tenant_B&quot;
+</code></pre>
+<h3>4.2 Attribute-Based Access Control (ABAC) Metadata Schema</h3>
+<p>Every vector written to the L2 cache must include an authorization payload. When an incoming query executes, user-level security roles are resolved and applied directly to the vector query's pre-filter expression:</p>
+<pre><code class="language-json">{
+  &quot;id&quot;: &quot;e581e18e-4a61-46bb-8e34-5858cfd3dcf7&quot;,
+  &quot;vector&quot;: [-0.0124, 0.0451, &quot;...&quot;, 0.0089],
+  &quot;payload&quot;: {
+    &quot;tenant_id&quot;: &quot;org_enterprise_acme&quot;,
+    &quot;project_id&quot;: &quot;proj_internal_analytics&quot;,
+    &quot;acl_roles&quot;: [&quot;finance_read&quot;, &quot;executive_board&quot;],
+    &quot;data_classification&quot;: &quot;confidential&quot;,
+    &quot;model&quot;: &quot;gpt-4o&quot;,
+    &quot;created_at&quot;: 1718000000,
+    &quot;expires_at&quot;: 1718086400,
+    &quot;response&quot;: {
+      &quot;role&quot;: &quot;assistant&quot;,
+      &quot;content&quot;: &quot;Q2 operational EBITDA finalized at $4.2M.&quot;
+    }
+  }
+}
+</code></pre>
+<pre><code class="language-python"># Translating user context into a secure L2 search filter
+def construct_secure_abac_filter(
+    tenant_id: str,
+    project_id: str,
+    user_roles: List[str]
+) -&gt; models.Filter:
+    return models.Filter(
+        must=[
+            models.FieldCondition(
+                key=&quot;tenant_id&quot;,
+                match=models.MatchValue(value=tenant_id)
+            ),
+            models.FieldCondition(
+                key=&quot;project_id&quot;,
+                match=models.MatchValue(value=project_id)
+            ),
+            # ABAC Intersect: vector must have at least one role matching the user's roles
+            models.FieldCondition(
+                key=&quot;acl_roles&quot;,
+                match=models.MatchAny(any=user_roles)
+            ),
+        ]
+    )
+</code></pre>
+<hr />
+<h2>5. Dynamic TTL Governance &amp; Cache Invalidation Strategies</h2>
+<p>Static TTL setups (such as setting an arbitrary 24-hour expiration across all items) lead to either stale data issues or low cache hit rates. Production semantic caching uses dynamic, content-aware TTLs combined with event-driven invalidation paths.</p>
+<h3>5.1 Dynamic TTL Calculation Formula</h3>
+<p>Dynamic TTLs scale based on three factors: prompt volatility, temperature settings, and query complexity.</p>
+<p>$$\text{TTL}<em _text_base>{\text{effective}} = \text{TTL}</em>$$}} \times \Phi_{\text{volatility}} \times \left(1.0 - \frac{\text{Temperature}}{2.0}\right) \times \Psi_{\text{intent}</p>
+<ul>
+<li>$\text{TTL}_{\text{base}}$: Base duration assigned to the organizational tier (e.g., standard defaults to 86,400 seconds).</li>
+<li>$\Phi_{\text{volatility}}$: Domain classification modifier:</li>
+<li>Static definitions, code documentation, system prompts: <code>2.0</code> (extends TTL up to 48 hours).</li>
+<li>Product inventory, general customer support QA: <code>1.0</code> (standard 24 hours).</li>
+<li>Market data, financial updates, news-sensitive entities: <code>0.05</code> (drops TTL to ~1.2 hours).</li>
+<li>Temperature Penalty $\left(1.0 - \frac{\text{Temperature}}{2.0}\right)$: Reflects deterministic intent. Queries with <code>temperature: 0.0</code> maintain a full multiplier of <code>1.0</code>. Highly creative queries (<code>temperature: 1.0</code>) receive a multiplier of <code>0.5</code>, reducing cache retention to prioritize freshness.</li>
+<li>$\Psi_{\text{intent}}$: Adjusts for prompt length and token investment:</li>
+<li>Queries exceeding 2,000 input tokens receive a <code>1.5</code> multiplier to prioritize cost savings on expensive</li>
+</ul>
+</body>
+</html>

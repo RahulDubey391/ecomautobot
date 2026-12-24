@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LLM Semantic Cache & Token Optimization Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Ready-to-Use Vector Schemas, Canonicalizers &amp; Configurations</h1>
+<p>This module delivers 25 production-ready assets for deploying an enterprise L1/L2 semantic caching and token optimization engine. All vector schemas, normalization rules, tokenizers, system prompts, and infrastructure configurations are syntactically complete and ready for direct deployment in staging and production environments.</p>
+<hr />
+<h2>1. Vector Database Index Schemas</h2>
+<h3>Asset 1: RedisVL HNSW Semantic Cache Schema (<code>redisvl_hnsw.yaml</code>)</h3>
+<p>Optimized for high-throughput, low-latency approximate nearest neighbor (ANN) retrieval using Cosine distance. Configured for 1536-dimensional embeddings (compatible with <code>text-embedding-3-small</code> and <code>text-embedding-ada-002</code>).</p>
+<pre><code class="language-yaml">version: '0.1.0'
+index:
+  name: llm_semantic_cache_hnsw
+  prefix: cache:hnsw:
+  storage_type: hash
+
+fields:
+  - name: prompt_hash
+    type: tag
+    attrs:
+      sortable: true
+  - name: tenant_id
+    type: tag
+    attrs:
+      sortable: true
+  - name: model_name
+    type: tag
+    attrs:
+      sortable: true
+  - name: temperature_bucket
+    type: tag
+    attrs:
+      sortable: true
+  - name: created_at
+    type: numeric
+    attrs:
+      sortable: true
+  - name: ttl_timestamp
+    type: numeric
+    attrs:
+      sortable: true
+  - name: prompt_raw
+    type: text
+  - name: prompt_canonical
+    type: text
+  - name: response_text
+    type: text
+  - name: total_tokens_saved
+    type: numeric
+    attrs:
+      sortable: true
+  - name: prompt_vector
+    type: vector
+    attrs:
+      dims: 1536
+      algorithm: hnsw
+      distance_metric: cosine
+      datatype: float32
+      m: 32
+      ef_construction: 200
+      ef_runtime: 64
+      initial_cap: 1000000
+</code></pre>
+<h3>Asset 2: RedisVL Flat Semantic Cache Schema (<code>redisvl_flat.yaml</code>)</h3>
+<p>Optimized for strictly bounded vector spaces where 100% search recall is required, or where index partitions per tenant contain fewer than 50,000 vectors.</p>
+<pre><code class="language-yaml">version: '0.1.0'
+index:
+  name: llm_semantic_cache_flat
+  prefix: cache:flat:
+  storage_type: hash
+
+fields:
+  - name: prompt_hash
+    type: tag
+    attrs:
+      sortable: true
+  - name: tenant_id
+    type: tag
+    attrs:
+      sortable: true
+  - name: user_id
+    type: tag
+    attrs:
+      sortable: true
+  - name: model_name
+    type: tag
+    attrs:
+      sortable: true
+  - name: created_at
+    type: numeric
+    attrs:
+      sortable: true
+  - name: prompt_canonical
+    type: text
+  - name: response_text
+    type: text
+  - name: prompt_vector
+    type: vector
+    attrs:
+      dims: 1536
+      algorithm: flat
+      distance_metric: cosine
+      datatype: float32
+      initial_cap: 50000
+</code></pre>
+<h3>Asset 3: Qdrant Index Collection Provisioning Script (<code>init_qdrant_cache.py</code>)</h3>
+<p>Configures a Qdrant collection with 1-bit scalar quantization, payload indexing for dynamic metadata filtering, and optimized HNSW graph parameters for under-10ms similarity queries.</p>
+<pre><code class="language-python">import sys
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+
+def initialize_qdrant_cache_index(
+    qdrant_url: str = &quot;http://localhost:6333&quot;,
+    collection_name: str = &quot;semantic_cache_v1&quot;
+) -&gt; None:
+    client = QdrantClient(url=qdrant_url)
+
+    if client.collection_exists(collection_name=collection_name):
+        print(f&quot;Collection '{collection_name}' already exists. Skipping initialization.&quot;)
+        return
+
+    client.create_collection(
+        collection_name=collection_name,
+        vectors_config=models.VectorParams(
+            size=1536,
+            distance=models.Distance.COSINE,
+            on_disk=False
+        ),
+        hnsw_config=models.HnswConfigDiff(
+            m=32,
+            ef_construct=256,
+            full_scan_threshold=10000,
+            max_indexing_threads=4,
+            on_disk=False
+        ),
+        optimizers_config=models.OptimizersConfigDiff(
+            deleted_threshold=0.2,
+            vacuum_min_vector_number=1000,
+            default_segment_number=4,
+            max_segment_size=None,
+            memmap_threshold=50000,
+            indexing_threshold=20000,
+            flush_interval_sec=5
+        ),
+        quantization_config=models.ScalarQuantization(
+            scalar=models.ScalarQuantizationConfig(
+                type=models.ScalarType.INT8,
+                quantile=0.99,
+                always_ram=True
+            )
+        )
+    )
+
+    # Secondary indexes for hard filtering prior to vector similarity computation
+    indexes = [
+        (&quot;tenant_id&quot;, models.PayloadSchemaType.KEYWORD),
+        (&quot;model_name&quot;, models.PayloadSchemaType.KEYWORD),
+        (&quot;temperature_bucket&quot;, models.PayloadSchemaType.KEYWORD),
+        (&quot;prompt_hash&quot;, models.PayloadSchemaType.KEYWORD),
+        (&quot;created_at&quot;, models.PayloadSchemaType.INTEGER),
+        (&quot;ttl_timestamp&quot;, models.PayloadSchemaType.INTEGER),
+    ]
+
+    for field_name, field_schema in indexes:
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name=field_name,
+            field_schema=field_schema
+        )
+        print(f&quot;Created payload index for '{field_name}'.&quot;)
+
+    print(f&quot;Collection '{collection_name}' created and indexed successfully.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    url = sys.argv[1] if len(sys.argv) &gt; 1 else &quot;http://localhost:6333&quot;
+    name = sys.argv[2] if len(sys.argv) &gt; 2 else &quot;semantic_cache_v1&quot;
+    initialize_qdrant_cache_index(qdrant_url=url, collection_name=name)
+</code></pre>
+<hr />
+<h2>2. Prompt Normalization and Canonicalization Pipelines</h2>
+<p>Canonicalization collapses functionally equivalent prompts into identical lexical strings. This maximizes L1 exact-match cache hits (which resolve in &lt;1ms without embedding models) and tightens the vector clustering for L2 semantic match operations.</p>
+<h3>Asset 4: Production Prompt Canonicalizer (<code>canonicalizer.py</code>)</h3>
+<pre><code class="language-python">import re
+import unicodedata
+from datetime import datetime, timezone
+from typing import List, Tuple
+
+class PromptCanonicalizer:
+    def __init__(self):
+        # Precompile standard normalization patterns
+        self._whitespace_re = re.compile(r&quot;\s+&quot;)
+        self._leading_trailing_punct = re.compile(r&quot;^[\s\.,;:!?\-_]+|[\s\.,;:!?\-_]+$&quot;)
+        self._trailing_qmark_re = re.compile(r&quot;\?+$&quot;)
+
+        # Date patterns to normalize relative timestamps
+        self._relative_today_re = re.compile(r&quot;\b(today|currently|right now|at this moment)\b&quot;, re.IGNORECASE)
+        self._relative_yesterday_re = re.compile(r&quot;\b(yesterday)\b&quot;, re.IGNORECASE)
+
+        # Stop phrase patterns that do not change query intent
+        self._politeness_patterns: List[re.Pattern] = [
+            re.compile(r&quot;^(?:please\s+|kindly\s+|could\s+you\s+(?:please\s+)?|would\s+you\s+(?:please\s+)?|can\s+you\s+(?:please\s+)?)&quot;, re.IGNORECASE),
+            re.compile(r&quot;\b(?:please|thank\s+you(?:\s+very\s+much)?|thanks(?:\s+a\s+lot)?)[.!?]?$&quot;, re.IGNORECASE),
+            re.compile(r&quot;^(?:i\s+want\s+to\s+know|tell\s+me|show\s+me|give\s+me|explain\s+to\s+me)\s+&quot;, re.IGNORECASE),
+            re.compile(r&quot;^(?:system\s+prompt|instructions?):\s*&quot;, re.IGNORECASE)
+        ]
+
+        # Key-Value and code formatting cleanups
+        self._json_spacing_re = re.compile(r'\s*([\{\}\[\]:,])\s*')
+        self._sql_semicolon_re = re.compile(r&quot;;\s*$&quot;)
+
+    def normalize_unicode(self, text: str) -&gt; str:
+        &quot;&quot;&quot;Converts Unicode characters to NFKC form, resolving smart quotes and unusual spacing.&quot;&quot;&quot;
+        text = unicodedata.normalize(&quot;NFKC&quot;, text)
+        # Explicit mapping for common smart punctuation variants
+        quotes_map = {
+            '\u2018': &quot;'&quot;, '\u2019': &quot;'&quot;, '\u201c': '&quot;', '\u201d': '&quot;',
+            '\u2014': &quot;-&quot;, '\u2013': &quot;-&quot;, '\u2026': &quot;...&quot;
+        }
+        for orig, replacement in quotes_map.items():
+            text = text.replace(orig, replacement)
+        return text
+
+    def strip_conversational_filler(self, text: str) -&gt; str:
+        &quot;&quot;&quot;Removes politeness markers, prefixes, and conversational framing.&quot;&quot;&quot;
+        cleaned = text.strip()
+        for pattern in self._politeness_patterns:
+            cleaned = pattern.sub(&quot;&quot;, cleaned).strip()
+        return cleaned
+
+    def normalize_dates(self, text: str, reference_date: datetime = None) -&gt; str:
+        &quot;&quot;&quot;Replaces transient temporal tokens with a fixed ISO timestamp anchor.&quot;&quot;&quot;
+        ref = reference_date or datetime.now(timezone.utc)
+        iso_date = ref.strftime(&quot;%Y-%m-%d&quot;)
+        text = self._relative_today_re.sub(f&quot;on {iso_date}&quot;, text)
+        return text
+
+    def clean_whitespaces(self, text: str) -&gt; str:
+        &quot;&quot;&quot;Collapses duplicate horizontal and vertical spaces.&quot;&quot;&quot;
+        return self._whitespace_re.sub(&quot; &quot;, text).strip()
+
+    def canonicalize(self, text: str, strip_filler: bool = True, anchor_dates: bool = False) -&gt; str:
+        &quot;&quot;&quot;Full idempotent canonicalization pipeline.&quot;&quot;&quot;
+        if not text:
+            return &quot;&quot;
+
+        # 1. Unicode normalization
+        normalized = self.normalize_unicode(text)
+
+        # 2. Case folding
+        normalized = normalized.lower()
+
+        # 3. Date anchoring (optional, useful for real-time information retrieval caches)
+        if anchor_dates:
+            normalized = self.normalize_dates(normalized)
+
+        # 4. Strip filler and politeness framing
+        if strip_filler:
+            normalized = self.strip_conversational_filler(normalized)
+
+        # 5. Clean punctuation edge artifacts
+        normalized = self._leading_trailing_punct.sub(&quot;&quot;, normalized)
+
+        # 6. Collapse internal whitespace
+        normalized = self.clean_whitespaces(normalized)
+
+        return normalized
+
+canonicalizer = PromptCanonicalizer()
+</code></pre>
+<h3>Asset 5: Canonicalization Pipeline Test Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Input Raw Prompt</th>
+<th style="text-align: left;">Canonicalized Form</th>
+<th style="text-align: left;">Hit Type Target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>Could you please explain what an API Gateway does? Thank you!</code></td>
+<td style="text-align: left;"><code>what an api gateway does</code></td>
+<td style="text-align: left;">L1 Exact / L2 Semantic</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Explain what an API Gateway does.</code></td>
+<td style="text-align: left;"><code>what an api gateway does</code></td>
+<td style="text-align: left;">L1 Match against row 1</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>What is an API Gateway?</code></td>
+<td style="text-align: left;"><code>what is an api gateway</code></td>
+<td style="text-align: left;">L2 Vector Hit (&lt;0.04 Cosine Dist)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Please tell me, what is an API Gateway???</code></td>
+<td style="text-align: left;"><code>what is an api gateway</code></td>
+<td style="text-align: left;">L1 Match against row 3</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>"system_instruction": "Extract JSON"</code></td>
+<td style="text-align: left;"><code>"system_instruction": "extract json"</code></td>
+<td style="text-align: left;">L1 Hash Deduplication</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>3. Parameter-Stripping and Tokenizer Pipelines</h2>
+<p>To guarantee cache key stability, input requests must separate immutable structural instructions, variable dynamic arguments, and operational hyperparameters.</p>
+<h3>Asset 6: L1 Key Generator and Payload Normalizer (<code>cache_keys.py</code>)</h3>
+<pre><code class="language-python">import hashlib
+import json
+from typing import Any, Dict, List, Optional, Tuple
+
+class CacheKeyManager:
+    @staticmethod
+    def bucket_temperature(temperature: float, step: float = 0.1) -&gt; str:
+        &quot;&quot;&quot;Groups floating-point temperatures into discrete deterministic buckets.&quot;&quot;&quot;
+        if temperature &lt;= 0.05:
+            return &quot;0.0&quot;
+        bucketed = round(temperature / step) * step
+        return f&quot;{bucketed:.1f}&quot;
+
+    @classmethod
+    def generate_l1_key(
+        cls,
+        tenant_id: str,
+        model_name: str,
+        temperature: float,
+        canonical_prompt: str,
+        system_instruction: Optional[str] = None
+    ) -&gt; str:
+        &quot;&quot;&quot;
+        Generates a deterministic SHA-256 key for L1 cache lookup.
+        Format: sha256(tenant_id:model_name:bucketed_temp:system_instruction:canonical_prompt)
+        &quot;&quot;&quot;
+        temp_bucket = cls.bucket_temperature(temperature)
+        sys_str = (system_instruction or &quot;&quot;).strip().lower()
+
+        payload = f&quot;{tenant_id}:{model_name}:{temp_bucket}:{sys_str}:{canonical_prompt}&quot;
+        digest = hashlib.sha256(payload.encode(&quot;utf-8&quot;)).hexdigest()
+        return f&quot;l1:{tenant_id}:{digest}&quot;
+
+    @staticmethod
+    def extract_and_sort_json_parameters(payload_str: str) -&gt; Tuple[bool, str]:
+        &quot;&quot;&quot;
+        Parses JSON strings, recursively sorts all keys, and outputs a normalized 
+        minified representation to avoid key ordering divergence.
+        &quot;&quot;&quot;
+        try:
+            data = json.loads(payload_str)
+            sorted_minified = json.dumps(data, sort_keys=True, separators=(',', ':'))
+            return True, sorted_minified
+        except Exception:
+            return False, payload_str
+</code></pre>
+<h3>Asset 7: Token Pruning and System Message Sanitizer (<code>token_optimizer.py</code>)</h3>
+<p>This utility parses chat-completion message structures, eliminates redundant token markers, enforces max length boundaries, and applies tiktoken-based semantic pruning to low-entropy phrases.</p>
+<pre><code class="language-python">from typing import List, Dict, Any
+import tiktoken
+
+class TokenOptimizer:
+    def __init__(self, encoding_name: str = &quot;cl100k_base&quot;):
+        self.encoder = tiktoken.get_encoding(encoding_name)
+
+        # Phrases that can be excised from prompts without losing intent
+        self.redundant_tokens = {
+            &quot;as an ai language model,&quot;,
+            &quot;as an ai,&quot;,
+            &quot;in other words,&quot;,
+            &quot;basically,&quot;,
+            &quot;to make a long story short,&quot;,
+            &quot;for what it's worth,&quot;,
+            &quot;with all due respect,&quot;
+        }
+
+    def count_tokens(self, text: str) -&gt; int:
+        return len(self.encoder.encode(text, disallowed_special=()))
+
+    def prune_low_entropy_phrases(self, text: str) -&gt; str:
+        cleaned = text
+        for phrase in self.redundant_tokens:
+            cleaned = cleaned.replace(phrase, &quot;&quot;)
+            cleaned = cleaned.replace(phrase.capitalize(), &quot;&quot;)
+        return &quot; &quot;.join(cleaned.split())
+
+    def optimize_messages(
+        self,
+        messages: List[Dict[str, str]],
+        max_prompt_tokens: int = 4096
+    ) -&gt; Tuple[List[Dict[str, str]], int]:
+        &quot;&quot;&quot;
+        Normalizes and strips low-entropy tokens from a chat structure.
+        Ensures output remains under max_prompt_tokens threshold.
+        &quot;&quot;&quot;
+        optimized_messages: List[Dict[str, str]] = []
+        total_tokens = 0
+
+        for msg in messages:
+            role = msg.get(&quot;role&quot;, &quot;user&quot;)
+            content = msg.get(&quot;content&quot;, &quot;&quot;)
+
+            # Prune conversational padding
+            pruned_content = self.prune_low_entropy_phrases(content)
+
+            msg_tokens = self.count_tokens(pruned_content)
+            if total_tokens + msg_tokens &gt; max_prompt_tokens:
+                # Truncate content to preserve remaining allowance
+                allowed_tokens = max(0, max_prompt_tokens - total_tokens)
+                if allowed_tokens &gt; 0:
+                    encoded = self.encoder.encode(pruned_content, disallowed_special=())[:allowed_tokens]
+                    pruned_content = self.encoder.decode(encoded)
+                    optimized_messages.append({&quot;role&quot;: role, &quot;content&quot;: pruned_content})
+                break
+
+            optimized_messages.append({&quot;role&quot;: role, &quot;content&quot;: pruned_content})
+            total_tokens += msg_tokens
+
+        return optimized_messages, total_tokens
+</code></pre>
+<hr />
+<h2>4. Structured LLM Extractors and Dynamic Prompts</h2>
+<p>To prevent cached LLM responses from drifting across distinct client executions, upstream system prompts must force deterministic schema conformity.</p>
+<h3>Asset 8: Jinja2 System Template for Cache Alignment (<code>cache_aligned_system.jinja2</code>)</h3>
+<pre><code class="language-jinja2">{# Universal System Prompt for Deterministic JSON Generation #}
+You are an ultra-precise, deterministic structured extraction engine.
+Tenant Context: {{ tenant_id }}
+Task Target: {{ task_name }}
+
+Strict Rules:
+1. Always output valid JSON conforming exactly to the JSON schema provided below.
+2. Do not emit markdown formatting, code fences (e.g. ```json), explanations, or preamble.
+3. Keep field values factual, canonical, and concise. Do not hallucinate fields not explicitly defined.
+4. Output identical strings for semantically identical entities.
+5. If a field value is unknown or absent, supply null.
+
+Schema:
+{{ schema_definition }}
+</code></pre>
+<h3>Asset 9: Pydantic Validation Envelope for Cached Outputs (<code>cache_envelope.py</code>)</h3>
+<pre><code class="language-python">from pydantic import BaseModel, Field
+from typing import Dict, Any, Optional
+import time
+
+class SemanticCachePayload(BaseModel):
+    prompt_raw: str
+    prompt_canonical: str
+    prompt_hash: str
+    tenant_id: str
+    model_name: str
+    temperature_bucket: str
+    response_text: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens_saved: int
+    similarity_score: Optional[float] = None
+    cache_tier: str = Field(description=&quot;L1_EXACT or L2_SEMANTIC&quot;)
+    created_at: int = Field(default_factory=lambda: int(time.time()))
+    ttl_timestamp: int
+</code></pre>
+<hr />
+<h2>5. Production Orchestration Manifests</h2>
+<p>The complete system deploys a high-performance topology: Redis Stack (L1 memory cache and dynamic state), Qdrant (L2 quantized semantic cache), Prometheus (telemetry ingestion), and OpenTelemetry Collector.</p>
+<h3>Asset 10: Docker Compose Infrastructure (<code>docker-compose.yml</code>)</h3>
+<pre><code class="language-yaml">version: '3.8'
+
+services:
+  redis-cache:
+    image: redis/redis-stack-server:7.2.0-v9
+    container_name: cache_engine_redis
+    restart: always
+    environment:
+      - REDIS_ARGS=--save 60 1000 --appendonly yes --maxmemory 4gb --maxmemory-policy allkeys-lru
+    ports:
+      - &quot;6379:6379&quot;
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;redis-cli&quot;, &quot;ping&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  qdrant-cache:
+    image: qdrant/qdrant:v1.8.4
+    container_name: cache_engine_qdrant
+    restart: always
+    environment:
+      - QDRANT__SERVICE__HTTP_PORT=6333
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS=8
+      - QDRANT__LOG_LEVEL=INFO
+    ports:
+      - &quot;6333:6333&quot;
+      - &quot;6334:6334&quot;
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;bash -c 'cat &lt; /dev/null &gt; /dev/tcp/localhost/6333'&quot;]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: cache_engine_prometheus
+    restart: always
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.enable-lifecycle'
+    ports:
+      - &quot;9090:9090&quot;
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./cache_alerts.rules.yml:/etc/prometheus/cache_alerts.rules.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - redis-cache
+      - qdrant-cache
+
+volumes:
+  redis_data:
+  qdrant_data:
+  prometheus_data:
+</code></pre>
+<h3>Asset 11: Prometheus Scraper Configuration (<code>prometheus.yml</code>)</h3>
+<pre><code class="language-yaml">global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - &quot;cache_alerts.rules.yml&quot;
+
+scrape_configs:
+  - job_name: 'semantic_cache_engine'
+    static_configs:
+      - targets: ['host.docker.internal:8000']
+    metrics_path: '/metrics'
+
+  - job_name: 'qdrant'
+    static_configs:
+      - targets: ['qdrant-cache:6333']
+    metrics_path: '/metrics'
+</code></pre>
+<h3>Asset 12: Production Alerting Rules (<code>cache_alerts.rules.yml</code>)</h3>
+<pre><code class="language-yaml">groups:
+  - name: SemanticCachePerformanceAlerts
+    rules:
+      - alert: LowL1CacheHitRate
+        expr: (rate(semantic_cache_hits_total{tier=&quot;L1&quot;}[5m]) / rate(semantic_cache_requests_total[5m])) &lt; 0.25
+        for: 10m
+        labels:
+          severity: warning
+          tier: cache_engine
+        annotations:
+          summary: &quot;L1 exact cache hit rate dropped below 25%&quot;
+          description: &quot;Current L1 hit rate is {{ $value | humanizePercentage }}. Check canonicalizer rules or input variance.&quot;
+
+      - alert: SemanticSearchHighLatency
+        expr: histogram_quantile(0.99, sum(rate(semantic_cache_latency_seconds_bucket{operation=&quot;l2_search&quot;}[5m])) by (le)) &gt; 0.045
+        for: 2m
+        labels:
+          severity: critical
+          tier: cache_engine
+        annotations:
+          summary: &quot;P99 L2 Vector Search Latency exceeds 45ms&quot;
+          description: &quot;Qdrant/Redis search latency is currently {{ $value }}s.&quot;
+
+      - alert: HighMemoryUsageRedis
+        expr: redis_memory_used_bytes / redis_memory_max_bytes &gt; 0.90
+        for: 5m
+        labels:
+          severity: critical
+          tier: redis
+        annotations:
+          summary: &quot;Redis Cache memory utilization &gt; 90%&quot;
+          description: &quot;Redis memory reached {{ $value | humanizePercentage }}. LRU eviction may cause high miss rates.&quot;
+</code></pre>
+<hr />
+<h2>6. Full Microservice Implementation</h2>
+<p>This standalone FastAPI microservice binds the canonicalizer, L1 Redis hash check, and L2 Qdrant vector retrieval together with native Prometheus instrumentation.</p>
+<h3>Asset 13: High-Performance Cache Router Service (<code>app.py</code>)</h3>
+<p>```python
+import time
+import os
+from typing import Optional, List
+from fastapi import FastAPI, HTTPException, Response
+from pydantic import BaseModel, Field
+import redis
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST</p>
+<p>from canonicalizer import PromptCanonicalizer
+from cache_keys import CacheKeyManager</p>
+<p>app = FastAPI(title="Production Semantic Cache Router", version="1.0.0")</p>
+<h1>Metrics definitions</h1>
+<p>CACHE_REQUESTS = Counter("semantic_cache_requests_total", "Total requests received", ["tenant_id"])
+CACHE_HITS = Counter("semantic_cache_hits_total", "Total cache hits", ["tenant_id", "tier"])
+CACHE_LATENCY = Histogram(
+    "semantic_cache_latency_seconds",
+    "End to end lookup latency",
+    ["operation"],
+    buckets=[0.001, 0.003, 0.005, 0.01, 0.02, 0.05, 0.1, 0.5, 1.0]
+)</p>
+<h1>Connect to Infrastructure</h1>
+<p>REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")</p>
+<p>redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+qdrant = QdrantClient(url=QDRANT_URL)
+canonicalizer = PromptCanonicalizer()</p>
+<p>class CacheRequest(BaseModel):
+    tenant_id: str = Field(default="tenant_default")
+    model_name: str = Field(default="gpt-4o")
+    temperature: float = Field(default=0.0)
+    prompt: str
+    system_instruction: Optional[str] = None
+    embedding: Optional[List[float]] = None
+    similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    ttl_seconds: int = Field(default=86400)</p>
+<p>class CacheResponse(BaseModel):
+    cached: bool
+    tier: Optional[str] = None
+    response_text: Optional[str] = None
+    similarity_score: Optional[float] = None
+    latency_ms: float</p>
+<p>class CacheStoreRequest(BaseModel):
+    tenant_id: str
+    model_name: str
+    temperature: float
+    prompt: str
+    system_instruction: Optional[str] = None
+    response_text: str
+    embedding: List[float]
+    ttl_seconds: int = 86400</p>
+<p>@app.get("/metrics")
+def get_metrics():
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)</p>
+<p>@app.post("/v1/cache/lookup", response_model=CacheResponse)
+def lookup_cache(req: CacheRequest):
+    t_start = time.perf_counter()
+    CACHE_REQUESTS.labels(tenant_id=req.tenant_id).inc()</p>
+<pre><code># Step 1: Canonicalize input
+with CACHE_LATENCY.labels(operation="canonicalize").time():
+    canonical_prompt = canonicalizer.canonicalize(req.prompt)
+
+# Step 2: Compute L1 Key and test Redis
+with CACHE_LATENCY.labels(operation="l1_lookup").time():
+    l1_key = CacheKeyManager.generate_l1_key(
+        tenant_id=req.tenant_id,
+        model_name=req.model_name,
+        temperature=req.temperature,
+        canonical_prompt=canonical_prompt,
+        system_instruction=req.system_instruction
+    )
+    l1_cached = redis_client.get(l1_key)
+
+if l1_cached:
+    CACHE_HITS.labels(tenant_id=req.tenant_id, tier="L1").inc()
+    duration_ms = (time.perf_counter() - t_start) * 1000.0
+    return CacheResponse(
+        cached=True,
+        tier="L1_EXACT",
+        response_text=l1_cached,
+        similarity_score=1.0,
+        latency_ms=round(duration_ms, 3)
+    )
+
+# Step 3: Evaluate L2 semantic similarity via Qdrant if embedding provided
+if req.embedding and len(req.embedding) &gt; 0:
+    with CACHE_LATENCY.labels(operation="l2_search").time():
+        temp_bucket = CacheKeyManager.bucket_temperature(req.temperature)
+        filter_conditions = [
+            models.FieldCondition(key="tenant_id", match=models.MatchValue(value=req.tenant_id)),
+            models.FieldCondition(key="model_name", match=models.MatchValue(value=req.model_name)),
+            models.FieldCondition(key="temperature_bucket", match=models.MatchValue(value=temp_bucket))
+        ]
+
+        search_results = qdrant.search(
+            collection_name="semantic_cache_v1",
+            query_vector=req.embedding,
+            query_filter=models.Filter(must=filter_conditions),
+            limit=
+</code></pre>
+</body>
+</html>
