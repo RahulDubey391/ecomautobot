@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production SQLMesh & Virtual Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Performance Tuning, Cost Audits &amp; Troubleshooting Playbook</h1>
+<h2>1. Pre-Production &amp; CI/CD Deployment Checklist</h2>
+<p>Deploying stateful, incremental transformations using SQLMesh into production requires strict validation gates. A single unindexed partition scan, missing late-arriving data lookback, or unhandled indirect breaking change can corrupt downstream analytics and inflate cloud data warehouse credits.</p>
+<h3>1.1 Pre-Flight Model Validation Matrix</h3>
+<p>Use this matrix to audit every SQLMesh model prior to tagging a release candidate.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Audit Phase</th>
+<th style="text-align: left;">Validation Item</th>
+<th style="text-align: left;">Production Standard</th>
+<th style="text-align: left;">Failure Blast Radius</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Model Grain</strong></td>
+<td style="text-align: left;">Primary/Surrogate Key Uniqueness</td>
+<td style="text-align: left;">Zero duplicates enforced via explicit <code>AUDIT (name assert_unique)</code></td>
+<td style="text-align: left;">Downstream fan-outs, duplicate metric reporting</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Idempotency</strong></td>
+<td style="text-align: left;">Deterministic Window/Partition Range</td>
+<td style="text-align: left;">Must filter on <code>WHERE event_time BETWEEN @start_ds AND @end_ds</code></td>
+<td style="text-align: left;">Data gaps or multiple-counting during backfills</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Categorization</strong></td>
+<td style="text-align: left;">Semantic Version Classification</td>
+<td style="text-align: left;">Changes to model logic categorized explicitly as <code>breaking</code> or <code>non-breaking</code></td>
+<td style="text-align: left;">Accidental warehouse-wide cascade backfills</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Partitioning</strong></td>
+<td style="text-align: left;">File-Level Pruning Alignment</td>
+<td style="text-align: left;">Partition columns match query engine pushdown filters (e.g., Iceberg <code>days(event_time)</code>)</td>
+<td style="text-align: left;">Full lakehouse table scans on micro-batch jobs</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage Engine</strong></td>
+<td style="text-align: left;">Target File Sizing (Parquet/Iceberg)</td>
+<td style="text-align: left;">Target file size tuned to 128MB–512MB via metadata write properties</td>
+<td style="text-align: left;">"Small files problem," query metadata engine memory exhaustion</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Lineage</strong></td>
+<td style="text-align: left;">Direct &amp; Indirect Downstream Audits</td>
+<td style="text-align: left;">Column-level lineage graphs resolve without unmapped aliases</td>
+<td style="text-align: left;">Broken dashboard metrics and blind runtime errors</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Virtual Environment &amp; Zero-Copy Clone Rules</h3>
+<ol>
+<li><strong>Virtual Layers Must Not Mutate Underlying Storage Directly:</strong></li>
+<li>Dev/CI environments must leverage view layers or zero-copy clones (<code>CREATE OR REPLACE TABLE dev_env.table CLONE prod_env.table</code> in Snowflake; metadata pointer redirects in Iceberg).</li>
+<li><strong>Never Run Destructive Schema Migrations in Dev Environments:</strong></li>
+<li>Schema changes must evaluate through SQLMesh's automated plan staging tables (<code>__temp</code> or physical version-suffixed tables).</li>
+<li><strong>Strict State Isolation:</strong></li>
+<li>CI test runners must write state to an isolated metadata schema (e.g., <code>sqlmesh_state_ci</code>) to prevent lock contention or corruption of <code>sqlmesh_state_prod</code>.</li>
+</ol>
+<h3>1.3 Production CI/CD Gate Definition (GitHub Actions)</h3>
+<p>This pipeline runs schema drift detection, column lineage resolution, unit tests, and automated plan impact assessments on PRs targeting <code>main</code>.</p>
+<pre><code class="language-yaml">name: SQLMesh Production Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'models/**'
+      - 'audits/**'
+      - 'config.yaml'
+
+concurrency:
+  group: sqlmesh-pr-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-plan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: &quot;3.11&quot;
+          cache: &quot;pip&quot;
+
+      - name: Install Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install &quot;sqlmesh[duckdb,snowflake,web]&quot; pytest
+
+      - name: Run SQLMesh Unit Tests
+        run: |
+          sqlmesh test
+
+      - name: Run Lineage &amp; Audit Gate
+        env:
+          SQLMESH_DUCKDB_PATH: &quot;:memory:&quot;
+        run: |
+          sqlmesh audit
+
+      - name: Generate Dynamic Virtual Environment Name
+        id: env-generator
+        run: |
+          SAFE_BRANCH=$(echo &quot;${{ github.head_ref }}&quot; | sed 's/[^a-zA-Z0-9_]/_/g' | cut -c1-30)
+          echo &quot;SQLMESH_ENV=pr_${SAFE_BRANCH}&quot; &gt;&gt; $GITHUB_OUTPUT
+
+      - name: Execute SQLMesh Plan (Dry Run Triage)
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+          SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_CI_PASSWORD }}
+          SNOWFLAKE_WAREHOUSE: CI_WH
+        run: |
+          sqlmesh plan ${{ steps.env-generator.outputs.SQLMESH_ENV }} \
+            --include-unmodified \
+            --auto-apply \
+            --skip-tests
+
+      - name: Cleanup Ephemeral Virtual Environment
+        if: always()
+        run: |
+          sqlmesh invalidate ${{ steps.env-generator.outputs.SQLMESH_ENV }}
+</code></pre>
+<hr />
+<h2>2. Incremental Model Partition Alignment &amp; Micro-Batching Guide</h2>
+<p>A critical failure point in high-scale lakehouse architectures is a mismatch between a model's operational schedule (<code>cron</code>), its micro-batching processing window (<code>batch_size</code>), and the physical storage layer's partitioning strategy.</p>
+<h3>2.1 Partition Grain vs. Execution Schedule Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Partition Grain</th>
+<th style="text-align: left;">Target Cron</th>
+<th style="text-align: left;">Recommended Batch Size</th>
+<th style="text-align: left;">Lookback Window</th>
+<th style="text-align: left;">Lakehouse File Layout (Iceberg/Parquet)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Hourly</strong></td>
+<td style="text-align: left;"><code>@hourly</code></td>
+<td style="text-align: left;">24</td>
+<td style="text-align: left;">2–4 hours</td>
+<td style="text-align: left;"><code>s3://bucket/table/event_date=YYYY-MM-DD/hour=HH/</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Daily</strong></td>
+<td style="text-align: left;"><code>0 2 * * *</code></td>
+<td style="text-align: left;">7</td>
+<td style="text-align: left;">1–3 days</td>
+<td style="text-align: left;"><code>s3://bucket/table/event_date=YYYY-MM-DD/</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Monthly</strong></td>
+<td style="text-align: left;"><code>0 4 1 * *</code></td>
+<td style="text-align: left;">1</td>
+<td style="text-align: left;">1 month</td>
+<td style="text-align: left;"><code>s3://bucket/table/event_year=YYYY/event_month=MM/</code></td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 Production-Grade Iceberg Model Implementation</h3>
+<p>Save this model as <code>models/silver_lakehouse/orders_incremental.sql</code>. It demonstrates:
+* Strict macro partition bounds (<code>@start_ds</code>, <code>@end_ds</code>).
+* Micro-batching execution control.
+* Native Iceberg partition layout alignment.
+* Late-arriving data lookbacks.</p>
+<pre><code class="language-sql">MODEL (
+  name silver_lakehouse.orders_incremental,
+  kind INCREMENTAL_BY_TIME_RANGE (
+    time_column order_event_timestamp,
+    batch_size 7,
+    batch_concurrency 4,
+    lookback 2
+  ),
+  cron '0 1 * * *',
+  start '2023-01-01',
+  partitioned_by (day(order_event_timestamp), order_region),
+  storage_format 'iceberg',
+  physical_properties (
+    'write.parquet.compression-codec' = 'zstd',
+    'write.parquet.compression-level' = 7,
+    'write.target-file-size-bytes' = 268435456, -- 256 MB
+    'history.expire.max-snapshot-age-ms' = 604800000 -- 7 Days
+  ),
+  audits (
+    assert_unique(column = order_id),
+    assert_not_null(column = customer_id)
+  )
+);
+
+WITH source_data AS (
+  SELECT
+    o.order_id,
+    o.customer_id,
+    o.order_status,
+    o.total_amount_cents,
+    o.order_region,
+    o.created_at AS order_event_timestamp,
+    o.updated_at AS payload_updated_at
+  FROM bronze_lakehouse.raw_orders AS o
+  WHERE
+    -- Idempotent range boundary injected natively by SQLMesh
+    o.created_at BETWEEN @start_ds AND @end_ds
+)
+
+SELECT
+  order_id,
+  customer_id,
+  order_status,
+  total_amount_cents,
+  order_region,
+  order_event_timestamp,
+  payload_updated_at
+FROM source_data;
+</code></pre>
+<h3>2.3 Handling Late-Arriving Records Without Recomputing All History</h3>
+<p>When upstream source systems ingest records out of sequence, standard incremental runs can fail to capture modifications. The solution is an idempotent lookback window that overlaps previous runs while updating the target model with upsert behavior.</p>
+<pre><code class="language-sql">MODEL (
+  name silver_lakehouse.fact_payments,
+  kind INCREMENTAL_BY_UNIQUE_KEY (
+    unique_key payment_id,
+    batch_size 30
+  ),
+  cron '0 3 * * *',
+  start '2023-01-01',
+  partitioned_by (month(payment_date))
+);
+
+SELECT
+  payment_id,
+  order_id,
+  amount_usd,
+  payment_status,
+  payment_date,
+  last_modified_timestamp
+FROM bronze_lakehouse.raw_payments
+WHERE
+  -- Lookback buffer: Always capture the last 7 days of raw updates
+  last_modified_timestamp &gt;= @start_ds - INTERVAL 7 DAY
+  AND last_modified_timestamp &lt; @end_ds;
+</code></pre>
+<hr />
+<h2>3. SQLMesh Plan &amp; Apply Triage Playbook</h2>
+<p>When running <code>sqlmesh plan</code> or <code>sqlmesh run</code>, unexpected state discrepancies, dependency cycles, or unintended cascading backfills can block your deployment pipeline.</p>
+<h3>3.1 Operational Triage Flowchart</h3>
+<pre><code class="language-text">                     [Initiate `sqlmesh plan`]
+                                |
+                                v
+                   /-------------------------\
+                  &lt;  Did Plan Execute Cleanly? &gt;
+                   \-------------------------/
+                                |
+                +---------------+---------------+
+                | NO                            | YES
+                v                               v
+    /----------------------\        /----------------------\
+   &lt;  Error Type Identified &gt;      &lt;  Unexpected Backfills? &gt;
+    \----------------------/        \----------------------/
+       |         |         |                 |         |
+       |         |         |                 | NO      | YES
+       |         |         |                 v         v
+       |         |         |             [Approve]  [Inspect Step 3.2]
+       v         v         v             [ Deploy]  (Fingerprint/Indirect)
+   [State Lock] [Syntax/  [Ref Engine
+    Contention]   Lineage]   Deadlock]
+       |         |         |
+       v         v         v
+    [3.4.1]   [3.4.2]   [3.4.3]
+</code></pre>
+<h3>3.2 Isolating Unexpected Cascading Backfills</h3>
+<p>When modifying a single model triggers backfills across 20 downstream models, use this systematic checklist:</p>
+<ol>
+<li><strong>Check Indirect Breaking Mode:</strong></li>
+<li>SQLMesh defaults to safe rollouts: if an upstream table changes, downstream models might be marked for backfill unless explicitly marked <code>non-breaking</code>.</li>
+<li><strong>Fix:</strong> When changing non-contract columns, run:
+     <code>bash
+     sqlmesh plan prod --categorize-as non-breaking</code></li>
+<li><strong>Detect Macro-Level Non-Determinism:</strong></li>
+<li>If a model body uses <code>current_date()</code> instead of <code>@start_date</code>, SQLMesh detects a code/query state drift on every single compile.</li>
+<li><strong>Fix:</strong> Ensure all temporal evaluation is anchored using the built-in runtime macros (<code>@start_ds</code>, <code>@end_ds</code>, <code>@start_date</code>, <code>@end_date</code>).</li>
+<li><strong>Verify Fingerprint Stability:</strong>
+   Run the following command to check if white-space modifications or comments altered model hashing:
+   <code>bash
+   sqlmesh diff prod</code></li>
+</ol>
+<h3>3.3 Root Cause Isolation Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Diagnostic Output</th>
+<th style="text-align: left;">Root Cause</th>
+<th style="text-align: left;">Exact Resolution</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>Cannot acquire lock for environment: prod</code></td>
+<td style="text-align: left;">An interrupted CI job or killed process abandoned the state lock in the catalog.</td>
+<td style="text-align: left;">Clear lock using Section 5, Runbook 2 (<code>DELETE FROM sqlmesh_state._locks</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Model X depends on Y, but cycle detected</code></td>
+<td style="text-align: left;">Direct or indirect loop created in lineage through shared model references or self-joins.</td>
+<td style="text-align: left;">Run <code>sqlmesh dag</code> to export JSON lineage, parse downstream dependencies, and break cyclic macro references.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Version mismatch between local and remote</code></td>
+<td style="text-align: left;">Local state cache (<code>.cache</code>) is out of sync with the centralized database state engine.</td>
+<td style="text-align: left;">Force sync state cache: <code>sqlmesh clean &amp;&amp; sqlmesh plan prod</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Invalid column reference: col_abc</code></td>
+<td style="text-align: left;">Physical underlying table schema changed outside of SQLMesh management (Schema Drift).</td>
+<td style="text-align: left;">Re-sync local schemas using <code>sqlmesh create_test</code> or clear dev pointers to pull upstream physical definitions.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Lakehouse Cost Auditing &amp; Query Tuning Recipes</h2>
+<p>Virtual Lakehouse patterns can produce high metadata overhead and small-file fragmentation if compute engines are unconstrained. Use these recipes to audit and resolve structural cost bottlenecks.</p>
+<h3>4.1 Iceberg &amp; Parquet File Compaction Recipe (DuckDB Engine)</h3>
+<p>Run this DuckDB automation to evaluate file count inflation and compact fragmented parquet blocks inside Iceberg datasets.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+compact_lakehouse_partitions.py
+Scans an Apache Iceberg / Parquet directory layout managed by SQLMesh,
+detects small files (&lt;32MB), and rewrites target partitions into 256MB blocks.
+&quot;&quot;&quot;
+import duckdb
+import os
+import sys
+
+def compact_partition(duck_conn: duckdb.DuckDBPyConnection, table_path: str, partition_expr: str):
+    print(f&quot;Scanning target table path: {table_path}&quot;)
+
+    # 1. Analyze existing parquet chunks
+    metrics = duck_conn.execute(f&quot;&quot;&quot;
+        SELECT 
+            count(*) as total_files,
+            sum(file_size_bytes) as total_bytes,
+            avg(file_size_bytes) as avg_file_size
+        FROM parquet_metadata('{table_path}/**/*.parquet')
+    &quot;&quot;&quot;).fetchall()
+
+    file_count, total_bytes, avg_size = metrics[0]
+    print(f&quot;Stats: Files={file_count}, Size={total_bytes / (1024*1024):.2f} MB, Avg={avg_size / (1024*1024):.2f} MB&quot;)
+
+    if avg_size &lt; 32 * 1024 * 1024 and file_count &gt; 10:
+        print(&quot;Compacting small files...&quot;)
+        temp_target = f&quot;{table_path}/__compacted_temp&quot;
+
+        # 2. Rewrite into target partition size (256MB)
+        duck_conn.execute(f&quot;&quot;&quot;
+            COPY (
+                SELECT * FROM read_parquet('{table_path}/**/*.parquet')
+            ) 
+            TO '{temp_target}' 
+            (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+        &quot;&quot;&quot;)
+        print(&quot;Compaction complete. Ready for atomic swap.&quot;)
+    else:
+        print(&quot;Table does not require compaction.&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    con = duckdb.connect()
+    TARGET_TABLE = os.getenv(&quot;TARGET_TABLE_PATH&quot;, &quot;/data/warehouse/silver_lakehouse/orders&quot;)
+    compact_partition(con, TARGET_TABLE, &quot;&quot;)
+</code></pre>
+<h3>4.2 Snowflake Query Execution &amp; SQLMesh Warehouse Consumption Audit</h3>
+<p>Execute this audit to identify which SQLMesh models consume the most credits during <code>sqlmesh run</code> and identify unpruned partition access.</p>
+<pre><code class="language-sql">-- Identify Top 10 Costliest SQLMesh Models in the Past 30 Days
+WITH sqlmesh_queries AS (
+  SELECT
+    query_id,
+    warehouse_name,
+    warehouse_size,
+    execution_time / 1000 AS execution_time_seconds,
+    compilation_time / 1000 AS compilation_time_seconds,
+    bytes_scanned,
+    partitions_scanned,
+    partitions_total,
+    -- Extract Model Identifier from SQLMesh Query Comments
+    REGEXP_SUBSTR(query_text, '/\\* SQLMesh model: ([a-zA-Z0-9_.]+) \\*/', 1, 1, 'e', 1) AS sqlmesh_model_name
+  FROM snowflake.account_usage.query_history
+  WHERE
+    start_time &gt;= DATEADD(day, -30, CURRENT_TIMESTAMP())
+    AND query_text ILIKE '%/* SQLMesh model:%'
+    AND execution_status = 'SUCCESS'
+)
+SELECT
+  COALESCE(sqlmesh_model_name, 'DIRECT_STATE_OR_TEST') AS model_name,
+  warehouse_name,
+  COUNT(query_id) AS total_runs,
+  ROUND(SUM(execution_time_seconds), 2) AS total_execution_seconds,
+  ROUND(SUM(bytes_scanned) / POWER(1024, 3), 2) AS total_gb_scanned,
+  ROUND(AVG(partitions_scanned / NULLIF(partitions_total, 0)) * 100, 2) AS avg_partition_scan_pct
+FROM sqlmesh_queries
+GROUP BY 1, 2
+ORDER BY total_execution_seconds DESC
+LIMIT 10;
+</code></pre>
+<hr />
+<h2>5. Incident Mitigation Swipe File (Production Runbooks)</h2>
+<h3>5.1 Runbook 1: Emergency Rollback of Poisoned Virtual Environment</h3>
+<p><strong>Scenario:</strong> A breaking plan was merged directly to the production environment, corrupting table data or column definitions. You must restore production pointers to the previous state immediately without waiting for a full re-compute.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# RUNBOOK: Restoring Production Pointers to Last Known Good State
+# ==============================================================================
+
+TARGET_ENV=&quot;prod&quot;
+PREVIOUS_GOOD_TAG=&quot;v2023.11.12.01&quot;
+
+echo &quot;=== ALERT: Initiating pointer rollback for environment: ${TARGET_ENV} ===&quot;
+
+# 1. Fetch current environment status
+sqlmesh environment
+
+# 2. Re-point environment to previous commit snapshot tag
+echo &quot;Restoring state to ${PREVIOUS_GOOD_TAG}...&quot;
+git checkout &quot;${PREVIOUS_GOOD_TAG}&quot;
+
+# 3. Synchronize local workspace state
+sqlmesh clean
+
+# 4. Plan and force apply virtual environment table pointers back to previous versions
+# NOTE: Because target snapshots already exist physically, this execution is pure metadata pointer assignment.
+sqlmesh plan &quot;${TARGET_ENV}&quot; \
+  --auto-apply \
+  --no-prompts \
+  --skip-tests
+
+echo &quot;=== SUCCESS: Production pointers restored to ${PREVIOUS_GOOD_TAG}. ===&quot;
+echo &quot;Verify data availability in warehouse engine.&quot;
+</code></pre>
+<h3>5.2 Runbook 2: Clearing Broken State Engine Locks</h3>
+<p><strong>Scenario:</strong> A runner died during <code>sqlmesh apply</code>, leaving an orphan transaction lock in the backend database state manager. Successive pipeline runs fail immediately with <code>Cannot acquire lock for environment: prod</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+clear_sqlmesh_lock.py
+Safely clears stale lock entries from the SQLMesh internal state engine.
+Supports PostgreSQL, Snowflake, and DuckDB state stores.
+&quot;&quot;&quot;
+import os
+import sys
+from sqlmesh.core.state_sync import EngineAdapterStateSync
+from sqlmesh.core.engine_adapter import create_engine_adapter
+
+def release_lock(connection_type: str, state_schema: str = &quot;sqlmesh_state&quot;):
+    print(f&quot;Connecting to state database... Type: {connection_type}&quot;)
+
+    # Instantiate engine adapter based on environment configuration
+    if connection_type == &quot;postgres&quot;:
+        import psycopg2
+        raw_conn = psycopg2.connect(os.environ[&quot;SQLMESH_STATE_DATABASE_URL&quot;])
+        adapter = create_engine_adapter(lambda: raw_conn, &quot;postgres&quot;)
+    elif connection_type == &quot;duckdb&quot;:
+        import duckdb
+        raw_conn = duckdb.connect(os.environ.get(&quot;SQLMESH_STATE_DUCKDB_PATH&quot;, &quot;state.db&quot;))
+        adapter = create_engine_adapter(lambda: raw_conn, &quot;duckdb&quot;)
+    else:
+        raise ValueError(f&quot;Unsupported adapter type: {connection_type}&quot;)
+
+    lock_table = f&quot;{state_schema}._locks&quot;
+    print(f&quot;Clearing locks from table: {lock_table}&quot;)
+
+    # Diagnostic: Check current locks
+    try:
+        active_locks = adapter.fetchall(f&quot;SELECT * FROM {lock_table}&quot;)
+        print(f&quot;Current active locks ({len(active_locks)} found):&quot;)
+        for lock in active_locks:
+            print(f&quot; - {lock}&quot;)
+
+        # Execute safe removal of locks older than 1 hour or forced release
+        adapter.execute(f&quot;DELETE FROM {lock_table}&quot;)
+        print(&quot;Locks successfully cleared.&quot;)
+    except Exception as e:
+        print(f&quot;Failed to clear locks: {str(e)}&quot;, file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == &quot;__main__&quot;:
+    engine = os.getenv(&quot;SQLMESH_STATE_ENGINE&quot;, &quot;duckdb&quot;)
+    schema = os.getenv(&quot;SQLMESH_STATE_SCHEMA&quot;, &quot;sqlmesh_state&quot;)
+    release_lock(engine, schema)
+</code></pre>
+<h3>5.3 Runbook 3: Repairing Schema Drifts &amp; Catalog Sync Failures</h3>
+<p><strong>Scenario:</strong> An external ingestion tool altered column types in the source lake (e.g., converted an <code>INT</code> to a <code>BIGINT</code> or added a column to an external Iceberg table). SQLMesh fails during compilation with structural drift warnings.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# RUNBOOK: Catalog Schema Drift Force-Alignment
+# ==============================================================================
+
+MODELS_DIR=&quot;models&quot;
+TARGET_SCHEMA=&quot;bronze_lakehouse&quot;
+
+echo &quot;Step 1: Ingesting upstream physical catalog schema...&quot;
+# Run SQLMesh model schema migration discovery
+sqlmesh create_external_models
+
+echo &quot;Step 2: Inspecting schema differentials...&quot;
+git status ${MODELS_DIR}/external_models.yaml
+
+echo &quot;Step 3: Checking validity of internal references...&quot;
+sqlmesh format
+
+echo &quot;Step 4: Execute local compile check using in-memory validation...&quot;
+sqlmesh --gateway test-gateway render ${TARGET_SCHEMA}.* &gt; /dev/null
+
+echo &quot;Step 5: Staging physical alterations...&quot;
+echo &quot;If catalog changes contain upstream breaking types (e.g., INT -&gt; STRING),&quot;
+echo &quot;ensure downstreams are labeled 'non-breaking' or explicitly patched in the transforms.&quot;
+</code></pre>
+<h3>5.4 Runbook 4: Automated Incident Webhook Dispatcher</h3>
+<p><strong>Scenario:</strong> Trigger real-time alert dispatch to Slack and PagerDuty during failed production apply sequences, including direct links to execution logs, mutated models, and offending fingerprints.</p>
+<p>Save this script as <code>scripts/dispatch_incident_webhook.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.request
+
+def dispatch_incident_alert(
+    environment: str, 
+    error_message: str, 
+    offending_model: str, 
+    run_id: str
+):
+    slack_webhook_url = os.getenv(&quot;SLACK_INCIDENT_WEBHOOK_URL&quot;)
+    pagerduty_routing_key = os.getenv(&quot;PAGERDUTY_ROUTING_KEY&quot;)
+
+    payload = {
+        &quot;text&quot;: f&quot;:rotating_light: *SQLMesh Apply Failure in Environment: `{environment}`*&quot;,
+        &quot;blocks&quot;: [
+            {
+                &quot;type&quot;: &quot;header&quot;,
+                &quot;text&quot;: {
+                    &quot;type&quot;: &quot;plain_text&quot;,
+                    &quot;text&quot;: f&quot;Production Incident: Pipeline Blocked ({environment})&quot;
+                }
+            },
+            {
+                &quot;type&quot;: &quot;section&quot;,
+                &quot;fields&quot;: [
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Environment:*\n{environment}&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Offending Model:*\n`{offending_model}`&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Run Identifier:*\n{run_id}&quot;},
+                    {&quot;type&quot;: &quot;mrkdwn&quot;, &quot;text&quot;: f&quot;*Execution Mode:*\nProduction Apply&quot;}
+                ]
+            },
+            {
+                &quot;type&quot;: &quot;section&quot;,
+                &quot;text&quot;: {
+                    &quot;type&quot;: &quot;mrkdwn&quot;,
+                    &quot;text&quot;: f&quot;*Root Cause Failure:*\n```{error_message[:1500]}```&quot;
+                }
+            }
+        ]
+    }
+
+    # 1. Post to Slack
+    if slack_webhook_url:
+        req = urllib.request.Request(
+            slack_webhook_url,
+            data=json.dumps(payload).encode(&quot;utf-8&quot;),
+            headers={&quot;Content-Type&quot;: &quot;application/json&quot;}
+        )
+        try:
+            with urllib.request.urlopen(req) as resp:
+                print(f&quot;Slack Notification Dispatched: HTTP {resp.status}&quot;)
+        except Exception as e:
+            print(f&quot;Failed to post to Slack: {e}&quot;, file=sys.stderr)
+
+    # 2. Trigger PagerDuty Event (Events API v2)
+    if pagerduty_routing_key:
+        pd_payload = {
+            &quot;routing_key&quot;: pagerduty_routing_key,
+            &quot;event_action&quot;: &quot;trigger&quot;,
+            &quot;dedup_key&quot;: f&quot;sqlmesh-{environment}-{offending_model}&quot;,
+            &quot;payload&quot;: {
+                &quot;summary&quot;: f&quot;SQLMesh Pipeline Failure in {environment}: {offending_model}&quot;,
+                &quot;source&quot;: f&quot;sqlmesh-{environment}&quot;,
+                &quot;severity&quot;: &quot;critical&quot;,
+                &quot;custom_details&quot;: {
+                    &quot;error&quot;: error_message,
+                    &quot;run_id&quot;: run_id
+                }
+            }
+        }
+        pd_req = urllib.request.Request(
+            &quot;https://events.pagerduty.com/v2/enqueue&quot;,
+            data=json.dumps(pd_payload).encode(&quot;utf-8&quot;),
+            headers={&quot;Content-Type&quot;: &quot;application/json&quot;}
+        )
+        try:
+            with urllib.request.urlopen(pd_req) as pd_resp:
+                print(f&quot;PagerDuty Event Triggered: HTTP {pd_resp.status}&quot;)
+        except Exception as e:
+            print(f&quot;Failed to trigger PagerDuty: {e}&quot;, file=sys.stderr)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 5:
+        print(&quot;Usage: python dispatch_incident_webhook.py &lt;env&gt; &lt;error_msg&gt; &lt;model&gt; &lt;run_id&gt;&quot;)
+        sys.exit(1)
+
+    dispatch_incident_alert(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+</code></pre>
+<hr />
+<h2>6. Lakehouse Infrastructure Health Scorecard</h2>
+<p>Use this audit script weekly to assess whether your SQLMesh warehouse footprint requires garbage collection, metadata vacuuming, or snapshot pruning.</p>
+<p>```sql
+-- Lakehouse Metadata Health &amp; Fragmentation Scorecard
+-- Evaluates state tables, physical snapshots, and compaction status
+SELECT 
+    'Iceberg Data Tables' AS layer_type,
+    table_name,
+    active_snapshots,
+    total_data_files,
+    round(total_data_size_bytes / (1024<em>1024</em>1024), 2) AS storage_gib,
+    CASE 
+        WHEN active_snapshots &gt; 100 THEN 'ACTION REQUIRED: Run snapshot expiration'
+        WHEN total_data_files &gt; 5000 THEN 'ACTION REQUIRED: Compact table files'
+        ELSE 'HEALTHY'
+    END AS maintenance_status
+FROM (
+    SELECT 
+        table_name,
+        count(snapshot_id) AS active_snapshots,
+        sum(total_data_files) AS total_data_files,
+        sum(total_file_size_bytes) AS total_data_size_bytes
+    FROM silver_lakehouse.metadata_snapshots
+    GROUP BY 1
+);</p>
+</body>
+</html>

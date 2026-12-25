@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production SQLMesh & Virtual Lakehouse Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: GitHub Actions CI/CD, Zero-Copy Preview &amp; Iceberg Integration</h1>
+<p>This module delivers production-grade orchestration blueprints for running SQLMesh with DuckDB and Apache Iceberg. You will implement automated pull request (PR) staging environments, interactive GitHub PR bot reports, bi-temporal backfill handling, and zero-downtime atomic production swaps.</p>
+<hr />
+<h2>1. Lakehouse Architecture &amp; Engine Topology</h2>
+<p>SQLMesh decouples the <em>logical</em> representation of data (models and virtual environments) from the <em>physical</em> storage layer (snapshots and underlying Parquet tables). </p>
+<pre><code>                                  PULL REQUEST WORKFLOW
+
+   Developer PR                      GitHub Actions CI Engine                   Iceberg Storage
++-----------------+              +------------------------------+         +-------------------------+
+| PR #412 Open    |              | 1. Spin up ephemeral DuckDB  |         | S3 Bucket:              |
+| Modifies:       |  Trigger CI  | 2. Connect to Iceberg Catalog|         | s3://lakehouse-data/    |
+| - orders.sql    +-------------&gt;| 3. Run Unit Tests &amp; Audits   |         |                         |
+| - revenue.sql   |              | 4. Compute Plan: pr_412      |         | /snapshots/orders__v2/  |
++-----------------+              | 5. Execute Non-Breaking Runs |         |   -&gt; Data files written |
+                                 | 6. Post Sticky PR Bot Comment|         |                         |
+                                 +--------------+---------------+         | /snapshots/revenue__v1/ |
+                                                |                         |   -&gt; Zero-copy metadata |
+                                                v                         +------------+------------+
+                                 +------------------------------+                      ^
+                                 | PR Schema: `pr_412`          |                      |
+                                 | Views point to new snapshots |----------------------+
+                                 | Main schema completely untouched                      
+                                 +------------------------------+                      
+</code></pre>
+<h3>Physical vs. Virtual Layer Matrix</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Lifecycle Phase</th>
+<th style="text-align: left;">Virtual Layer (View Pointer)</th>
+<th style="text-align: left;">Physical Layer (Iceberg Snapshots)</th>
+<th style="text-align: left;">Compute Cost / Storage Impact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Local Dev</strong></td>
+<td style="text-align: left;">Schema: <code>dev_&lt;user&gt;</code> pointing to dev snapshots</td>
+<td style="text-align: left;">Local DuckDB files or dev S3 namespace</td>
+<td style="text-align: left;">Isolated; zero production risk</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>PR Staged</strong></td>
+<td style="text-align: left;">Schema: <code>pr_&lt;number&gt;</code> pointing to modified snapshots</td>
+<td style="text-align: left;">New Parquet files written <strong>only</strong> for changed rows/intervals</td>
+<td style="text-align: left;">Minimal; unmodified models reuse prod pointers</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Prod Deployment</strong></td>
+<td style="text-align: left;">Schema: <code>analytics</code> views updated atomically</td>
+<td style="text-align: left;">Existing snapshots promoted to production tags</td>
+<td style="text-align: left;">Zero-copy metadata transaction; zero downtime</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Rollback</strong></td>
+<td style="text-align: left;">Schema: <code>analytics</code> view pointers reverted</td>
+<td style="text-align: left;">Previous physical snapshots remain immutable</td>
+<td style="text-align: left;">Sub-second restoration; no compute re-run</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Production Engine Configuration (<code>config.py</code>)</h2>
+<p>This configuration enables a dual-engine topology:
+- <strong>Local / CI</strong>: DuckDB with the native <code>iceberg</code> extension reading from an Iceberg REST Catalog or direct S3 storage.
+- <strong>Production / Warehouse</strong>: Direct Iceberg REST catalog connections backed by AWS S3 / MinIO and PostgreSQL for SQLMesh state storage.</p>
+<p>Save this file as <code>config.py</code> in the root of your SQLMesh repository.</p>
+<pre><code class="language-python">import os
+from sqlmesh.core.config import (
+    AirflowConfig,
+    AutoCategorizeConfig,
+    CategorizerConfig,
+    Config,
+    DuckDBConnectionConfig,
+    GatewayConfig,
+    ModelDefaultsConfig,
+    PostgresConnectionConfig,
+)
+
+# Fetch sensitive configuration from environment variables
+POSTGRES_STATE_HOST = os.getenv(&quot;SQLMESH_STATE_PG_HOST&quot;, &quot;postgres-state.internal&quot;)
+POSTGRES_STATE_PORT = int(os.getenv(&quot;SQLMESH_STATE_PG_PORT&quot;, &quot;5432&quot;))
+POSTGRES_STATE_USER = os.getenv(&quot;SQLMESH_STATE_PG_USER&quot;, &quot;sqlmesh_admin&quot;)
+POSTGRES_STATE_PASSWORD = os.getenv(&quot;SQLMESH_STATE_PG_PASSWORD&quot;, &quot;SetStrongPasswordHere123!&quot;)
+POSTGRES_STATE_DB = os.getenv(&quot;SQLMESH_STATE_PG_DB&quot;, &quot;sqlmesh_state&quot;)
+
+AWS_REGION = os.getenv(&quot;AWS_REGION&quot;, &quot;us-east-1&quot;)
+S3_WAREHOUSE_BUCKET = os.getenv(&quot;S3_WAREHOUSE_BUCKET&quot;, &quot;lakehouse-warehouse-prod&quot;)
+ICEBERG_REST_URI = os.getenv(&quot;ICEBERG_REST_URI&quot;, &quot;https://catalog.lakehouse.internal/v1&quot;)
+
+config = Config(
+    gateways={
+        # Primary gateway: DuckDB execution engine reading/writing Apache Iceberg formats
+        &quot;duckdb_iceberg&quot;: GatewayConfig(
+            connection=DuckDBConnectionConfig(
+                database=f&quot;s3://{S3_WAREHOUSE_BUCKET}/catalog/duckdb_runtime.db&quot;,
+                extensions=[
+                    &quot;httpfs&quot;,
+                    &quot;parquet&quot;,
+                    &quot;iceberg&quot;,
+                    &quot;aws&quot;,
+                ],
+                load_extensions=True,
+                init_commands=[
+                    f&quot;SET s3_region = '{AWS_REGION}';&quot;,
+                    &quot;SET s3_url_style = 'vpath';&quot;,
+                    &quot;CALL load_aws_credentials();&quot;,
+                    f&quot;CREATE SECRET (TYPE ICEBERG, CATALOG_TYPE 'REST', URI '{ICEBERG_REST_URI}');&quot;,
+                ],
+            ),
+            state_connection=PostgresConnectionConfig(
+                host=POSTGRES_STATE_HOST,
+                port=POSTGRES_STATE_PORT,
+                user=POSTGRES_STATE_USER,
+                password=POSTGRES_STATE_PASSWORD,
+                database=POSTGRES_STATE_DB,
+            ),
+        ),
+        # Fallback local in-memory gateway for offline unit tests
+        &quot;unit_test&quot;: GatewayConfig(
+            connection=DuckDBConnectionConfig(database=&quot;:memory:&quot;),
+        ),
+    },
+    default_gateway=&quot;duckdb_iceberg&quot;,
+    model_defaults=ModelDefaultsConfig(
+        dialect=&quot;duckdb&quot;,
+        start=&quot;2024-01-01&quot;,
+        cron=&quot;@daily&quot;,
+        table_format=&quot;iceberg&quot;,
+        storage_format=&quot;parquet&quot;,
+    ),
+    auto_categorize_changes=AutoCategorizeConfig(
+        capture_plans=True,
+        categorizer=CategorizerConfig(
+            python=&quot;semver&quot;,
+            sql=&quot;semver&quot;,
+        ),
+    ),
+    pinned_environments={&quot;prod&quot;},
+)
+</code></pre>
+<hr />
+<h2>3. Bi-Temporal Iceberg Model Blueprint</h2>
+<p>Bi-temporal modeling tracks both <strong>event time</strong> (valid time: when the business event occurred) and <strong>ingestion time</strong> (system time: when the record arrived in your lakehouse). This handles late-arriving dimensions and non-destructive historical re-computations without duplicate records.</p>
+<p>Create <code>models/marts/fct_orders_bitemporal.sql</code>:</p>
+<pre><code class="language-sql">MODEL (
+  name marts.fct_orders_bitemporal,
+  kind INCREMENTAL_BY_TIME_RANGE (
+    time_column event_timestamp,
+    batch_size 30,
+    lookback 2
+  ),
+  cron '@daily',
+  grain (order_id, event_timestamp),
+  partitioned_by (day(event_timestamp)),
+  clustered_by (customer_id, status),
+  audits (
+    not_null(columns := (order_id, customer_id, gross_amount_cents, event_timestamp)),
+    accepted_values(column := status, values := ['PENDING', 'PROCESSING', 'COMPLETED', 'REFUNDED', 'CANCELLED']),
+    assert_positive_revenue(column := gross_amount_cents)
+  )
+);
+
+WITH source_transactions AS (
+  SELECT
+    t.order_id,
+    t.customer_id,
+    t.status,
+    CAST(t.gross_amount_cents AS BIGINT) AS gross_amount_cents,
+    CAST(t.fee_amount_cents AS BIGINT) AS fee_amount_cents,
+    t.currency,
+    -- Event Time (Business Occurred Time)
+    CAST(t.transaction_occurred_at AS TIMESTAMP) AS event_timestamp,
+    -- System Time (Processing/Ingestion Time)
+    CAST(CURRENT_TIMESTAMP AS TIMESTAMP) AS system_ingested_at,
+    -- Iceberg partition tracking metadata
+    CAST(strftime(t.transaction_occurred_at, '%Y-%m-%d') AS DATE) AS partition_date
+  FROM raw.transactions AS t
+  WHERE
+    -- Time-range filters populated dynamically by SQLMesh during plans and backfills
+    t.transaction_occurred_at BETWEEN @start_ds AND @end_ds
+),
+
+ranked_updates AS (
+  SELECT
+    order_id,
+    customer_id,
+    status,
+    gross_amount_cents,
+    fee_amount_cents,
+    currency,
+    event_timestamp,
+    system_ingested_at,
+    partition_date,
+    ROW_NUMBER() OVER (
+      PARTITION BY order_id, event_timestamp 
+      ORDER BY system_ingested_at DESC
+    ) AS row_rank
+  FROM source_transactions
+)
+
+SELECT
+  order_id,
+  customer_id,
+  status,
+  gross_amount_cents,
+  fee_amount_cents,
+  currency,
+  event_timestamp,
+  system_ingested_at,
+  partition_date
+FROM ranked_updates
+WHERE row_rank = 1;
+</code></pre>
+<p>Define the custom audit used above in <code>audits/assert_positive_revenue.sql</code>:</p>
+<pre><code class="language-sql">AUDIT (
+  name assert_positive_revenue
+);
+
+SELECT
+  order_id,
+  @column AS invalid_amount
+FROM @this_model
+WHERE @column &lt; 0;
+</code></pre>
+<hr />
+<h2>4. GitHub Actions CI/CD: Automated PR Staging Workflow</h2>
+<p>This pipeline triggers on pull requests targeting <code>main</code>. It:
+1. Spins up an ephemeral runner with DuckDB, Python, and the AWS environment.
+2. Validates syntax, schemas, and unit tests.
+3. Plans changes into an isolated preview environment named <code>pr_&lt;PR_NUMBER&gt;</code>.
+4. Executes the staging pipeline against Apache Iceberg data.
+5. Emits an automated summary comment directly to the Pull Request.</p>
+<p>Save this file as <code>.github/workflows/sqlmesh_ci.yml</code>:</p>
+<pre><code class="language-yaml">name: SQLMesh Lakehouse CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'models/**'
+      - 'audits/**'
+      - 'macros/**'
+      - 'tests/**'
+      - 'config.py'
+      - '.github/workflows/sqlmesh_ci.yml'
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: ci-sqlmesh-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-stage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install &quot;sqlmesh[duckdb,postgres]&quot; pyiceberg awscli
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/GitHubActionsSQLMeshRole
+          aws-region: us-east-1
+
+      - name: Run SQLMesh Unit Tests
+        run: |
+          sqlmesh test --gateway unit_test
+
+      - name: Execute SQLMesh Plan (Staging Environment)
+        id: run_plan
+        env:
+          SQLMESH_STATE_PG_HOST: ${{ secrets.PROD_SQLMESH_STATE_PG_HOST }}
+          SQLMESH_STATE_PG_PASSWORD: ${{ secrets.PROD_SQLMESH_STATE_PG_PASSWORD }}
+          S3_WAREHOUSE_BUCKET: ${{ secrets.S3_WAREHOUSE_BUCKET }}
+          ICEBERG_REST_URI: ${{ secrets.ICEBERG_REST_URI }}
+        run: |
+          PR_ENV=&quot;pr_${{ github.event.pull_request.number }}&quot;
+          echo &quot;Target Environment: $PR_ENV&quot;
+
+          # Run non-interactive plan targeting the ephemeral preview environment
+          # --auto-apply materializes the delta into zero-copy / preview tables
+          sqlmesh plan $PR_ENV \
+            --include-unmodified \
+            --auto-apply \
+            --no-prompts \
+            --gateway duckdb_iceberg &gt; plan_output.txt 2&gt;&amp;1 || PLAN_EXIT_CODE=$?
+
+          cat plan_output.txt
+
+          if [ ${PLAN_EXIT_CODE:-0} -ne 0 ]; then
+            echo &quot;PLAN_STATUS=FAILED&quot; &gt;&gt; $GITHUB_ENV
+            exit $PLAN_EXIT_CODE
+          else
+            echo &quot;PLAN_STATUS=SUCCESS&quot; &gt;&gt; $GITHUB_ENV
+          fi
+
+      - name: Parse Plan &amp; Post PR Sticky Comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const prNumber = context.payload.pull_request.number;
+            const planStatus = process.env.PLAN_STATUS || 'UNKNOWN';
+
+            let planOutput = &quot;&quot;;
+            try {
+              planOutput = fs.readFileSync('plan_output.txt', 'utf8');
+            } catch (err) {
+              planOutput = &quot;Failed to capture plan output log.&quot;;
+            }
+
+            // Truncate output to prevent hitting GitHub API character limits
+            const maxLen = 4000;
+            const truncatedOutput = planOutput.length &gt; maxLen 
+              ? planOutput.substring(0, maxLen) + &quot;\n...[Output Truncated]...&quot; 
+              : planOutput;
+
+            const icon = planStatus === 'SUCCESS' ? '✅' : '❌';
+            const body = `### ${icon} SQLMesh Virtual Lakehouse Preview: \`pr_${prNumber}\`
+
+**Status:** \`${planStatus}\`
+**Gateway:** \`duckdb_iceberg\`
+**Target Schema:** \`lakehouse_pr_${prNumber}\`
+
+#### Summary of Model Changes &amp; Impact:
+\`\`\`text
+${truncatedOutput}
+\`\`\`
+
+&gt; *Zero-copy pointer resolution active. Unmodified dependencies point to \`prod\` physical snapshots.*`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+            });
+
+            const botComment = comments.find(comment =&gt; 
+              comment.user.login === 'github-actions[bot]' &amp;&amp; 
+              comment.body.includes('SQLMesh Virtual Lakehouse Preview')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body: body
+              });
+            }
+</code></pre>
+<hr />
+<h2>5. Zero-Downtime Production Rollout Pipeline</h2>
+<p>When changes merge to the default branch (<code>main</code>), the production deployment pipeline executes:
+1. Re-computes the plan against the target <code>prod</code> environment.
+2. Directs modified models to their pre-materialized Iceberg snapshot identifiers.
+3. Swaps the schema view pointers atomically within the Iceberg catalog.
+4. Executes comprehensive post-deployment data assertion audits.
+5. Performs automatic rollback of virtual pointers if live audits fail.</p>
+<p>Save this file as <code>.github/workflows/sqlmesh_prod.yml</code>:</p>
+<pre><code class="language-yaml">name: SQLMesh Production Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'models/**'
+      - 'audits/**'
+      - 'macros/**'
+      - 'tests/**'
+      - 'config.py'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy-prod:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install &quot;sqlmesh[duckdb,postgres]&quot; pyiceberg awscli
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/GitHubActionsSQLMeshRole
+          aws-region: us-east-1
+
+      - name: Apply SQLMesh Production Plan
+        id: apply_prod
+        env:
+          SQLMESH_STATE_PG_HOST: ${{ secrets.PROD_SQLMESH_STATE_PG_HOST }}
+          SQLMESH_STATE_PG_PASSWORD: ${{ secrets.PROD_SQLMESH_STATE_PG_PASSWORD }}
+          S3_WAREHOUSE_BUCKET: ${{ secrets.S3_WAREHOUSE_BUCKET }}
+          ICEBERG_REST_URI: ${{ secrets.ICEBERG_REST_URI }}
+        run: |
+          echo &quot;Starting Atomic Production Promotion...&quot;
+
+          # Apply plan to prod environment
+          sqlmesh plan prod \
+            --auto-apply \
+            --no-prompts \
+            --gateway duckdb_iceberg
+
+      - name: Run Post-Deploy Health Checks
+        id: post_check
+        env:
+          SQLMESH_STATE_PG_HOST: ${{ secrets.PROD_SQLMESH_STATE_PG_HOST }}
+          SQLMESH_STATE_PG_PASSWORD: ${{ secrets.PROD_SQLMESH_STATE_PG_PASSWORD }}
+          S3_WAREHOUSE_BUCKET: ${{ secrets.S3_WAREHOUSE_BUCKET }}
+          ICEBERG_REST_URI: ${{ secrets.ICEBERG_REST_URI }}
+        run: |
+          echo &quot;Validating live production state via audits...&quot;
+          sqlmesh audit --gateway duckdb_iceberg --environment prod
+
+      - name: Rollback Production on Audit Failure
+        if: failure() &amp;&amp; steps.apply_prod.outcome == 'success' &amp;&amp; steps.post_check.outcome == 'failure'
+        env:
+          SQLMESH_STATE_PG_HOST: ${{ secrets.PROD_SQLMESH_STATE_PG_HOST }}
+          SQLMESH_STATE_PG_PASSWORD: ${{ secrets.PROD_SQLMESH_STATE_PG_PASSWORD }}
+          S3_WAREHOUSE_BUCKET: ${{ secrets.S3_WAREHOUSE_BUCKET }}
+          ICEBERG_REST_URI: ${{ secrets.ICEBERG_REST_URI }}
+        run: |
+          echo &quot;CRITICAL: Live audits failed! Rolling back production virtual pointers...&quot;
+          # Revert prod pointers to the previous validated snapshot state
+          sqlmesh rollback --gateway duckdb_iceberg prod
+          echo &quot;Rollback complete: Production state restored to previous known valid snapshot.&quot;
+          exit 1
+</code></pre>
+<hr />
+<h2>6. Bi-Temporal Backfills &amp; Time-Travel Recovery Runbook</h2>
+<p>When upstream dimensions mutate retroactively or source bugs contaminate data, execute these targeted operational commands.</p>
+<h3>Operational CLI Scenarios</h3>
+<h4>Scenario A: Non-Destructive Backfill Over Closed Window</h4>
+<p>You discover a calculation bug affecting records from <code>2024-02-01</code> through <code>2024-02-15</code>. You must reprocess those intervals without dropping existing physical snapshots or stalling concurrent reads.</p>
+<pre><code class="language-bash"># 1. Preview changes in an isolated backfill environment
+sqlmesh plan backfill_fix_feb \
+  --start 2024-02-01 \
+  --end 2024-02-15 \
+  --select-model marts.fct_orders_bitemporal
+
+# 2. Apply and materialize the changes into the staging environment
+sqlmesh run backfill_fix_feb
+
+# 3. Test data integrity in the backfill environment
+sqlmesh audit --environment backfill_fix_feb
+
+# 4. Atomically promote the backfilled intervals to production
+sqlmesh plan prod \
+  --start 2024-02-01 \
+  --end 2024-02-15 \
+  --select-model marts.fct_orders_bitemporal \
+  --auto-apply \
+  --no-prompts
+</code></pre>
+<h4>Scenario B: Querying Historical States via Iceberg Time-Travel</h4>
+<p>Use DuckDB's native Iceberg integration to read historical snapshots directly via time-travel queries:</p>
+<pre><code class="language-sql">-- Query snapshot as of 12 hours ago to verify an erroneous state
+SELECT 
+  order_id, 
+  gross_amount_cents, 
+  system_ingested_at 
+FROM iceberg_scan('s3://lakehouse-warehouse-prod/warehouse/marts/fct_orders_bitemporal', 
+                  as_of =&gt; now() - INTERVAL '12 hours')
+WHERE order_id = 'ORD_9948271';
+
+-- Identify historical snapshot IDs maintained by the Iceberg Catalog
+SELECT 
+  snapshot_id, 
+  parent_id, 
+  committed_at, 
+  operation 
+FROM iceberg_snapshots('s3://lakehouse-warehouse-prod/warehouse/marts/fct_orders_bitemporal')
+ORDER BY committed_at DESC 
+LIMIT 5;
+</code></pre>
+<hr />
+<h2>7. Troubleshooting &amp; Operational Failure Modes</h2>
+<p>Use this reference table to resolve pipeline, state, and engine failures.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Failure Symptom</th>
+<th style="text-align: left;">Underlying Root Cause</th>
+<th style="text-align: left;">Exact Resolution Procedure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>PlanError: Found divergent changes between environment prod and dev</code></td>
+<td style="text-align: left;">Migration drift. A developer applied changes directly to production without updating the centralized state database.</td>
+<td style="text-align: left;">Run <code>sqlmesh fetch prod</code> to sync local state with the central catalog, or run <code>sqlmesh plan prod --include-unmodified</code> to re-synchronize tracking pointers.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>IcebergCommitFailedException: Snapshot file missing or concurrent commit collision</code></td>
+<td style="text-align: left;">Two parallel CI plans attempted to write metadata back to the Iceberg REST catalog concurrently.</td>
+<td style="text-align: left;">Configure <code>concurrency: cancel-in-progress: true</code> in your GitHub Actions workflow. Ensure table writes leverage idempotent append mode.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>AuditError: Column 'gross_amount_cents' contains negative values</code></td>
+<td style="text-align: left;">Upstream upstream ingestion delivered negative refunds disguised as charge transactions.</td>
+<td style="text-align: left;">The CI pipeline blocks automatically. Run <code>sqlmesh plan pr_&lt;number&gt; --start &lt;date&gt;</code> locally, verify failure logs in <code>plan_output.txt</code>, and patch upstream models with <code>ABS()</code> or explicit refund casing.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>DuckDB Catalog Error: Secret type ICEBERG not recognized</code></td>
+<td style="text-align: left;">Outdated or incomplete DuckDB engine build missing native compilation extensions.</td>
+<td style="text-align: left;">Add <code>INSTALL iceberg; LOAD iceberg;</code> into the <code>init_commands</code> array in <code>config.py</code>. Ensure your runner uses DuckDB version <code>&gt;=0.10.0</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>StateConnectionError: remaining connection slots are reserved for non-replication superuser connections</code></td>
+<td style="text-align: left;">Connection pool exhaustion on the Postgres state tracking database due to unclosed CI worker sessions.</td>
+<td style="text-align: left;">Enable a Postgres connection pooler (e.g., PgBouncer) between SQLMesh and the state engine, or configure <code>max_connections</code> in your Postgres state database.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>8. Deployment Verification Checklist</h2>
+<p>Verify each requirement before enabling this pipeline in production:</p>
+<ul>
+<li>[ ] <strong>State Database Persistence</strong>: PostgreSQL instance is configured, back-ups are enabled, and credentials are set in GitHub Repository Secrets (<code>PROD_SQLMESH_STATE_PG_HOST</code>, <code>PROD_SQLMESH_STATE_PG_PASSWORD</code>).</li>
+<li>[ ] <strong>IAM / OIDC Federation</strong>: AWS IAM OpenID Connect Role is configured with granular read/write access limited to the designated Iceberg S3 prefix (<code>s3://lakehouse-warehouse-prod/*</code>).</li>
+<li>[ ] <strong>Dual-Engine Validation</strong>: Offline unit tests execute cleanly in-memory via <code>sqlmesh test --gateway unit_test</code> without contacting AWS or Postgres.</li>
+<li>[ ] <strong>Sticky Comment Permissions</strong>: GitHub Actions bot has <code>pull-requests: write</code> and <code>contents: read</code> permissions enabled in repository settings.</li>
+<li>[ ] <strong>Zero-Copy Inspection</strong>: Materialized tables in PR environments do not duplicate storage; verify that unmodified models resolve to the current production snapshot pointers.</li>
+<li>[ ] <strong>Rollback Safety</strong>: Verify that <code>sqlmesh rollback prod</code> succeeds in test environments by deliberately failing an audit during staging runs.</li>
+</ul>
+</body>
+</html>
