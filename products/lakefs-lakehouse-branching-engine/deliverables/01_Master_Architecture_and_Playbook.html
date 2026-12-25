@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LakeFS & Lakehouse Data Branching Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 1: LakeFS Core Architecture &amp; Branching Topology</h1>
+<p>This guide is the reference implementation blueprint for deploying LakeFS as an enterprise-grade data versioning control plane on top of object storage (Amazon S3 or MinIO). It covers the internal mechanics of the Graveler engine, production topology designs, multi-engine integration configs across Apache Spark, Trino, DuckDB, and Apache Iceberg, and failure-mode runbooks.</p>
+<hr />
+<h2>1. Architecture Deep-Dive: Metadata Internals &amp; Zero-Copy Mechanics</h2>
+<p>LakeFS decouples object storage operations from metadata state management using its storage engine: <strong>Graveler</strong>. Graveler implements Git-like version control semantics (branch, commit, merge, revert) over unstructured, semi-structured, and structured data without duplicating underlying objects.</p>
+<pre><code>+-----------------------------------------------------------------------------------+
+|                                 LAKEFS CONTROL PLANE                              |
+|                                                                                   |
+|  +-----------------------------------+     +-----------------------------------+  |
+|  |     Active Branch: &quot;feature-etl&quot;  |     |      Stable Branch: &quot;main&quot;        |  |
+|  |     Staging (Uncommitted Delta)   |     |      HEAD: Commit ID: c7a91f      |  |
+|  +-----------------+-----------------+     +-----------------+-----------------+  |
+|                    |                                         |                    |
+|                    v                                         v                    |
+|  +-----------------------------------------------------------------------------+  |
+|  |                      GRAVELER STORAGE ENGINE (PostgreSQL/KV)                |  |
+|  |                                                                             |  |
+|  |  Meta-Range: MR_99124                       Meta-Range: MR_11082            |  |
+|  |  +-----------------------------+            +-----------------------------+ |  |
+|  |  | Range R1: [a/ -&gt; customer/] |            | Range R1: [a/ -&gt; customer/] | |  |
+|  |  | Range R2_mod: [cust -&gt; dev] |            | Range R2: [cust -&gt; dev]     | |  |
+|  |  | Range R3: [dev/ -&gt; zzz/]    |            | Range R3: [dev/ -&gt; zzz/]    | |  |
+|  |  +-----------------------------+            +-----------------------------+ |  |
+|  +-----------------------------------------------------------------------------+  |
++------------------------------------------+----------------------------------------+
+                                           |
+                                           v
++-----------------------------------------------------------------------------------+
+|                        PHYSICAL OBJECT STORAGE (S3 / MinIO)                       |
+|                                                                                   |
+|  s3://production-lakehouse-data/                                                  |
+|  ├── _lakefs/                                                                     |
+|  │   ├── metadata/ (SSTables: R1, R2, R2_mod, R3, MR_99124, MR_11082)            |
+|  ├── data/                                                                        |
+|  │   ├── 8f14a4b2-da64-4e31-89d8-8ec07e5f9921.parquet (Referenced by R2)         |
+|  │   ├── 4c32b1a0-7119-4b62-95cd-7bfa001e3309.parquet (Referenced by R2_mod)     |
+|  │   └── 119a4e03-8821-4f11-9a72-6ce9384912aa.parquet (Referenced by R1, R3)     |
++-----------------------------------------------------------------------------------+
+</code></pre>
+<h3>1.1 The Graveler 2-Tier Architecture: Ranges and Meta-Ranges</h3>
+<p>Graveler models commits as an immutable, hierarchical structure of sorted string tables (SSTables) stored directly in your target object store, backed by an operational transactional key-value store (typically PostgreSQL):</p>
+<ol>
+<li><strong>Ranges (Leaf SSTables):</strong> A Range is an immutable SSTable file containing an ordered sequence of record keys, addresses, and physical metadata (content length, checksum/ETag, physical address <code>s3://...</code>, and user-defined metadata). Ranges cover contiguous, non-overlapping key namespaces (e.g., <code>Range R1</code> covers <code>a/000</code> to <code>customer/part-999.parquet</code>).</li>
+<li><strong>Meta-Ranges (Root SSTables):</strong> A Meta-Range represents the full snapshot of an entire commit. It is an SSTable of Ranges, indexing the boundary keys of each Range. Because Meta-Ranges and Ranges are immutable, two distinct commits sharing identical data subsets point to the identical Range SSTables on disk.</li>
+<li><strong>Staging Token &amp; Uncommitted Writes:</strong> Uncommitted changes are not written directly to Graveler Ranges. Instead, writes to an uncommitted branch write physical files directly into storage, logging the metadata into a high-performance staging area within PostgreSQL. When a commit is triggered, LakeFS compacts the staged keys into new Ranges, combines them with the unchanged Ranges of the parent commit, and outputs a new Meta-Range in an $O(\Delta)$ operation where $\Delta$ is proportional only to the changed data.</li>
+</ol>
+<h3>1.2 Zero-Copy Branching Mechanics</h3>
+<p>When a user executes <code>lakefs branch create feature-2026-q1 --source main</code>:
+1. LakeFS does <strong>not</strong> copy, modify, or rewrite any object in storage.
+2. It creates a single pointer in PostgreSQL mapping the branch identity <code>feature-2026-q1</code> to the exact <code>commit_id</code> currently bound to <code>main</code>.
+3. This is an $O(1)$ operations requiring sub-50 milliseconds. Both branches now resolve identical Meta-Ranges and underlying object keys.
+4. If a write occurs on <code>feature-2026-q1</code>:
+   - The file is written to physical storage under an ephemeral prefix.
+   - The key is added to the uncommitted staging layer of <code>feature-2026-q1</code>.
+   - <code>main</code> remains unchanged; readers on <code>main</code> traverse the original Meta-Range and do not see the staged record.</p>
+<hr />
+<h2>2. Production LakeFS Server Configuration &amp; Infrastructure</h2>
+<h3>2.1 Complete Production <code>lakefs.yaml</code></h3>
+<p>Deploy this configuration inside LakeFS nodes. It is hard-tuned for high throughput, strict cryptographic auditing, and S3-compatible backend storage.</p>
+<pre><code class="language-yaml"># /etc/lakefs/lakefs.yaml
+logging:
+  format: &quot;json&quot;
+  level: &quot;INFO&quot;
+  audit_log:
+    enabled: true
+
+database:
+  type: &quot;postgres&quot;
+  postgres:
+    connection_string: &quot;postgres://lakefs_admin:Secr3tP@ssw0rd!@pg-bouncer.lakehouse-infra.internal:6432/lakefs_metadata?sslmode=verify-full&amp;sslrootcert=/etc/ssl/certs/pg-ca.crt&quot;
+    max_open_connections: 150
+    min_idle_connections: 30
+    connection_max_lifetime: &quot;15m&quot;
+
+blockstore:
+  type: &quot;s3&quot;
+  s3:
+    region: &quot;us-east-1&quot;
+    force_path_style: false
+    discover_bucket_region: false
+    credentials:
+      access_key_id: &quot;${LAKEFS_S3_ACCESS_KEY_ID}&quot;
+      secret_access_key: &quot;${LAKEFS_S3_SECRET_ACCESS_KEY}&quot;
+    endpoint: &quot;https://s3.us-east-1.amazonaws.com&quot;
+    max_retries: 5
+    client:
+      timeout: &quot;30s&quot;
+      max_idle_conns: 1000
+      max_idle_conns_per_host: 500
+
+auth:
+  cache:
+    enabled: true
+    size: 20000
+    ttl: &quot;10m&quot;
+    jitter: &quot;1m&quot;
+  encrypt:
+    secret_key: &quot;0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&quot; # 32-byte hex key
+  cookie_auth_verification:
+    persistence_context:
+      validation_cache_ttl: &quot;15m&quot;
+
+graveler:
+  commit_cache:
+    size: 50000
+  staging_token_expiry: &quot;24h&quot;
+
+stats:
+  enabled: false # Strictly disable telemetry in enterprise/air-gapped networks
+
+gateways:
+  s3:
+    domain_name: &quot;s3.lakefs.internal&quot;
+    keep_alive: &quot;60s&quot;
+</code></pre>
+<h3>2.2 Docker Compose Production Sandbox</h3>
+<p>This stack spins up a local MinIO deployment, a dedicated PostgreSQL database, and the configured LakeFS control plane.</p>
+<pre><code class="language-yaml"># docker-compose.yml
+version: &quot;3.9&quot;
+
+services:
+  lakefs-db:
+    image: postgres:15-alpine
+    container_name: lakefs-db
+    environment:
+      POSTGRES_USER: lakefs_admin
+      POSTGRES_PASSWORD: LocalDevSecretPassword123!
+      POSTGRES_DB: lakefs_metadata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - &quot;5432:5432&quot;
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U lakefs_admin -d lakefs_metadata&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2024-01-18T22-51-28Z
+    container_name: minio
+    command: server /data --console-address &quot;:9001&quot;
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadminpassword
+    volumes:
+      - miniodata:/data
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;curl&quot;, &quot;-f&quot;, &quot;http://localhost:9000/minio/health/live&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  lakefs-init:
+    image: treeverse/lakefs:1.15.0
+    container_name: lakefs-init
+    depends_on:
+      lakefs-db:
+        condition: service_healthy
+    entrypoint: [&quot;/bin/sh&quot;, &quot;-c&quot;]
+    command:
+      - |
+        lakefs --config /etc/lakefs/lakefs-init.yaml superuser --user-name admin --access-key-id AKIAIOSFODNN7EXAMPLE --secret-access-key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY || true
+    volumes:
+      - ./lakefs-local.yaml:/etc/lakefs/lakefs-init.yaml
+
+  lakefs:
+    image: treeverse/lakefs:1.15.0
+    container_name: lakefs
+    depends_on:
+      lakefs-db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - &quot;8000:8000&quot;
+    environment:
+      LAKEFS_DATABASE_TYPE: &quot;postgres&quot;
+      LAKEFS_DATABASE_POSTGRES_CONNECTION_STRING: &quot;postgres://lakefs_admin:LocalDevSecretPassword123!@lakefs-db:5432/lakefs_metadata?sslmode=disable&quot;
+      LAKEFS_BLOCKSTORE_TYPE: &quot;s3&quot;
+      LAKEFS_BLOCKSTORE_S3_FORCE_PATH_STYLE: &quot;true&quot;
+      LAKEFS_BLOCKSTORE_S3_ENDPOINT: &quot;http://minio:9000&quot;
+      LAKEFS_BLOCKSTORE_S3_CREDENTIALS_ACCESS_KEY_ID: &quot;minioadmin&quot;
+      LAKEFS_BLOCKSTORE_S3_CREDENTIALS_SECRET_ACCESS_KEY: &quot;minioadminpassword&quot;
+      LAKEFS_AUTH_ENCRYPT_SECRET_KEY: &quot;0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&quot;
+      LAKEFS_GATEWAYS_S3_DOMAIN_NAME: &quot;s3.lakefs.local&quot;
+      LAKEFS_STATS_ENABLED: &quot;false&quot;
+    volumes:
+      - ./lakefs-local.yaml:/etc/lakefs/lakefs.yaml
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  miniodata:
+</code></pre>
+<hr />
+<h2>3. Multi-Engine Integration Blueprints</h2>
+<p>LakeFS interacts with client engines via two mechanisms:
+1. <strong>The S3 Gateway (<code>s3://...</code> / <code>http(s)://lakefs-host:8000/s3/...</code>):</strong> Emulates an S3 endpoint where the path schema <code>s3://&lt;repository-name&gt;/&lt;branch-name&gt;/&lt;path&gt;</code> translates requests to LakeFS commits/branches.
+2. <strong>The LakeFS Native Filesystem / Catalogs (<code>lakefs://...</code>):</strong> Translates read/write requests natively at the client layer using custom Hadoop FS or catalog implementations.</p>
+<pre><code>+-----------------------------------------------------------------------------------+
+|                                COMPUTATION ENGINES                                |
+|                                                                                   |
+|  +----------------+  +------------------+  +-----------------+  +--------------+  |
+|  |  Apache Spark  |  |   Trino Cluster  |  |     DuckDB      |  |Apache Iceberg|  |
+|  | (Hadoop/S3A FS)|  | (Iceberg Plugin) |  |   (HTTPFS API)  |  | REST Catalog |  |
+|  +-------+--------+  +--------+---------+  +--------+--------+  +-------+------+  |
+|          |                    |                     |                   |         |
+|          | s3a://repo/branch/ | lakefs:// / HTTP    | s3:// / HTTP      | REST    |
+|          v                    v                     v                   v         |
++-----------------------------------------------------------------------------------+
+|                        LAKEFS ENDPOINT (http://lakefs:8000)                       |
+|                   Virtual S3 Gateway / REST APIs / Iceberg Catalog                |
++-----------------------------------------------------------------------------------+
+</code></pre>
+<h3>3.1 Apache Spark Configuration</h3>
+<p>Add these exact configurations into <code>$SPARK_HOME/conf/spark-defaults.conf</code> or pass them explicitly during <code>SparkSession</code> instantiation to route data reads and writes safely through LakeFS.</p>
+<pre><code class="language-properties"># Apache Spark LakeFS &amp; S3A Configuration
+spark.hadoop.fs.s3a.access.key=AKIAIOSFODNN7EXAMPLE
+spark.hadoop.fs.s3a.secret.key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+spark.hadoop.fs.s3a.endpoint=http://lakefs.lakehouse-infra.internal:8000
+spark.hadoop.fs.s3a.path.style.access=true
+spark.hadoop.fs.s3a.connection.ssl.enabled=false
+spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+
+# Disable aggressive directory markers optimization (LakeFS manages this in Graveler)
+spark.hadoop.fs.s3a.directory.marker.retention=keep
+spark.hadoop.fs.s3a.fast.upload=true
+spark.hadoop.fs.s3a.fast.upload.buffer=bytebuffer
+
+# Magic Committer must NOT be used directly with standard S3 configurations; use directory committer
+spark.hadoop.spark.sql.sources.commitProtocolClass=org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
+spark.hadoop.mapreduce.outputcommitter.factory.scheme.s3a=org.apache.hadoop.fs.s3a.commit.DirectPathOutputCommitterFactory
+</code></pre>
+<h4>Complete Spark Execution Script</h4>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, current_timestamp
+
+spark = SparkSession.builder \
+    .appName(&quot;LakeFS-Isolated-ETL-Job&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.endpoint&quot;, &quot;http://lakefs:8000&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.access.key&quot;, &quot;AKIAIOSFODNN7EXAMPLE&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.secret.key&quot;, &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.path.style.access&quot;, &quot;true&quot;) \
+    .config(&quot;spark.hadoop.fs.s3a.impl&quot;, &quot;org.apache.hadoop.fs.s3a.S3AFileSystem&quot;) \
+    .getOrCreate()
+
+# Target an isolated job branch: lakefs://&lt;repo-name&gt;/&lt;branch-name&gt;/&lt;path&gt;
+BRANCH_URI = &quot;s3a://analytics-repo/etl-run-48281&quot;
+
+df_source = spark.read.parquet(f&quot;{BRANCH_URI}/landing/events/&quot;)
+df_curated = df_source.filter(col(&quot;event_type&quot;).isNotNull()) \
+                      .withColumn(&quot;ingested_at&quot;, current_timestamp())
+
+# Write out to the curated layer on the branch
+df_curated.write \
+    .mode(&quot;overwrite&quot;) \
+    .parquet(f&quot;{BRANCH_URI}/curated/events/&quot;)
+
+spark.stop()
+</code></pre>
+<h3>3.2 Trino Configuration</h3>
+<p>To federate queries across branches without cluster restarts, configure Trino using the Hive or Iceberg connector.</p>
+<p>Create <code>/etc/trino/catalog/lakefs.properties</code>:</p>
+<pre><code class="language-properties">connector.name=iceberg
+iceberg.catalog.type=rest
+iceberg.rest-catalog.uri=http://lakefs.lakehouse-infra.internal:8000/api/v1/iceberg
+iceberg.rest-catalog.warehouse=lakefs://analytics-repo
+iceberg.rest-catalog.vended-credentials-enabled=false
+
+# FileSystem S3 Gateway settings
+hive.s3.endpoint=http://lakefs.lakehouse-infra.internal:8000
+hive.s3.aws-access-key=AKIAIOSFODNN7EXAMPLE
+hive.s3.aws-secret-key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+hive.s3.path-style-access=true
+hive.s3.ssl.enabled=false
+</code></pre>
+<p>Querying specific versions via SQL:</p>
+<pre><code class="language-sql">-- Query data on the main branch
+SELECT COUNT(*) FROM lakefs.&quot;main&quot;.&quot;curated_events&quot;;
+
+-- Query data on an isolated feature branch
+SELECT COUNT(*) FROM lakefs.&quot;etl-run-48281&quot;.&quot;curated_events&quot;;
+</code></pre>
+<h3>3.3 DuckDB Direct Querying</h3>
+<p>DuckDB accesses LakeFS via the <code>httpfs</code> extension using path-based S3 gateway emulation:</p>
+<pre><code class="language-python">import duckdb
+
+con = duckdb.connect()
+con.execute(&quot;INSTALL httpfs; LOAD httpfs;&quot;)
+
+con.execute(&quot;&quot;&quot;
+    SET s3_endpoint = 'lakefs.lakehouse-infra.internal:8000';
+    SET s3_access_key_id = 'AKIAIOSFODNN7EXAMPLE';
+    SET s3_secret_access_key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+    SET s3_use_ssl = false;
+    SET s3_url_style = 'path';
+&quot;&quot;&quot;)
+
+# Query uncommitted staging data on a branch
+uncommitted_results = con.execute(&quot;&quot;&quot;
+    SELECT 
+        customer_id, 
+        sum(transaction_amount) as total_spend
+    FROM read_parquet('s3://analytics-repo/etl-run-48281/curated/transactions/*.parquet')
+    GROUP BY customer_id
+    HAVING total_spend &gt; 10000.0;
+&quot;&quot;&quot;).fetchdf()
+
+print(uncommitted_results.head(10))
+</code></pre>
+<h3>3.4 Apache Iceberg REST Catalog Architecture</h3>
+<p>When using Apache Iceberg, LakeFS serves as an <strong>Iceberg REST Catalog</strong>. This pattern resolves a critical lakehouse challenge: keeping the Iceberg metadata pointer (<code>metadata.json</code>) synchronized with the object store's commit status.</p>
+<ol>
+<li><strong>Iceberg Catalog Registration</strong>: The LakeFS REST endpoint tracks changes to Iceberg snapshots dynamically per-branch.</li>
+<li><strong>Metadata Tree Updates</strong>:
+   When writing to <code>lakefs://analytics-repo/staging-branch/iceberg_table</code>, LakeFS registers the latest <code>metadata.json</code> exclusively into the staging area of that specific branch.</li>
+<li><strong>No Phantom Snapshots</strong>: If you drop or revert the LakeFS branch, all uncommitted Iceberg snapshots instantly vanish from that catalog context—preventing metadata corruption and orphaned table heads.</li>
+</ol>
+<pre><code class="language-properties"># Spark configuration for LakeFS Iceberg REST Catalog
+spark.sql.catalog.lakefs = org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.lakefs.type = rest
+spark.sql.catalog.lakefs.uri = http://lakefs.lakehouse-infra.internal:8000/api/v1/iceberg
+spark.sql.catalog.lakefs.warehouse = lakefs://analytics-repo
+spark.sql.catalog.lakefs.s3.endpoint = http://lakefs.lakehouse-infra.internal:8000
+spark.sql.catalog.lakefs.s3.path-style-access = true
+spark.sql.catalog.lakefs.s3.access-key-id = AKIAIOSFODNN7EXAMPLE
+spark.sql.catalog.lakefs.s3.secret-access-key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+</code></pre>
+<hr />
+<h2>4. Enterprise Branching Topology Strategy</h2>
+<p>A resilient Git-for-data branching strategy balances absolute write isolation against minimal branch maintenance overhead.</p>
+<pre><code>       [main] ──────────────────────────────────────────● (Production Readers)
+         │                                             ▲
+         │ (Zero-Copy Branch)                         │ Merge (Atomic Fast-Forward)
+         ▼                                             │
+      [staging] ──────────────●────────────────────────┤
+         │                    ▲                        │
+         │ (Branch per Run)   │ Merge                  │
+         ▼                    │                        │
+  [etl-pipeline-job42] ───────● (Automated Tests Pass) │
+                              │                        │
+                              x (Reverted on failure)  │
+</code></pre>
+<h3>4.1 Topology Specifications</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Branch Tier</th>
+<th style="text-align: left;">Purpose</th>
+<th style="text-align: left;">Mutation Rules</th>
+<th style="text-align: left;">Retention / Lifespan</th>
+<th style="text-align: left;">S3 URI Format</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>main</code></td>
+<td style="text-align: left;">Production Ground Truth. Consumed by production BI, downstream ML models, and ad-hoc analytics.</td>
+<td style="text-align: left;"><strong>Strictly Read-Only</strong>. No direct pipeline writes allowed. Updates are applied strictly via atomic merge from <code>staging</code> or <code>hotfix-*</code>.</td>
+<td style="text-align: left;">Infinite. Full history tracked in commit log.</td>
+<td style="text-align: left;"><code>s3://&lt;repo&gt;/main/</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>staging</code></td>
+<td style="text-align: left;">Integration and pre-production validation sandbox. Aggregates concurrent writes and executes cross-table referential integrity tests.</td>
+<td style="text-align: left;">Service account writes allowed via pre-merge verification scripts. Direct user updates prohibited.</td>
+<td style="text-align: left;">Rolling lifespan. Auto-rebased or merged into <code>main</code> hourly or daily.</td>
+<td style="text-align: left;"><code>s3://&lt;repo&gt;/staging/</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>etl-run-*</code></td>
+<td style="text-align: left;">Isolated execution environment per batch run or streaming micro-batch.</td>
+<td style="text-align: left;">Fully isolated write target. Exactly one pipeline task owns this branch.</td>
+<td style="text-align: left;">Ephemeral. Lifespan: Minutes to hours. Deleted immediately after merging to <code>staging</code>.</td>
+<td style="text-align: left;"><code>s3://&lt;repo&gt;/etl-run-&lt;uuid&gt;/</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>experiment-*</code></td>
+<td style="text-align: left;">Ad-hoc analytics exploration and ML parameter training.</td>
+<td style="text-align: left;">Developer write/read sandbox.</td>
+<td style="text-align: left;">Ephemeral. Auto-deleted after 14 days of inactivity.</td>
+<td style="text-align: left;"><code>s3://&lt;repo&gt;/experiment-&lt;name&gt;/</code></td>
+</tr>
+</tbody>
+</table>
+<h3>4.2 Automated Branch-per-Pipeline Workflow</h3>
+<p>The end-to-end execution path for a robust batch job follows this deterministic sequence:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+REPO=&quot;analytics-repo&quot;
+BASE_BRANCH=&quot;main&quot;
+PIPELINE_ID=&quot;etl-dim-users-$(date +%s)&quot;
+LAKECTL=&quot;lakectl&quot;
+
+export LAKECTL_SERVER_ENDPOINT_URL=&quot;http://lakefs.lakehouse-infra.internal:8000&quot;
+export LAKECTL_CREDENTIALS_ACCESS_KEY_ID=&quot;AKIAIOSFODNN7EXAMPLE&quot;
+export LAKECTL_CREDENTIALS_SECRET_ACCESS_KEY=&quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+
+echo &quot;==&gt; Step 1: Branch Creation (Zero-Copy)&quot;
+$LAKECTL branch create &quot;lakefs://${REPO}/${PIPELINE_ID}&quot; --source &quot;lakefs://${REPO}/${BASE_BRANCH}&quot;
+
+echo &quot;==&gt; Step 2: Run Production ETL Workload&quot;
+# The workload writes explicitly to lakefs://${REPO}/${PIPELINE_ID}/
+python3 /opt/pipelines/process_dim_users.py \
+    --output-path &quot;s3a://${REPO}/${PIPELINE_ID}/dimensions/users/&quot;
+
+echo &quot;==&gt; Step 3: Commit Uncommitted Writes&quot;
+$LAKECTL commit &quot;lakefs://${REPO}/${PIPELINE_ID}&quot; \
+    --message &quot;ETL ingestion: dim_users batch run ${PIPELINE_ID}&quot;
+
+echo &quot;==&gt; Step 4: Quality Gate Executions&quot;
+# Execute assertions against the branch
+pytest /opt/pipelines/tests/validate_dim_users.py \
+    --target-branch &quot;${PIPELINE_ID}&quot;
+
+echo &quot;==&gt; Step 5: Atomic Merge to Production&quot;
+$LAKECTL merge &quot;lakefs://${REPO}/${PIPELINE_ID}&quot; &quot;lakefs://${REPO}/${BASE_BRANCH}&quot;
+
+echo &quot;==&gt; Step 6: Cleanup Ephemeral Branch&quot;
+$LAKECTL branch delete &quot;lakefs://${REPO}/${PIPELINE_ID}&quot; --yes
+
+echo &quot;==&gt; Pipeline Succeeded.&quot;
+</code></pre>
+<h3>4.3 Merge Strategies &amp; Conflict Resolution</h3>
+<p>When merging branches (e.g., <code>feature</code> to <code>main</code>), Graveler supports two primary resolution workflows:</p>
+<ol>
+<li><strong>Fast-Forward Merge:</strong> If <code>main</code> has remained unmodified since the creation of <code>feature</code>, the <code>main</code> pointer is updated directly to the Meta-Range of <code>feature</code>. This takes sub-seconds and requires no compute.</li>
+<li><strong>Three-Way Merge:</strong> If both <code>main</code> and <code>feature</code> advanced concurrently, Graveler resolves conflicts at the object key level:</li>
+<li>If Path A was modified in <code>feature</code> and Path B in <code>main</code>, both are combined without conflict into a new Meta-Range.</li>
+<li><strong>Hard Conflict:</strong> If Path A was modified in both <code>feature</code> and <code>main</code>, Graveler aborts the merge with a <code>MergeConflictException</code>. No partial writes are applied.</li>
+<li><strong>Resolution Policy:</strong> The user or pipeline must branch off the current <code>main</code>, resolve the conflict (e.g., by picking either file state or writing an updated combined object), commit, and retry the merge.</li>
+</ol>
+<h3>4.4 Retention, Tombstoning, and Garbage Collection</h3>
+<p>LakeFS distinguishes between metadata commits and physical S3 storage:</p>
+<ol>
+<li><strong>Soft Delete / Branch Deletion:</strong> Running <code>lakectl branch delete</code> removes the pointer in PostgreSQL. It does <strong>not</strong> erase the S3 objects.</li>
+<li><strong>Tombstones:</strong> When a file is overwritten or deleted on a branch and committed, the new Range stores a tombstone marker for that specific key. Prior commits preserve the original pointer.</li>
+<li><strong>Garbage Collection (GC) Jobs:</strong> The physical reclamation of S3/MinIO bytes occurs strictly via the LakeFS GC Spark driver. The job operates as follows:</li>
+<li>Examines all historical commit trees according to the defined retention rules (e.g., retain all commits on <code>main</code> for 30 days, retain ephemeral branches for 24 hours).</li>
+<li>Identifies physical objects in storage that are not referenced by any commit within the retention window.</li>
+<li>Invokes bulk object delete operations (<code>s3:DeleteObjects</code>) on the target object store.</li>
+</ol>
+<hr />
+<h2>5. Production Deployment Checklist &amp; Troubleshooting Runbook</h2>
+<h3>5.1 Pre-Flight Deployment Checklist</h3>
+<ul>
+<li>[ ] <strong>Infrastructure &amp; Network</strong></li>
+<li>[ ] LakeFS has sub-10ms latency connectivity to the PostgreSQL cluster.</li>
+<li>[ ] Connection poolers (e.g., PgBouncer) utilize transaction pooling with adequate limits.</li>
+<li>[ ] Network MTU matches jumbo frame support (9001 bytes) if hosting across cloud VPCs to prevent packet fragmentation during large S3 file multipart streaming.</li>
+<li>[ ] <strong>Storage &amp; Permissions</strong></li>
+<li>[ ] IAM policy allows LakeFS to execute <code>s3:GetObject</code>, <code>s3:PutObject</code>, <code>s3:DeleteObject</code>, <code>s3:ListBucket</code>, and <code>s3:GetBucketLocation</code> on the physical storage bucket.</li>
+<li>[ ] S3 bucket versioning is <strong>disabled</strong>; versioning is delegated completely to the Graveler engine to prevent double-storage billing.</li>
+<li>[ ] <strong>High Availability &amp; Durability</strong></li>
+<li>[ ] LakeFS server nodes are configured behind an Application Load Balancer with round-robin or least-connections distribution.</li>
+<li>[ ] Health check probe configured against: <code>GET /_health</code>.</li>
+<li>[ ] <code>LAKEFS_AUTH_ENCRYPT_SECRET_KEY</code> is shared identically across all deployed LakeFS containers.</li>
+</ul>
+<hr />
+<h3>5.2 Troubleshooting &amp; Failure Modes Runbook</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Symptom / Error Code</th>
+<th style="text-align: left;">Root Cause Diagnosis</th>
+<th style="text-align: left;">Immediate Remediation Sequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>HTTP 503 / <code>SlowDown</code> on S3</strong></td>
+<td style="text-align: left;">Prefix bottlenecking on physical storage. Large writes to <code>s3://&lt;repo&gt;/&lt;branch&gt;/</code> are overloading a single storage partition.</td>
+<td style="text-align: left;">1. Enable path hashing in LakeFS configuration:<br><code>blockstore.s3.discover_bucket_region: false</code><br>2. Migrate the storage namespace to leverage Graveler's hash prefix generator, ensuring physical paths balance across randomized hash prefixes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>MergeConflictException</code></strong></td>
+<td style="text-align: left;">Concurrent jobs wrote or updated the same object key on both the source and destination branches.</td>
+<td style="text-align: left;">1. Identify conflicting keys:<br><code>lakectl merge lakefs://repo/source lakefs://repo/target --dry-run</code><br>2. Rebase or pull updates from target into source.<br>3. Commit resolution and execute final merge.</td>
+</tr>
+<tr>
+<td style="text-align: left;">**`CommitFailedException: Branch modified</td>
+<td style="text-align: left;"></td>
+<td style="text-align: left;"></td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>

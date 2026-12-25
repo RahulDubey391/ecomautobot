@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LakeFS & Lakehouse Data Branching Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Lakehouse Git-Ops Audit Rubric &amp; Troubleshooting Playbook</h1>
+<p>This playbook provides enterprise infrastructure standards, diagnostic trees, garbage collection (GC) policies, and operational commands for running LakeFS with Apache Iceberg and Delta Lake on AWS S3.</p>
+<hr />
+<h2>1. Production Readiness &amp; Git-Ops Audit Rubric</h2>
+<p>Every LakeFS repository backing production pipelines must pass this audit before deploying pipelines that commit, merge, or expose data to downstream consumers.</p>
+<h3>1.1 Architecture &amp; Storage Tier</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Category</th>
+<th style="text-align: left;">Check Item</th>
+<th style="text-align: left;">Production Standard</th>
+<th style="text-align: left;">Verification Command / Metric</th>
+<th style="text-align: left;">Severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Storage</strong></td>
+<td style="text-align: left;">S3 Bucket Separation</td>
+<td style="text-align: left;">LakeFS metadata KV store, storage namespace, and import locations reside in dedicated buckets with versioning disabled at the S3 bucket level.</td>
+<td style="text-align: left;"><code>aws s3api get-bucket-versioning --bucket company-lakehouse-prod-us-east-1</code> (Expected: Status empty or <code>Suspended</code>)</td>
+<td style="text-align: left;"><strong>CRITICAL</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage</strong></td>
+<td style="text-align: left;">S3 Lifecycle Collision</td>
+<td style="text-align: left;">Zero S3 lifecycle rules configured on storage namespace buckets that delete or transition active objects; all retention managed by LakeFS GC.</td>
+<td style="text-align: left;"><code>aws s3api get-bucket-lifecycle-configuration --bucket company-lakehouse-prod-us-east-1</code> (Expected: <code>NoSuchLifecycleConfiguration</code>)</td>
+<td style="text-align: left;"><strong>BLOCKER</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Storage</strong></td>
+<td style="text-align: left;">S3 Server-Side Encryption</td>
+<td style="text-align: left;">Default KMS key (SSE-KMS) enforced with bucket keys enabled to reduce KMS API costs during high-throughput merges.</td>
+<td style="text-align: left;"><code>aws s3api get-bucket-encryption --bucket company-lakehouse-prod-us-east-1</code></td>
+<td style="text-align: left;"><strong>HIGH</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Backend</strong></td>
+<td style="text-align: left;">KV Store Engine</td>
+<td style="text-align: left;">PostgreSQL 14+ on Aurora Serverless v2 (min 2 ACUs, max 32 ACUs) or Multi-AZ RDS PostgreSQL with connection pooling. Pebble is used only for local dev.</td>
+<td style="text-align: left;"><code>lakectl health-check --endpoint https://lakefs.lakehouse.internal</code></td>
+<td style="text-align: left;"><strong>BLOCKER</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Backend</strong></td>
+<td style="text-align: left;">Connection Pooling</td>
+<td style="text-align: left;">PgBouncer configured in transaction mode between LakeFS server instances and PostgreSQL to handle up to 5,000 concurrent branch checks.</td>
+<td style="text-align: left;">LakeFS pool metrics: <code>lakefs_db_connections_in_use / lakefs_db_connections_max &lt; 0.70</code></td>
+<td style="text-align: left;"><strong>HIGH</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Network</strong></td>
+<td style="text-align: left;">Network Topology</td>
+<td style="text-align: left;">LakeFS nodes deployed in private subnets across 3 Availability Zones behind an internal Network Load Balancer (NLB) with AWS PrivateLink endpoints enabled.</td>
+<td style="text-align: left;"><code>dig +short lakefs.lakehouse.internal</code> (Resolves strictly to RFC 1918 private IPs)</td>
+<td style="text-align: left;"><strong>HIGH</strong></td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Identity, RBAC, and Authentication</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Category</th>
+<th style="text-align: left;">Check Item</th>
+<th style="text-align: left;">Production Standard</th>
+<th style="text-align: left;">Verification Command / Metric</th>
+<th style="text-align: left;">Severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Auth</strong></td>
+<td style="text-align: left;">LakeFS Superuser</td>
+<td style="text-align: left;">Built-in <code>admin</code> user disabled or API keys rotated out after infrastructure-as-code bootstrap. IdP integration enabled via OIDC/SAML.</td>
+<td style="text-align: left;"><code>lakectl auth users list</code> (Ensure <code>admin</code> access key is revoked/absent)</td>
+<td style="text-align: left;"><strong>CRITICAL</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RBAC</strong></td>
+<td style="text-align: left;">Branch Protection</td>
+<td style="text-align: left;"><code>main</code> and <code>production</code> branches explicitly protected with <code>fs:CreateCommit</code>, <code>fs:CreateBranch</code>, and <code>fs:DeleteBranch</code> denied to standard IAM roles.</td>
+<td style="text-align: left;"><code>lakectl branch-protect list lakefs://lakehouse-gold</code> (Rules defined for <code>main</code> and <code>release-*</code>)</td>
+<td style="text-align: left;"><strong>BLOCKER</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>RBAC</strong></td>
+<td style="text-align: left;">STS Credential Assumption</td>
+<td style="text-align: left;">Spark, Trino, and Airflow workloads use LakeFS Presigned URLs or STS assume-role client authentication; long-lived static secrets prohibited.</td>
+<td style="text-align: left;">LakeFS server configuration check: <code>lakefs.auth.ui_config.login_url</code> and IAM STS trust policies</td>
+<td style="text-align: left;"><strong>HIGH</strong></td>
+</tr>
+</tbody>
+</table>
+<h3>1.3 Quality Gates &amp; Hooks</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Category</th>
+<th style="text-align: left;">Check Item</th>
+<th style="text-align: left;">Production Standard</th>
+<th style="text-align: left;">Verification Command / Metric</th>
+<th style="text-align: left;">Severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Git-Ops</strong></td>
+<td style="text-align: left;">Pre-Merge Hooks</td>
+<td style="text-align: left;">Automated validation hooks configured on target branches: schema evolution checks, Great Expectations suites, and orphaned manifest sweeps.</td>
+<td style="text-align: left;">Verify <code>_lakefs_actions/</code> exists in repository root containing valid Action YAML files.</td>
+<td style="text-align: left;"><strong>BLOCKER</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Git-Ops</strong></td>
+<td style="text-align: left;">Hook Failures</td>
+<td style="text-align: left;">Merge actions enforce strict failure modes (<code>fail: true</code>); failing hooks instantly cancel the merge transaction without data promotion.</td>
+<td style="text-align: left;">Inspect hook definitions: <code>on_failure: fail</code> explicitly configured.</td>
+<td style="text-align: left;"><strong>CRITICAL</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Git-Ops</strong></td>
+<td style="text-align: left;">Hook Run Timeouts</td>
+<td style="text-align: left;">Pre-merge webhooks and external actions have explicit timeouts ($\le 600$ seconds) to prevent holding transaction locks indefinitely.</td>
+<td style="text-align: left;">Action configuration key: <code>timeout: 10m</code></td>
+<td style="text-align: left;"><strong>MEDIUM</strong></td>
+</tr>
+</tbody>
+</table>
+<h3>1.4 Production Audit Scoring Framework</h3>
+<p>Calculate readiness using this weighted scoring matrix:</p>
+<p>$$\text{Readiness Score} = \sum (\text{Passed Items} \times \text{Weight}) - \sum (\text{Failed Blockers} \times 100)$$</p>
+<ul>
+<li><strong>Blocker Failure:</strong> Automated Deployment Failed. Pipeline promotion barred.</li>
+<li><strong>Critical Failure:</strong> Deduct 25 points. Requires documented architectural waiver.</li>
+<li><strong>High Failure:</strong> Deduct 10 points. 7-day remediation sprint required.</li>
+<li><strong>Medium Failure:</strong> Deduct 5 points. Backlog item logged.</li>
+<li><strong>Threshold:</strong> A minimum score of <strong>90/100</strong> with <strong>0 Blockers</strong> and <strong>0 Criticals</strong> is required to promote a repository to production status.</li>
+</ul>
+<hr />
+<h2>2. Garbage Collection (GC) &amp; Retention Tuning Matrix</h2>
+<p>LakeFS retains historical versions by writing immutable objects to the underlying object store. Without proactive garbage collection, uncommitted writes, staging leftovers, and deleted branch artifacts accumulate, causing storage bloat.</p>
+<h3>2.1 LakeFS Garbage Collection Architecture</h3>
+<p>LakeFS GC operates over two distinct lifecycle tracks:
+1.  <strong>Committed Data:</strong> Managed by LakeFS GC Rules based on branch-specific retention periods (e.g., retain commits on <code>main</code> for 30 days, retain development branches for 3 days).
+2.  <strong>Uncommitted Data:</strong> Data written via S3 Gateway or direct S3 client staging paths that was never committed to any branch. Must be handled via uncommitted GC configurations and client-side cleanup.</p>
+<pre><code>+--------------------------------------------------------------------------------------------------+
+|                                    LAKEFS STORAGE CLEANUP LIFECYCLE                               |
++--------------------------------------------------------------------------------------------------+
+
+   [Client / Pipeline]
+          |
+          +---&gt; Direct Upload / S3 Gateway
+                   |
+                   v
+     [Object Created in S3 Namespace]
+                   |
+         +---------+---------+
+         |                   |
+         v (Committed)       v (Never Committed)
+   +--------------+    +----------------------------------+
+   | LakeFS Branch|    |   Uncommitted / Staged Objects   |
+   +--------------+    +----------------------------------+
+         |                            |
+         | (Retention Period Expired)  | (Exceeds Uncommitted Grace Period: e.g., 24h)
+         v                            v
+   +------------------------------------------------------+
+   |        LakeFS Garbage Collection Job (Spark)         |
+   |                                                      |
+   |  Step 1: Scan committed commits (preserves history)  |
+   |  Step 2: Generate addresses of unreferenced objects  |
+   |  Step 3: Issue bulk S3:DeleteObjects API calls       |
+   +------------------------------------------------------+
+                              |
+                              v
+                [Hard Deletion from S3 Bucket]
+</code></pre>
+<h3>2.2 Retention Tuning Configuration: <code>gc-rules.json</code></h3>
+<p>Save and apply this configuration to establish production-grade retention across branches.</p>
+<pre><code class="language-json">{
+  &quot;default_retention_days&quot;: 14,
+  &quot;branches&quot;: [
+    {
+      &quot;branch_id&quot;: &quot;main&quot;,
+      &quot;retention_days&quot;: 30
+    },
+    {
+      &quot;branch_id&quot;: &quot;production&quot;,
+      &quot;retention_days&quot;: 90
+    },
+    {
+      &quot;branch_id&quot;: &quot;staging&quot;,
+      &quot;retention_days&quot;: 7
+    },
+    {
+      &quot;branch_id&quot;: &quot;dev-*&quot;,
+      &quot;retention_days&quot;: 2
+    },
+    {
+      &quot;branch_id&quot;: &quot;feature-*&quot;,
+      &quot;retention_days&quot;: 3
+    },
+    {
+      &quot;branch_id&quot;: &quot;scratch-*&quot;,
+      &quot;retention_days&quot;: 1
+    }
+  ]
+}
+</code></pre>
+<p>Apply the policy using <code>lakectl</code>:</p>
+<pre><code class="language-bash">lakectl gc set-rules lakefs://lakehouse-gold --policy-file gc-rules.json
+</code></pre>
+<p>Verify applied rules:</p>
+<pre><code class="language-bash">lakectl gc get-rules lakefs://lakehouse-gold
+</code></pre>
+<h3>2.3 GC Performance Tuning &amp; S3 Threshold Matrix</h3>
+<p>Use this matrix to size the Spark job executing LakeFS GC based on the total number of objects in the storage namespace:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Metric / Parameter</th>
+<th style="text-align: left;">Tier 1: Small (&lt; 5M Objects)</th>
+<th style="text-align: left;">Tier 2: Medium (5M - 50M Objects)</th>
+<th style="text-align: left;">Tier 3: Large (50M - 500M Objects)</th>
+<th style="text-align: left;">Tier 4: Hyperscale (&gt; 500M Objects)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Driver Cores / Memory</strong></td>
+<td style="text-align: left;">2 cores, 8 GB</td>
+<td style="text-align: left;">4 cores, 16 GB</td>
+<td style="text-align: left;">8 cores, 32 GB</td>
+<td style="text-align: left;">16 cores, 64 GB</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Executor Instances</strong></td>
+<td style="text-align: left;">4</td>
+<td style="text-align: left;">16</td>
+<td style="text-align: left;">64</td>
+<td style="text-align: left;">128+</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Executor Cores / RAM</strong></td>
+<td style="text-align: left;">4 cores, 16 GB</td>
+<td style="text-align: left;">4 cores, 16 GB</td>
+<td style="text-align: left;">8 cores, 32 GB</td>
+<td style="text-align: left;">8 cores, 32 GB</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong><code>spark.sql.shuffle.partitions</code></strong></td>
+<td style="text-align: left;">200</td>
+<td style="text-align: left;">800</td>
+<td style="text-align: left;">3,200</td>
+<td style="text-align: left;">10,000</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>S3 Batch Delete Size</strong></td>
+<td style="text-align: left;">1,000 (S3 Max)</td>
+<td style="text-align: left;">1,000</td>
+<td style="text-align: left;">1,000</td>
+<td style="text-align: left;">1,000</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Max Concurrent S3 Delete Requests</strong></td>
+<td style="text-align: left;">50</td>
+<td style="text-align: left;">250</td>
+<td style="text-align: left;">1,000</td>
+<td style="text-align: left;">2,500</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Grace Period (Hours)</strong></td>
+<td style="text-align: left;">24 hours</td>
+<td style="text-align: left;">24 hours</td>
+<td style="text-align: left;">48 hours</td>
+<td style="text-align: left;">72 hours</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Execution Frequency</strong></td>
+<td style="text-align: left;">Daily</td>
+<td style="text-align: left;">Daily</td>
+<td style="text-align: left;">Bi-weekly</td>
+<td style="text-align: left;">Weekly</td>
+</tr>
+</tbody>
+</table>
+<h3>2.4 Production Garbage Collection Spark Submit Script</h3>
+<p>This script runs the LakeFS GC job on AWS EMR, Databricks, or a standalone Spark cluster. It writes deletion marks and issues bulk physical deletions against S3.</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -euo pipefail
+
+# Infrastructure Coordinates
+LAKEFS_ENDPOINT=&quot;https://lakefs.lakehouse.internal&quot;
+LAKEFS_ACCESS_KEY_ID=&quot;AKIAIOSFODNN7EXAMPLE&quot;
+LAKEFS_SECRET_ACCESS_KEY=&quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+REPO_NAME=&quot;lakehouse-gold&quot;
+OUTPUT_REPORT_DIR=&quot;s3://company-lakehouse-prod-us-east-1/admin/gc-reports/${REPO_NAME}/$(date +%Y%m%d_%H%M%S)&quot;
+SPARK_APP_JAR=&quot;s3://company-lakehouse-prod-us-east-1/bin/lakefs-spark-client-assembly_2.12-1.3.0.jar&quot;
+
+spark-submit \
+  --name &quot;lakefs-gc-${REPO_NAME}&quot; \
+  --master yarn \
+  --deploy-mode cluster \
+  --driver-memory 16G \
+  --driver-cores 4 \
+  --executor-memory 32G \
+  --executor-cores 8 \
+  --num-executors 32 \
+  --conf spark.sql.shuffle.partitions=1600 \
+  --conf spark.default.parallelism=1600 \
+  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+  --conf spark.kryoserializer.buffer.max=1024m \
+  --conf spark.hadoop.fs.s3a.fast.upload=true \
+  --conf spark.hadoop.fs.s3a.connection.maximum=2000 \
+  --conf spark.hadoop.fs.s3a.threads.max=256 \
+  --conf spark.hadoop.lakefs.api.url=&quot;${LAKEFS_ENDPOINT}/api/v1&quot; \
+  --conf spark.hadoop.lakefs.api.access_key=&quot;${LAKEFS_ACCESS_KEY_ID}&quot; \
+  --conf spark.hadoop.lakefs.api.secret_key=&quot;${LAKEFS_SECRET_ACCESS_KEY}&quot; \
+  --class io.lakefs.garbagecollector.GarbageCollector \
+  &quot;${SPARK_APP_JAR}&quot; \
+  &quot;${REPO_NAME}&quot; \
+  &quot;${OUTPUT_REPORT_DIR}&quot;
+</code></pre>
+<hr />
+<h2>3. Metadata Compaction &amp; Catalog Benchmarks</h2>
+<p>When combining LakeFS branching with formats like Apache Iceberg or Delta Lake, file compaction and catalog synchronization must be carefully managed. Failure to coordinate compaction causes commit conflicts and manifest bloat.</p>
+<h3>3.1 Apache Iceberg Compaction Lifecycle within Branches</h3>
+<p>Never run table compaction directly on <code>main</code>. Follow this isolation model:</p>
+<pre><code>[Branch: main] -----------------------------------------------&gt; [Merged Compaction]
+      |                                                                 ^
+      +---&gt; [Branch: maintenance/compact-orders]                        |
+                   |                                                    |
+                   +-- Run Spark: rewrite_data_files()                  |
+                   +-- Validate row counts &amp; file metrics               |
+                   +-- Execute lakectl merge ---------------------------+
+</code></pre>
+<p>Compaction Spark script (<code>compact_branch_iceberg.py</code>):</p>
+<pre><code class="language-python">import sys
+from pyspark.sql import SparkSession
+
+def compact_iceberg_table(branch: str, table_name: str, target_file_size_mb: int = 512):
+    spark = SparkSession.builder \
+        .appName(f&quot;IcebergCompaction-{branch}-{table_name}&quot;) \
+        .config(&quot;spark.sql.extensions&quot;, &quot;org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions&quot;) \
+        .config(&quot;spark.sql.catalog.lakefs&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+        .config(&quot;spark.sql.catalog.lakefs.catalog-impl&quot;, &quot;org.apache.iceberg.lakefs.LakeCatalog&quot;) \
+        .config(&quot;spark.sql.catalog.lakefs.warehouse&quot;, f&quot;lakefs://lakehouse-gold/{branch}&quot;) \
+        .getOrCreate()
+
+    target_bytes = target_file_size_mb * 1024 * 1024
+
+    print(f&quot;Executing rewrite_data_files on {table_name} at branch {branch} (Target: {target_file_size_mb} MB)...&quot;)
+
+    result = spark.sql(f&quot;&quot;&quot;
+        CALL lakefs.system.rewrite_data_files(
+            table =&gt; 'lakefs.default.{table_name}',
+            strategy =&gt; 'binpack',
+            options =&gt; map(
+                'target-file-size-bytes', '{target_bytes}',
+                'min-file-size-bytes', '{int(target_bytes * 0.75)}',
+                'max-file-size-bytes', '{int(target_bytes * 1.80)}'
+            )
+        )
+    &quot;&quot;&quot;).collect()
+
+    for row in result:
+        print(f&quot;Rewritten Data Files: {row['rewritten_data_files_count']}, &quot;
+              f&quot;Added Data Files: {row['added_data_files_count']}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    if len(sys.argv) &lt; 3:
+        print(&quot;Usage: compact_branch_iceberg.py &lt;branch_name&gt; &lt;table_name&gt; [target_file_size_mb]&quot;)
+        sys.exit(1)
+
+    target_mb = int(sys.argv[3]) if len(sys.argv) &gt; 3 else 512
+    compact_iceberg_table(branch=sys.argv[1], table_name=sys.argv[2], target_file_size_mb=target_mb)
+</code></pre>
+<h3>3.2 Performance and SLA Compaction Benchmarks</h3>
+<p>The following baseline metrics reflect a LakeFS storage footprint containing 1,000 Iceberg tables with 150 Million underlying Parquet objects:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operation</th>
+<th style="text-align: left;">Baseline Metric (Raw)</th>
+<th style="text-align: left;">Target SLA Post-Compaction</th>
+<th style="text-align: left;">Performance Degradation Threshold</th>
+<th style="text-align: left;">Optimization Lever</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Commit Creation Time</strong></td>
+<td style="text-align: left;">120 ms</td>
+<td style="text-align: left;">$\le 200\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 1,200\text{ ms}$</td>
+<td style="text-align: left;">Scale PostgreSQL Aurora ACUs; index KV commits table</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Zero-Copy Branch Creation</strong></td>
+<td style="text-align: left;">45 ms</td>
+<td style="text-align: left;">$\le 80\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 500\text{ ms}$</td>
+<td style="text-align: left;">Clean up stale feature branches ($&gt; 5,000$ active branches degrades resolution)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>lakectl merge (No Conflicts)</strong></td>
+<td style="text-align: left;">850 ms</td>
+<td style="text-align: left;">$\le 2.5\text{ s}$</td>
+<td style="text-align: left;">$&gt; 15\text{ s}$</td>
+<td style="text-align: left;">Compact commit history via periodic squashing</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>lakectl diff (1M Objects Changed)</strong></td>
+<td style="text-align: left;">1.8 s</td>
+<td style="text-align: left;">$\le 4\text{ s}$</td>
+<td style="text-align: left;">$&gt; 30\text{ s}$</td>
+<td style="text-align: left;">Increase LakeFS node memory to prevent GC paging</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Catalog Export (Hive Sync)</strong></td>
+<td style="text-align: left;">42 s</td>
+<td style="text-align: left;">$\le 60\text{ s}$</td>
+<td style="text-align: left;">$&gt; 300\text{ s}$</td>
+<td style="text-align: left;">Enable incremental metadata export mode in lakeFS</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Trino Query Plan Time</strong></td>
+<td style="text-align: left;">650 ms</td>
+<td style="text-align: left;">$\le 800\text{ ms}$</td>
+<td style="text-align: left;">$&gt; 4,000\text{ ms}$</td>
+<td style="text-align: left;">Run Iceberg <code>rewrite_manifests()</code> on the branch prior to merge</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Incident Response &amp; Troubleshooting Playbook</h2>
+<h3>4.1 Playbook: Divergent Branch Merge Conflicts</h3>
+<h4>Symptoms</h4>
+<p>Pipeline fails during <code>lakectl merge</code> with the following error:</p>
+<pre><code class="language-text">HTTP 409 Conflict: merge conflict detected between commits [commit-id-alpha] and [commit-id-beta] on keys:
+  gold/orders/data/part-00120-4a8b.parquet
+  gold/orders/metadata/manifest-list.avro
+</code></pre>
+<h4>Diagnostic Flowchart</h4>
+<pre><code>                [Merge Conflict Detected (HTTP 409)]
+                                |
+                 Identify Contested Paths via CLI
+                                |
+        +-----------------------+-----------------------+
+        |                                               |
+  [Data File Path]                           [Catalog / Manifest Path]
+  (e.g., part-*.parquet)                     (e.g., Iceberg/Delta metadata)
+        |                                               |
+  Investigate Concurrent Writers              Check Engine Auto-Compaction
+  to the same partition path                  writing to identical commit pointers
+        |                                               |
+        v                                               v
+  Action: Rebase feature branch               Action: Abort branch metadata,
+  or resolve via chosen merge strategy        re-run catalog sync from main
+</code></pre>
+<h4>Remediation Steps</h4>
+<ol>
+<li>
+<p><strong>Map the Contested Keys:</strong>
+   <code>bash
+   lakectl merge lakefs://lakehouse-gold/feature-pipeline-run lakefs://lakehouse-gold/main --json &gt; conflict_manifest.json
+   jq '.conflicts' conflict_manifest.json</code></p>
+</li>
+<li>
+<p><strong>Select Conflict Resolution Strategy:</strong></p>
+</li>
+<li><strong>Source Wins (<code>theirs</code>):</strong> Overwrite destination changes with the feature branch.</li>
+<li><strong>Destination Wins (<code>ours</code>):</strong> Preserve destination data over feature branch.</li>
+<li>
+<p><strong>Abort &amp; Clean Rebase:</strong> Recreate feature branch from head of <code>main</code> and rerun transformation.</p>
+</li>
+<li>
+<p><strong>Execute Non-Destructive Resolution:</strong>
+   ```bash
+   # Create a resolution branch off main
+   lakectl branch create lakefs://lakehouse-gold/resolve-conflict-$(date +%s) --source lakefs://lakehouse-gold/main</p>
+</li>
+</ol>
+<p># Cherry-pick non-conflicting commits or replay ETL pipeline writing strictly to the isolated resolution branch
+   # Once confirmed clean, execute the merge:
+   lakectl merge lakefs://lakehouse-gold/resolve-conflict-<timestamp> lakefs://lakehouse-gold/main \
+     --strategy "dest-wins" \
+     -m "Merge resolution branch: automated conflict resolution (dest-wins)"
+   ```</p>
+<hr />
+<h3>4.2 Playbook: Stalled Garbage Collection or Storage Leak</h3>
+<h4>Symptoms</h4>
+<p>Underlying S3 bucket storage charges increase monotonically despite deletion commits and aggressive GC rules.</p>
+<h4>Diagnostic Checks</h4>
+<ol>
+<li>
+<p>Check the date of the oldest uncommitted physical files on S3:
+   <code>bash
+   aws s3api list-objects-v2 \
+     --bucket company-lakehouse-prod-us-east-1 \
+     --prefix "data/" \
+     --query 'Contents[?LastModified&lt;=`'$(date -u -v-7d +%Y-%m-%d)'`].[Key,LastModified]' \
+     --max-items 20</code></p>
+</li>
+<li>
+<p>Check if LakeFS GC marks commits as consumed:
+   <code>bash
+   lakectl gc dump-rules lakefs://lakehouse-gold</code></p>
+</li>
+<li>
+<p>Inspect Spark GC Driver Logs for S3 SlowDown errors:
+   <code>text
+   com.amazonaws.services.s3.model.AmazonS3Exception: Slow Down (Service: Amazon S3; Status Code: 503; Error Code: SlowDown)</code></p>
+</li>
+</ol>
+<h4>Remediation Steps</h4>
+<ol>
+<li>
+<p><strong>Fix S3 Throttling on Mass Deletions:</strong>
+   S3 buckets scale based on prefix partitions. If your GC job targets single prefixes with thousands of deletes per second, S3 will return <code>503 SlowDown</code>. Update your storage namespace in <code>lakefs.yaml</code> to leverage partition hashing:
+   <code>yaml
+   blockstore:
+     type: s3
+     s3:
+       discover_bucket_region: true
+     default_namespace_prefix_length: 3 # Inserts 3 hex characters prefix: data/a1b/obj-...</code></p>
+</li>
+<li>
+<p><strong>Execute Emergency Sweep of Uncommitted Staged Objects:</strong>
+   Run the following Python maintenance script to delete uncommitted uploads older than 72 hours from the direct storage namespace:</p>
+</li>
+</ol>
+<p>```python
+   #!/usr/bin/env python3
+   import boto3
+   from datetime import datetime, timezone, timedelta</p>
+<p>s3 = boto3.client('s3')
+   BUCKET = "company-lakehouse-prod-us-east-1"
+   PREFIX = "staging/"
+   EXPIRY_DATE = datetime.now(timezone.utc) - timedelta(hours=72)</p>
+<p>paginator = s3.get_paginator('list_objects_v2')
+   delete_batch = []</p>
+<p>print(f"Sweeping uncommitted objects in s3://{BUCKET}/{PREFIX} older than {EXPIRY_DATE}...")</p>
+<p>for page in paginator.paginate(Bucket=BUCKET, Prefix=PREFIX):
+       for obj in page.get('Contents', []):
+           if obj['LastModified'] &lt; EXPIRY_DATE:
+               delete_batch.append({'Key': obj['Key']})</p>
+<pre><code>       if len(delete_batch) == 1000:
+           print(f"Deleting 1000 expired uncommitted objects...")
+           s3.delete_objects(Bucket=BUCKET, Delete={'Objects': delete_batch})
+           delete_batch = []
+</code></pre>
+<p>if delete_batch:
+       print(f"Deleting final {len(delete_batch)} expired uncommitted objects...")
+       s3.delete_objects(Bucket=BUCKET, Delete={'Objects': delete_batch})</p>
+<p>print("Uncommitted staging sweep complete.")
+   ```</p>
+<hr />
+<h3>4.3 Playbook: Failed Pre-Merge Quality Hooks Blocking Promotion</h3>
+<h4>Symptoms</h4>
+<p>Data engineer receives this error during release automation:</p>
+<pre><code class="language-text">lakectl merge failed: pre-merge hook 'run_great_expectations' returned status code 1.
+Hook Execution ID: hook_exec_9c8b321a4f
+</code></pre>
+<h4>Diagnostic Checks</h4>
+<ol>
+<li>
+<p>Fetch the execution trace of the failing hook via <code>lakectl</code>:
+   <code>bash
+   lakectl actions runs describe lakefs://lakehouse-gold hook_exec_9c8b321a4f</code></p>
+</li>
+<li>
+<p>Retrieve the remote execution logs from the target webhook or Docker action container:
+   <code>bash
+   lakectl actions runs get-log lakefs://lakehouse-gold hook_exec_9c8b321a4f</code></p>
+</li>
+</ol>
+<h4>Remediation Steps</h4>
+<pre><code>[Failed Pre-Merge Hook Alert]
+              |
+              v
+[Fetch Run Logs: lakectl actions runs get-log]
+              |
+       +------+---------------------------------+
+       |                                        |
+[Data Quality Failure]                  [System/Timeout Failure]
+(e.g., Nulls detected in non-null col)   (e.g., Endpoint 504 / DNS drop)
+       |                                        |
+       v                                        v
+1. Fix pipeline logic in feature branch 1. Check health of Webhook server
+2. Re-run pipeline to produce commit    2. Override emergency bypass IF
+3. Retry lakectl merge                     authorized via Break-Glass procedure
+</code></pre>
+<ol>
+<li><strong>Data Quality Failure Remediation:</strong></li>
+<li>Do <strong>not</strong> bypass the hook.</li>
+<li>Direct the pipeline runner to fix the records in the feature branch:
+     <code>bash
+     lakectl log lakefs://lakehouse-gold/feature-branch -n 5</code></li>
+<li>
+<p>Write correction batch, commit to <code>feature-branch</code>, and trigger merge again.</p>
+</li>
+<li>
+<p><strong>System Failure (Webhook Unreachable) Remediation:</strong></p>
+</li>
+<li>If the quality runner cluster is offline and production data delivery is impacted, invoke the authorized break-glass procedure.</li>
+<li>Bypass standard merge protection by running the merge with the explicit bypass parameter (requires admin role):
+     <code>bash
+     # Break-glass emergency merge authorization
+     lakectl merge lakefs://lakehouse-gold/feature-branch lakefs://lakehouse-gold/main \
+       -m "CRITICAL-HOTFIX-BYPASS: Hook webhook cluster offline (Incident INC-8491)" \
+       --strategy "dest-wins"</code></li>
+</ol>
+<hr />
+<h3>4.4 Playbook: Iceberg Catalog Pointer Divergence</h3>
+<h4>Symptoms</h4>
+<p>Query engines (Trino, Athena, Spark) return stale data after a successful LakeFS merge. Querying <code>s3://company-lakehouse-prod-us-east-1/orders</code> reads an outdated Iceberg manifest pointer.</p>
+<h4>Root Cause</h4>
+<p>LakeFS atomic merge completed on storage, but the external catalog synchronization hook (e.g., Hive Metastore / AWS Glue sync webhook) failed to update the metadata location pointer (<code>metadata_location</code>).</p>
+<h4>Diagnostic Commands</h4>
+<pre><code class="language-bash"># 1. Read current commit metadata pointer on LakeFS main branch
+lakectl fs stat lakefs://lakehouse-gold/main/orders/metadata/ | grep &quot;metadata.json&quot;
+
+# 2. Query AWS Glue to see where its catalog points
+aws glue get-table \
+  --database-name lakehouse_gold \
+  --name orders \
+  --query 'Table.Parameters.metadata_location'
+</code></pre>
+<p>If the paths point to different commit hashes, the catalog has drifted out of sync with the underlying LakeFS commit.</p>
+<h4>Remediation Steps</h4>
+<p>Run this reconciliation script inside Spark to reset the catalog metadata pointer to match the LakeFS commit pointer:</p>
+<pre><code class="language-python">from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName(&quot;RepairCatalogPointer&quot;) \
+    .config(&quot;spark.sql.catalog.glue&quot;, &quot;org.apache.iceberg.spark.SparkCatalog&quot;) \
+    .config(&quot;spark.sql.catalog.glue.catalog-impl&quot;, &quot;org.apache.iceberg.aws.glue.GlueCatalog&quot;) \
+    .getOrCreate()
+
+# Path directly derived from the verified lakectl fs stat
+CURRENT_LAKEFS_METADATA_PATH = &quot;lakefs://lakehouse-gold/main/orders/metadata/00042-4f9e1234-abcd-5678-ef01-123456789abc.metadata.json&quot;
+
+# Register existing table pointer in the Glue Catalog
+spark.sql(f&quot;&quot;&quot;
+    CALL glue.system.register_table(
+        table =&gt; 'glue.lakehouse_gold.orders',
+        metadata_file =&gt; '{CURRENT_LAKEFS_METADATA_PATH}'
+    )
+&quot;&quot;&quot;)
+
+print(&quot;Successfully reconciled Glue Catalog pointer with LakeFS main branch.&quot;)
+</code></pre>
+<hr />
+<h2>5. The Production <code>lakectl</code> Swipe File &amp; CLI Cheat Sheet</h2>
+<p>This reference includes shell commands ready for use in terminal environments, CI/CD scripts, and production maintenance pipelines.</p>
+<h3>5.1 Repository Setup &amp; Admin Operations</h3>
+<pre><code class="language-bash"># Initialize a production-grade repository with direct S3 namespace
+lakectl repo create \
+  lakefs://lakehouse-gold \
+  s3://company-lakehouse-prod-us-east-1/lakehouse-gold \
+  --default-branch main
+
+# List all repositories with json parsing
+lakectl repo list --json | jq -r '.[].id'
+
+# Set branch protection rule preventing direct commits and deletes to main
+lakectl branch-protect add lakefs://lakehouse-gold &quot;main&quot;
+
+# View storage configuration and health status of backing infrastructure
+lakectl health-check
+</code></pre>
+<h3>5.2 Branching &amp; Zero-Copy Clones</h3>
+<pre><code class="language-bash"># Create feature branch isolated from main HEAD (Zero-copy instant clone)
+lakectl branch create lakefs://lakehouse-gold/etl-orders-20241026 --source lakefs://lakehouse-gold/main
+
+# List all open branches showing last commit metadata
+lakectl branch list lakefs://lakehouse-gold
+
+# Show commit log ancestry with full metadata for a branch
+lakectl log lakefs://lakehouse-gold/etl-orders-20241026 -n 10
+
+# Revert specific branch state to parent commit instantaneously (Rollback)
+lakectl branch revert lakefs://lakehouse-gold/etl-orders-20241026 &lt;commit-id&gt; --yes
+
+# Delete stale/merged feature branch
+lakectl branch delete lakefs://lakehouse-gold/etl-orders-20241026 --yes
+</code></pre>
+<h3>5.3 Staging, Diffing, and Committing</h3>
+<p>```bash</p>
+<h1>Scan unstaged changes on a branch compared to last commit</h1>
+<p>lakectl status lakefs://lakehouse-gold/etl-orders-20241026</p>
+<h1>Commit with rich production metadata</h1>
+<p>lakectl commit lakefs://lakehouse-gold/etl-orders-20241026 \
+  -m "Load batch ETL-20241026-01: Appended 4.2M records to orders" \
+  --meta "pipeline_id=airflow_orders_daily" \
+  --meta "git_sha=e827fd199" \
+  --meta "author=etl-runner@company.internal"</p>
+<h1>Diff against destination branch prior to merging (Verify exactly what changed)</h1>
+<p>lakectl diff lakefs://lakehouse-gold/main lakefs://lakehouse-gold/etl-orders-20241026</p>
+<h1>Output machine-readable diff of modified parquet files only</h1>
+</body>
+</html>

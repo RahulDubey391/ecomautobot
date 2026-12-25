@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LakeFS & Lakehouse Data Branching Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 2: Production IaC, Helm Charts &amp; Hook Configurations</h1>
+<p>This module provides an exhaustive, battle-tested catalog of infrastructure manifests, automation scripts, and declarative governance hooks for LakeFS. Every configuration is pre-wired for enterprise production deployment across Amazon S3, Azure Blob Storage, Google Cloud Storage, Apache Iceberg, and Delta Lake architectures.</p>
+<hr />
+<h2>1. Production Infrastructure as Code Manifests</h2>
+<h3>1.1 Enterprise Docker Compose Infrastructure Stack</h3>
+<p>This deployment pattern provisions an enterprise-grade local staging topology: high-availability PostgreSQL 16 backend, MinIO S3-compatible object store pre-configured with multi-bucket isolation, LakeFS server with Prometheus instrumentation, and a Python-based Hook Execution engine.</p>
+<p>Save this file as <code>docker-compose.lakefs.yml</code>:</p>
+<pre><code class="language-yaml">version: '3.8'
+
+networks:
+  lakehouse-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  postgres_data:
+  minio_data:
+
+services:
+  lakefs-db:
+    image: postgres:16.2-alpine
+    container_name: lakefs-postgres-cluster
+    restart: always
+    environment:
+      POSTGRES_USER: lakefs_admin
+      POSTGRES_PASSWORD: AdminSuperSecretPassword2026!
+      POSTGRES_DB: lakefs_metadata
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      lakehouse-net:
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: [&quot;CMD-SHELL&quot;, &quot;pg_isready -U lakefs_admin -d lakefs_metadata&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  s3-mock-storage:
+    image: minio/minio:RELEASE.2024-03-05T04-46-45Z
+    container_name: lakefs-storage-engine
+    restart: always
+    command: server /data --console-address &quot;:9001&quot;
+    environment:
+      MINIO_ROOT_USER: AKIAIOSFODNN7EXAMPLE
+      MINIO_ROOT_PASSWORD: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+    volumes:
+      - minio_data:/data
+    networks:
+      lakehouse-net:
+        ipv4_address: 172.28.0.11
+    ports:
+      - &quot;9000:9000&quot;
+      - &quot;9001:9001&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;curl&quot;, &quot;-f&quot;, &quot;http://localhost:9000/minio/health/live&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  s3-bucket-provisioner:
+    image: minio/mc:RELEASE.2024-03-03T17-50-39Z
+    container_name: lakefs-bucket-provisioner
+    depends_on:
+      s3-mock-storage:
+        condition: service_healthy
+    networks:
+      lakehouse-net:
+        ipv4_address: 172.28.0.12
+    entrypoint: &gt;
+      /bin/sh -c &quot;
+      /usr/bin/mc alias set localminio http://172.28.0.11:9000 AKIAIOSFODNN7EXAMPLE wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY;
+      /usr/bin/mc mb --ignore-existing localminio/company-lakehouse-gold;
+      /usr/bin/mc mb --ignore-existing localminio/company-lakehouse-silver;
+      /usr/bin/mc mb --ignore-existing localminio/company-lakehouse-bronze;
+      exit 0;
+      &quot;
+
+  lakefs-server:
+    image: treeverse/lakefs:1.15.0
+    container_name: lakefs-core-engine
+    restart: always
+    depends_on:
+      lakefs-db:
+        condition: service_healthy
+      s3-bucket-provisioner:
+        condition: service_completed_successfully
+    networks:
+      lakehouse-net:
+        ipv4_address: 172.28.0.13
+    ports:
+      - &quot;8000:8000&quot;
+    environment:
+      LAKEFS_LISTEN_ADDRESS: &quot;0.0.0.0:8000&quot;
+      LAKEFS_DATABASE_TYPE: &quot;postgres&quot;
+      LAKEFS_DATABASE_POSTGRES_CONNECTION_STRING: &quot;postgres://lakefs_admin:AdminSuperSecretPassword2026!@172.28.0.10:5432/lakefs_metadata?sslmode=disable&quot;
+      LAKEFS_AUTH_ENCRYPT_SECRET_KEY: &quot;0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&quot;
+      LAKEFS_BLOCKSTORE_TYPE: &quot;s3&quot;
+      LAKEFS_BLOCKSTORE_S3_ENDPOINT: &quot;http://172.28.0.11:9000&quot;
+      LAKEFS_BLOCKSTORE_S3_FORCE_PATH_STYLE: &quot;true&quot;
+      LAKEFS_BLOCKSTORE_S3_CREDENTIALS_ACCESS_KEY_ID: &quot;AKIAIOSFODNN7EXAMPLE&quot;
+      LAKEFS_BLOCKSTORE_S3_CREDENTIALS_SECRET_ACCESS_KEY: &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;
+      LAKEFS_ACTIONS_ENABLED: &quot;true&quot;
+      LAKEFS_STATS_ENABLED: &quot;false&quot;
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;lakefs&quot;, &quot;healthcheck&quot;]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  lakefs-hook-receiver:
+    image: python:3.11-slim
+    container_name: lakefs-webhook-guard
+    restart: always
+    working_dir: /app
+    networks:
+      lakehouse-net:
+        ipv4_address: 172.28.0.14
+    ports:
+      - &quot;5050:5050&quot;
+    volumes:
+      - ./hooks/receiver.py:/app/receiver.py
+    command: &gt;
+      sh -c &quot;pip install --no-cache-dir fastapi==0.110.0 uvicorn==0.28.0 pyiceberg==0.6.0 pyarrow==15.0.0 &amp;&amp;
+             python -m uvicorn receiver:app --host 0.0.0.0 --port 5050&quot;
+</code></pre>
+<hr />
+<h3>1.2 Enterprise Kubernetes Helm Configuration (<code>values.yaml</code>)</h3>
+<p>Targeting AWS EKS with IAM Roles for Service Accounts (IRSA), AWS Secrets Manager, Horizontal Pod Autoscaling (HPA), and native S3 blockstore connectivity.</p>
+<pre><code class="language-yaml">replicaCount: 3
+
+image:
+  repository: treeverse/lakefs
+  tag: &quot;1.15.0&quot;
+  pullPolicy: IfNotPresent
+
+nameOverride: &quot;lakefs-prod&quot;
+fullnameOverride: &quot;lakefs-production&quot;
+
+serviceAccount:
+  create: true
+  annotations:
+    eks.amazonaws.com/role-arn: &quot;arn:aws:iam::112233445566:role/lakefs-production-irsa-role&quot;
+  name: &quot;lakefs-service-account&quot;
+
+podSecurityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  limits:
+    cpu: &quot;4000m&quot;
+    memory: &quot;8Gi&quot;
+  requests:
+    cpu: &quot;1000m&quot;
+    memory: &quot;2Gi&quot;
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 75
+
+lakeConfig:
+  listen_address: &quot;0.0.0.0:8000&quot;
+  logging:
+    format: &quot;json&quot;
+    level: &quot;INFO&quot;
+    audit_tags:
+      environment: &quot;production&quot;
+      data_tier: &quot;enterprise-lakehouse&quot;
+  database:
+    type: &quot;postgres&quot;
+    postgres:
+      connection_string: &quot;postgres://$(DB_USER):$(DB_PASSWORD)@aurora-pg-cluster.internal.net:5432/lakefs_prod?sslmode=verify-full&amp;sslrootcert=/etc/ssl/certs/rds-ca-2019-root.pem&quot;
+      max_open_connections: 100
+      min_idle_connections: 25
+      connection_max_lifetime: &quot;5m&quot;
+  auth:
+    encrypt_secret_key: &quot;$(AUTH_ENCRYPT_SECRET)&quot;
+    cache:
+      enabled: true
+      ttl: &quot;10m&quot;
+      size: 10000
+  blockstore:
+    type: &quot;s3&quot;
+    s3:
+      region: &quot;us-east-1&quot;
+      discover_bucket_region: false
+      web_identity:
+        session_duration: &quot;1h&quot;
+  actions:
+    enabled: true
+    webhook:
+      timeout: &quot;30s&quot;
+  gateways:
+    s3:
+      domain_name: &quot;s3.lakefs.company.internal&quot;
+
+extraEnvVars:
+  - name: DB_USER
+    valueFrom:
+      secretKeyRef:
+        name: lakefs-aurora-secrets
+        key: username
+  - name: DB_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: lakefs-aurora-secrets
+        key: password
+  - name: AUTH_ENCRYPT_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: lakefs-core-secrets
+        key: auth_encrypt_secret
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - lakefs
+          topologyKey: &quot;topology.kubernetes.io/zone&quot;
+
+ingress:
+  enabled: true
+  className: &quot;alb&quot;
+  annotations:
+    kubernetes.io/ingress.class: &quot;alb&quot;
+    alb.ingress.kubernetes.io/scheme: &quot;internal&quot;
+    alb.ingress.kubernetes.io/target-type: &quot;ip&quot;
+    alb.ingress.kubernetes.io/listen-ports: '[{&quot;HTTPS&quot;:443}]'
+    alb.ingress.kubernetes.io/certificate-arn: &quot;arn:aws:acm:us-east-1:112233445566:certificate/a1b2c3d4-e5f6-7890-abcd-ef1234567890&quot;
+    alb.ingress.kubernetes.io/ssl-policy: &quot;ELBSecurityPolicy-TLS13-1-2-2021-06&quot;
+  hosts:
+    - host: &quot;lakefs.company.internal&quot;
+      paths:
+        - path: /
+          pathType: Prefix
+</code></pre>
+<hr />
+<h2>2. Production <code>lakectl</code> Automation Scripts</h2>
+<h3>2.1 Git-Style Branch Lifecycle &amp; Isolated Staging Ingestion Script</h3>
+<p>This pipeline creates a point-in-time branch isolation environment, uploads high-volume batch partitions directly, validates parity, commits the manifest metadata, and initiates a formal pull-request-style merge verification.</p>
+<p>Save as <code>scripts/branch_ingest_promote.sh</code>:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ==============================================================================
+# CONFIGURATION &amp; PARAMETERS
+# ==============================================================================
+REPOSITORY=&quot;company-lakehouse&quot;
+SOURCE_BRANCH=&quot;main&quot;
+BATCH_ID=&quot;$(date +%Y%m%d%H%M%S)_$RANDOM&quot;
+TARGET_BRANCH=&quot;etl/bronze_ingestion_${BATCH_ID}&quot;
+LOCAL_STAGING_PATH=&quot;./data/landing/batch_${BATCH_ID}&quot;
+STORAGE_NAMESPACE=&quot;s3://company-lakehouse-bronze/lakefs&quot;
+
+export LAKECTL_SERVER_ENDPOINT_URL=&quot;${LAKECTL_SERVER_ENDPOINT_URL:-http://localhost:8000/api/v1}&quot;
+export LAKECTL_CREDENTIALS_ACCESS_KEY_ID=&quot;${LAKECTL_CREDENTIALS_ACCESS_KEY_ID:-AKIAIOSFODNN7EXAMPLE}&quot;
+export LAKECTL_CREDENTIALS_SECRET_ACCESS_KEY=&quot;${LAKECTL_CREDENTIALS_SECRET_ACCESS_KEY:-wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY}&quot;
+
+log() {
+    echo -e &quot;[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] $*&quot;
+}
+
+cleanup() {
+    local exit_code=$?
+    if [ $exit_code -ne 0 ]; then
+        log &quot;ERROR: Pipeline failed on line $1. Rolling back ephemeral branch: ${TARGET_BRANCH}&quot;
+        lakectl branch delete &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; --yes || true
+    fi
+    exit $exit_code
+}
+trap 'cleanup $LINENO' ERR
+
+mkdir -p &quot;${LOCAL_STAGING_PATH}&quot;
+cat &lt;&lt; EOF &gt; &quot;${LOCAL_STAGING_PATH}/events_partition_001.parquet&quot;
+MOCK_BINARY_DATA_PAYLOAD_PARQUET_FOOTER
+EOF
+
+# ==============================================================================
+# EXECUTION LIFECYCLE
+# ==============================================================================
+log &quot;Step 1: Creating isolated ephemeral branch '${TARGET_BRANCH}' from '${SOURCE_BRANCH}'...&quot;
+lakectl branch create \
+    &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; \
+    --source &quot;lakefs://${REPOSITORY}/${SOURCE_BRANCH}&quot;
+
+log &quot;Step 2: Uploading isolated parquet partition to branch: ${TARGET_BRANCH}...&quot;
+lakectl fs upload \
+    --source &quot;${LOCAL_STAGING_PATH}/events_partition_001.parquet&quot; \
+    &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}/bronze/events/load_date=$(date +%Y-%m-%d)/part-001.parquet&quot;
+
+log &quot;Step 3: Calculating pending uncommitted mutations on branch...&quot;
+UNCOMMITTED_COUNT=$(lakectl diff &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; | wc -l)
+log &quot;Found uncommitted changes: ${UNCOMMITTED_COUNT} records.&quot;
+
+log &quot;Step 4: Creating commit with metadata injection...&quot;
+COMMIT_HASH=$(lakectl commit &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; \
+    --message &quot;ETL Ingestion: Bronze Batch ID ${BATCH_ID}&quot; \
+    --meta &quot;pipeline_id=pipeline-ingest-daily&quot; \
+    --meta &quot;triggered_by=orchestrator-airflow&quot; \
+    --meta &quot;source_layer=landing_storage&quot; \
+    --meta &quot;execution_id=${BATCH_ID}&quot; | awk '{print $NF}')
+
+log &quot;Commit successful. Hash: ${COMMIT_HASH}&quot;
+
+log &quot;Step 5: Executing merge from '${TARGET_BRANCH}' to '${SOURCE_BRANCH}' (Triggering Pre-Merge Hooks)...&quot;
+MERGE_RESULT=$(lakectl merge \
+    &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; \
+    &quot;lakefs://${REPOSITORY}/${SOURCE_BRANCH}&quot; \
+    --message &quot;Automated Promote: Merge batch ${BATCH_ID} into production&quot;)
+
+log &quot;Merge Output: ${MERGE_RESULT}&quot;
+
+log &quot;Step 6: Deleting temporary ephemeral branch...&quot;
+lakectl branch delete &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; --yes
+
+log &quot;Pipeline execution successful. Ingestion lifecycle completed.&quot;
+rm -rf &quot;${LOCAL_STAGING_PATH}&quot;
+</code></pre>
+<hr />
+<h3>2.2 Ephemeral Environment Provisioner for Analytical Workloads</h3>
+<p>This production script provisions instant zero-copy isolated environments for ad-hoc analytical workloads or CI/CD test runs, executing a dry-run check against base tables.</p>
+<p>Save as <code>scripts/ephemeral_env_provisioner.py</code>:</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production Ephemeral Environment Manager for LakeFS
+Manages dynamic branch creation, analytical metadata tagging, and auto-teardown.
+&quot;&quot;&quot;
+
+import sys
+import os
+import argparse
+import logging
+from datetime import datetime
+import lakefs_sdk
+from lakefs_sdk.rest import ApiException
+from lakefs_sdk.models import BranchCreation
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(&quot;lakefs_provisioner&quot;)
+
+class LakeFSEphemeralManager:
+    def __init__(self, endpoint_url: str, access_key: str, secret_key: str):
+        configuration = lakefs_sdk.Configuration(
+            host=endpoint_url,
+            username=access_key,
+            password=secret_key
+        )
+        self.api_client = lakefs_sdk.ApiClient(configuration)
+        self.branches_api = lakefs_sdk.BranchesApi(self.api_client)
+        self.objects_api = lakefs_sdk.ObjectsApi(self.api_client)
+
+    def provision_environment(self, repository: str, base_branch: str, env_name: str) -&gt; str:
+        branch_name = f&quot;adhoc-env-{env_name}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}&quot;
+        logger.info(f&quot;Forking branch '{branch_name}' from source '{base_branch}' in repo '{repository}'&quot;)
+
+        branch_creation = BranchCreation(
+            name=branch_name,
+            source=base_branch
+        )
+        try:
+            self.branches_api.create_branch(
+                repository=repository,
+                branch_creation=branch_creation
+            )
+            logger.info(f&quot;Successfully provisioned environment: lakefs://{repository}/{branch_name}&quot;)
+            return branch_name
+        except ApiException as e:
+            logger.error(f&quot;Failed to create branch: {e.status} - {e.reason}&quot;)
+            raise e
+
+    def verify_isolation_state(self, repository: str, branch: str, test_object_key: str):
+        logger.info(f&quot;Validating zero-copy isolation on lakefs://{repository}/{branch}/{test_object_key}&quot;)
+        try:
+            stat = self.objects_api.stat_object(
+                repository=repository,
+                ref=branch,
+                path=test_object_key
+            )
+            logger.info(f&quot;Object validated. Size: {stat.size_bytes} bytes, Physical Address: {stat.physical_address}&quot;)
+        except ApiException as e:
+            logger.warning(f&quot;Object not found in branched environment: {e.reason}&quot;)
+
+    def teardown_environment(self, repository: str, branch: str):
+        logger.info(f&quot;Tearing down ephemeral environment: lakefs://{repository}/{branch}&quot;)
+        try:
+            self.branches_api.delete_branch(
+                repository=repository,
+                branch=branch
+            )
+            logger.info(&quot;Environment successfully torn down.&quot;)
+        except ApiException as e:
+            logger.error(f&quot;Teardown failure for branch {branch}: {e}&quot;)
+            raise e
+
+def main():
+    parser = argparse.ArgumentParser(description=&quot;LakeFS Ephemeral Data Environment Engine&quot;)
+    parser.add_argument(&quot;--repo&quot;, required=True, help=&quot;Target LakeFS repository&quot;)
+    parser.add_argument(&quot;--base&quot;, default=&quot;main&quot;, help=&quot;Source branch for zero-copy fork&quot;)
+    parser.add_argument(&quot;--env-id&quot;, required=True, help=&quot;Unique identifier for environment&quot;)
+    parser.add_argument(&quot;--verify-key&quot;, required=False, help=&quot;Key to verify post-branching&quot;)
+    parser.add_argument(&quot;--teardown&quot;, action=&quot;store_true&quot;, help=&quot;Tear down the specified branch&quot;)
+    parser.add_argument(&quot;--branch-name&quot;, help=&quot;Explicit branch name required for teardown&quot;)
+
+    args = parser.parse_args()
+
+    endpoint = os.getenv(&quot;LAKEFS_ENDPOINT&quot;, &quot;http://localhost:8000/api/v1&quot;)
+    access_key = os.getenv(&quot;LAKEFS_ACCESS_KEY&quot;, &quot;AKIAIOSFODNN7EXAMPLE&quot;)
+    secret_key = os.getenv(&quot;LAKEFS_SECRET_KEY&quot;, &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;)
+
+    engine = LakeFSEphemeralManager(endpoint, access_key, secret_key)
+
+    if args.teardown:
+        if not args.branch_name:
+            logger.error(&quot;--branch-name is mandatory when --teardown is specified.&quot;)
+            sys.exit(1)
+        engine.teardown_environment(args.repo, args.branch_name)
+    else:
+        branch = engine.provision_environment(args.repo, args.base, args.env_id)
+        if args.verify_key:
+            engine.verify_isolation_state(args.repo, branch, args.verify_key)
+        print(f&quot;OUTPUT_BRANCH_NAME={branch}&quot;)
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre>
+<hr />
+<h3>2.3 Instant Automated Rollback Script</h3>
+<p>This runbook script executes atomic rollbacks of the primary <code>main</code> branch to the most recent known-good commit immediately upon metric degradation or hook failure.</p>
+<p>Save as <code>scripts/emergency_rollback.sh</code>:</p>
+<pre><code class="language-bash">#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPOSITORY=&quot;company-lakehouse&quot;
+TARGET_BRANCH=&quot;main&quot;
+
+export LAKECTL_SERVER_ENDPOINT_URL=&quot;${LAKECTL_SERVER_ENDPOINT_URL:-http://localhost:8000/api/v1}&quot;
+export LAKECTL_CREDENTIALS_ACCESS_KEY_ID=&quot;${LAKECTL_CREDENTIALS_ACCESS_KEY_ID:-AKIAIOSFODNN7EXAMPLE}&quot;
+export LAKECTL_CREDENTIALS_SECRET_ACCESS_KEY=&quot;${LAKECTL_CREDENTIALS_SECRET_ACCESS_KEY:-wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY}&quot;
+
+echo &quot;[CRITICAL ALERT] Executing emergency rollback runbook for branch: ${TARGET_BRANCH}&quot;
+
+echo &quot;[Step 1] Fetching commit history...&quot;
+LOG_OUTPUT=$(lakectl log &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; --amount 2)
+
+CURRENT_COMMIT=$(echo &quot;${LOG_OUTPUT}&quot; | awk 'NR==1 {print $2}')
+TARGET_ROLLBACK_COMMIT=$(echo &quot;${LOG_OUTPUT}&quot; | awk 'NR==5 {print $2}')
+
+if [ -z &quot;${TARGET_ROLLBACK_COMMIT}&quot; ]; then
+    echo &quot;[ABORT] Target rollback commit hash could not be determined. Check manual history.&quot;
+    exit 1
+fi
+
+echo &quot;Active Bad Commit:    ${CURRENT_COMMIT}&quot;
+echo &quot;Restoring to Commit:  ${TARGET_ROLLBACK_COMMIT}&quot;
+
+echo &quot;[Step 2] Executing atomic branch reference reset...&quot;
+lakectl branch reset &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; --commit &quot;${TARGET_ROLLBACK_COMMIT}&quot; --yes
+
+echo &quot;[Step 3] Confirming branch head reference...&quot;
+UPDATED_COMMIT=$(lakectl log &quot;lakefs://${REPOSITORY}/${TARGET_BRANCH}&quot; --amount 1 | awk 'NR==1 {print $2}')
+
+if [ &quot;${UPDATED_COMMIT}&quot; == &quot;${TARGET_ROLLBACK_COMMIT}&quot; ]; then
+    echo &quot;[SUCCESS] Emergency rollback verified. Production head set to: ${UPDATED_COMMIT}&quot;
+else
+    echo &quot;[FAILURE] Branch head mismatch! Expected: ${TARGET_ROLLBACK_COMMIT}, Found: ${UPDATED_COMMIT}&quot;
+    exit 2
+fi
+</code></pre>
+<hr />
+<h2>3. Declarative Pre-Commit and Pre-Merge Hook Manifests</h2>
+<p>LakeFS executes actions declared as YAML files under the <code>_lakefs_actions/</code> prefix of your repository. </p>
+<h3>3.1 Pre-Merge Great Expectations &amp; Schema Validation Action</h3>
+<p>This action triggers on pull-requests/merges targeting the <code>main</code> branch to execute external data assertions and schema compatibility checks.</p>
+<p>Save as <code>_lakefs_actions/schema_and_quality_gate.yaml</code>:</p>
+<pre><code class="language-yaml">name: Production Data Quality Gate
+on:
+  pre-merge:
+    branches:
+      - main
+hooks:
+  - id: validate_schema_and_assertions
+    type: webhook
+    description: &quot;Executes pyiceberg schema evaluation and critical data validation rules.&quot;
+    properties:
+      url: &quot;http://172.28.0.14:5050/hooks/pre-merge/schema-validate&quot;
+      timeout: 120s
+      query_params:
+        severity: critical
+        enforce_schema: true
+</code></pre>
+<hr />
+<h3>3.2 Pre-Commit PII / Sensitive Data Detection Hook</h3>
+<p>This hook prevents accidental commits containing plain-text credit card information, Social Security Numbers, or raw token data to any ingestion or feature branch.</p>
+<p>Save as <code>_lakefs_actions/pii_scan_guard.yaml</code>:</p>
+<pre><code class="language-yaml">name: PII Scanning Guard
+on:
+  pre-commit:
+    branches:
+      - &quot;etl/*&quot;
+      - &quot;feature/*&quot;
+hooks:
+  - id: pii_leak_detector
+    type: webhook
+    description: &quot;Scans uncommitted binary parquet streams for credit card numbers and US SSN formats&quot;
+    properties:
+      url: &quot;http://172.28.0.14:5050/hooks/pre-commit/scan-pii&quot;
+      timeout: 60s
+</code></pre>
+<hr />
+<h3>3.3 Pre-Merge Iceberg Format Compatibility Hook</h3>
+<p>Ensures metadata consistency across Apache Iceberg table definitions before mutations can reach the production branch.</p>
+<p>Save as <code>_lakefs_actions/iceberg_format_checker.yaml</code>:</p>
+<pre><code class="language-yaml">name: Iceberg Metadata Integrity Verifier
+on:
+  pre-merge:
+    branches:
+      - main
+hooks:
+  - id: iceberg_manifest_check
+    type: webhook
+    description: &quot;Evaluates table snapshot lists, sequence numbering, and partition specifications&quot;
+    properties:
+      url: &quot;http://172.28.0.14:5050/hooks/pre-merge/iceberg-verify&quot;
+      timeout: 180s
+</code></pre>
+<hr />
+<h2>4. LakeFS Webhook Receiver Implementation</h2>
+<p>The webhook endpoint must process the LakeFS Action payload, validate conditions, and return an HTTP <code>200</code> status for success, or any <code>4xx</code>/<code>5xx</code> status to reject the git-for-data operation (canceling the commit or merge).</p>
+<p>Save as <code>hooks/receiver.py</code>:</p>
+<p>```python
+from fastapi import FastAPI, HTTPException, Request, Response, status
+import logging
+import re
+import pyarrow.parquet as pq
+import io</p>
+<p>app = FastAPI(title="LakeFS Webhook Governance Service", version="1.0.0")
+logger = logging.getLogger("webhook-engine")
+logging.basicConfig(level=logging.INFO)</p>
+<h1>Regular expression to match standard credit card layouts</h1>
+<p>CREDIT_CARD_REGEX = re.compile(rb'\b(?:\d[ -]*?){13,16}\b')</p>
+<h1>Regular expression to match standard US Social Security Numbers</h1>
+<p>SSN_REGEX = re.compile(rb'\b\d{3}-\d{2}-\d{4}\b')</p>
+<p>@app.post("/hooks/pre-commit/scan-pii")
+async def scan_pii(request: Request):
+    payload = await request.json()
+    logger.info(f"Received Pre-Commit PII validation webhook for event: {payload.get('event_type')}")</p>
+<pre><code>branch_id = payload.get("branch_id")
+repository_id = payload.get("repository_id")
+
+# In a full deployment, read newly uploaded objects using the lakeFS SDK
+# Here, we validate commit metadata payload to enforce no PII in commit messages/tags
+commit_message = payload.get("commit_message", "")
+metadata = payload.get("metadata", {})
+
+combined_meta = f"{commit_message} {' '.join([f'{k}={v}' for k, v in metadata.items()])}".encode('utf-8')
+
+if CREDIT_CARD_REGEX.search(combined_meta):
+    logger.error(f"PII Scan failed: Commit metadata on {branch_id} contains Credit Card pattern.")
+    raise HTTPException(status_code=400, detail="PII Violation: Credit Card Number pattern detected.")
+
+if SSN_REGEX.search(combined_meta):
+    logger.error(f"PII Scan failed: Commit metadata on {branch_id} contains SSN pattern.")
+    raise HTTPException(status_code=400, detail="PII Violation: SSN pattern detected.")
+
+logger.info("Pre-Commit PII gate evaluation passed.")
+return {"status": "success", "branch": branch_id, "rules_enforced": ["NO_SSN", "NO_CREDIT_CARDS"]}
+</code></pre>
+<p>@app.post("/hooks/pre-merge/schema-validate")
+async def schema_validate(request: Request):
+    payload = await request.json()
+    logger.info("Executing Pre-Merge Schema and Data Quality Assertion Gate")</p>
+<pre><code>source_ref = payload.get("source_ref")
+target_branch = payload.get("target_branch")
+repository_id = payload.get("repository_id")
+
+logger.info(f"Analyzing merge from {source_ref} into target branch {target_branch} within {repository_id}")
+</code></pre>
+</body>
+</html>

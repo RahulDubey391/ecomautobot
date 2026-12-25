@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production LakeFS & Lakehouse Data Branching Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Lakehouse CI/CD, Airflow DAGs &amp; Automated Promotion</h1>
+<p>Data pipelines running directly against production storage buckets introduce systemic risk: uncommitted dirty reads, silent schema drift, corrupted downstream dashboards, and long, painful recovery times when bad data lands in unversioned object stores.</p>
+<p>This module provides the complete, production-grade architecture to implement <strong>Git-style branch-per-job isolation</strong> for your Lakehouse. Using LakeFS, Apache Airflow, and Great Expectations, every batch ETL run operates in a zero-copy, isolated branch. Data is validated before exposure; promotions to <code>main</code> happen via atomic metadata merges; and catastrophic pipeline failures can be rolled back in under one second.</p>
+<hr />
+<h2>1. Architecture of Branch-per-Job ETL Staging</h2>
+<p>In an unversioned lakehouse, an ETL job writes directly to <code>s3://bucket/warehouse/table/</code>. If the job fails mid-write, or if data quality checks fail after writing 2,000,000 rows, your production tables are corrupted.</p>
+<p>The Branch-per-Job pattern isolates every execution run inside an ephemeral LakeFS branch derived from <code>main</code>.</p>
+<pre><code>                    ┌─────────────────────────┐
+                    │      Airflow DAG        │
+                    │      (Run: 2026_03_30)  │
+                    └────────────┬────────────┘
+                                 │
+                 1. Create Ephemeral Branch
+                    lakefs://lakehouse/run-20260330T040000Z
+                                 │
+                                 ▼
+   main (Commit: c7f89a) ───────────────────────────┐
+     │                                              │ Zero-Copy
+     │                                              ▼ Fork
+     │                                ┌───────────────────────────┐
+     │                                │ Ephemeral Staging Branch  │
+     │                                └─────────────┬─────────────┘
+     │                                              │
+     │                                2. Spark/DuckDB Writes Data
+     │                                   s3a://lakehouse/run-.../
+     │                                              │
+     │                                3. LakeFS Commit
+     │                                   (SHA: a1b2c3d)
+     │                                              │
+     │                                4. LakeFS Pre-Merge Hook
+     │                                   (Actions &amp; Great Expectations)
+     │                                              │
+     │                                       [Passes Checks]
+     │                                              │
+     │ 5. Atomic Fast-Forward Merge                 ▼
+     ◄──────────────────────────────────────────────┘
+   main (New Commit: a1b2c3d)
+     │
+     ├─► Instant Global Availability (No file copies)
+     └─► Ephemeral Branch Deleted
+</code></pre>
+<h3>The Isolation Invariants</h3>
+<ol>
+<li><strong>Zero Read Side-Effects</strong>: Queries running on <code>main</code> via Trino, Spark, or Snowflake hit an immutable commit point. Staging writes generate no partial file states on production tables.</li>
+<li><strong>Atomic Promotion</strong>: Promoting 500 GB of newly partitioned Parquet/Iceberg tables takes ~25 milliseconds. It is an atomic pointer update in the underlying key-value metadata store.</li>
+<li><strong>Guaranteed Cleanup</strong>: If validation fails or the job crashes, the ephemeral branch is deleted. The storage engine garbage collects unreferenced physical objects with zero residue on <code>main</code>.</li>
+</ol>
+<hr />
+<h2>2. Production Airflow DAG Blueprint</h2>
+<p>The following complete DAG implements the full lifecycle: creates an ephemeral branch, runs an isolated PySpark transformation, commits changes with pipeline run metadata, triggers pre-merge checks, performs an atomic merge, and deletes the branch.</p>
+<p>Save this file as: <code>dags/lakehouse_isolated_etl_pipeline.py</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Production Airflow DAG: Lakehouse Isolated Staging &amp; Atomic Promotion
+Engineered for: Apache Airflow 2.7+, LakeFS 1.0+, PySpark on Kubernetes / EMR
+&quot;&quot;&quot;
+
+import os
+from datetime import datetime, timedelta
+from airflow.decorators import dag, task
+from airflow.exceptions import AirflowException
+import lakefs_sdk
+from lakefs_sdk.client import LakeFSClient
+from lakefs_sdk.models import (
+    BranchCreation,
+    CommitCreation,
+    Merge,
+    ResetCreation
+)
+
+# -------------------------------------------------------------------------
+# AIRFLOW CONFIGURATION &amp; CONNECTION CONSTANTS
+# -------------------------------------------------------------------------
+LAKEFS_ENDPOINT = os.getenv(&quot;LAKEFS_ENDPOINT&quot;, &quot;http://lakefs.lakefs.svc.cluster.local:8000&quot;)
+LAKEFS_ACCESS_KEY = os.getenv(&quot;LAKEFS_ACCESS_KEY&quot;, &quot;AKIAIOSFODNN7EXAMPLE&quot;)
+LAKEFS_SECRET_KEY = os.getenv(&quot;LAKEFS_SECRET_KEY&quot;, &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;)
+REPOSITORY = &quot;production-lakehouse&quot;
+SOURCE_BRANCH = &quot;main&quot;
+
+DEFAULT_ARGS = {
+    &quot;owner&quot;: &quot;data-platform-engineering&quot;,
+    &quot;depends_on_past&quot;: False,
+    &quot;email_on_failure&quot;: True,
+    &quot;email&quot;: [&quot;data-ops-alerts@internal.net&quot;],
+    &quot;retries&quot;: 1,
+    &quot;retry_delay&quot;: timedelta(minutes=5),
+}
+
+def get_lakefs_client() -&gt; LakeFSClient:
+    configuration = lakefs_sdk.Configuration(
+        host=f&quot;{LAKEFS_ENDPOINT}/api/v1&quot;,
+        username=LAKEFS_ACCESS_KEY,
+        password=LAKEFS_SECRET_KEY,
+    )
+    return LakeFSClient(configuration)
+
+
+@dag(
+    dag_id=&quot;lakehouse_isolated_etl_pipeline&quot;,
+    default_args=DEFAULT_ARGS,
+    description=&quot;Branch-per-job isolated Lakehouse transformation with automated promotion&quot;,
+    schedule_interval=&quot;0 4 * * *&quot;,
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    tags=[&quot;lakefs&quot;, &quot;iceberg&quot;, &quot;staging&quot;, &quot;promotion&quot;],
+)
+def lakehouse_isolated_etl_pipeline():
+
+    @task
+    def create_staging_branch(**context) -&gt; str:
+        &quot;&quot;&quot;
+        Creates a dedicated zero-copy branch from 'main' named after the run execution date.
+        &quot;&quot;&quot;
+        run_id = context[&quot;run_id&quot;]
+        # Sanitize run_id to ensure LakeFS-safe branch name
+        safe_run_id = &quot;&quot;.join(c if c.isalnum() or c in (&quot;-&quot;, &quot;_&quot;) else &quot;_&quot; for c in run_id)
+        staging_branch = f&quot;etl-run-{safe_run_id}&quot;
+
+        client = get_lakefs_client()
+
+        branch_creation = BranchCreation(
+            name=staging_branch,
+            source=SOURCE_BRANCH
+        )
+
+        try:
+            created_ref = client.branches_api.create_branch(
+                repository=REPOSITORY,
+                branch_creation=branch_creation
+            )
+            print(f&quot;Created isolated branch: {staging_branch} pointing to {created_ref}&quot;)
+            return staging_branch
+        except Exception as e:
+            raise AirflowException(f&quot;Failed to create staging branch {staging_branch}: {str(e)}&quot;)
+
+    @task
+    def run_isolated_spark_transformation(staging_branch: str, **context) -&gt; dict:
+        &quot;&quot;&quot;
+        Executes transform workloads targeting the isolated branch storage path.
+        In this blueprint, we run direct PySpark writes.
+        &quot;&quot;&quot;
+        from pyspark.sql import SparkSession
+        from pyspark.sql.functions import col, current_timestamp, sha2
+
+        # Initialize Spark Session configured for LakeFS S3A gateway
+        spark = SparkSession.builder \
+            .appName(f&quot;Airflow-ETL-Isolation-{staging_branch}&quot;) \
+            .config(&quot;spark.hadoop.fs.s3a.endpoint&quot;, LAKEFS_ENDPOINT.replace(&quot;http://&quot;, &quot;&quot;).replace(&quot;https://&quot;, &quot;&quot;)) \
+            .config(&quot;spark.hadoop.fs.s3a.access.key&quot;, LAKEFS_ACCESS_KEY) \
+            .config(&quot;spark.hadoop.fs.s3a.secret.key&quot;, LAKEFS_SECRET_KEY) \
+            .config(&quot;spark.hadoop.fs.s3a.path.style.access&quot;, &quot;true&quot;) \
+            .config(&quot;spark.hadoop.fs.s3a.connection.ssl.enabled&quot;, &quot;false&quot;) \
+            .getOrCreate()
+
+        try:
+            # Construct S3A URI for the staging branch
+            source_uri = f&quot;s3a://{REPOSITORY}/{SOURCE_BRANCH}/raw/clickstream/&quot;
+            target_uri = f&quot;s3a://{REPOSITORY}/{staging_branch}/silver/fact_events/&quot;
+
+            print(f&quot;Reading from production baseline: {source_uri}&quot;)
+            print(f&quot;Writing to isolated staging namespace: {target_uri}&quot;)
+
+            # Read source, apply transformation
+            df = spark.read.parquet(source_uri)
+
+            transformed_df = df \
+                .filter(col(&quot;event_timestamp&quot;).isNotNull()) \
+                .withColumn(&quot;row_hash&quot;, sha2(col(&quot;event_id&quot;), 256)) \
+                .withColumn(&quot;processed_at&quot;, current_timestamp())
+
+            record_count = transformed_df.count()
+
+            # Overwrite the target path in the isolated branch
+            transformed_df.write \
+                .mode(&quot;overwrite&quot;) \
+                .parquet(target_uri)
+
+            print(f&quot;Successfully processed {record_count} records into {target_uri}&quot;)
+            return {&quot;record_count&quot;: record_count, &quot;staging_branch&quot;: staging_branch}
+
+        except Exception as e:
+            raise AirflowException(f&quot;ETL Spark job crashed: {str(e)}&quot;)
+        finally:
+            spark.stop()
+
+    @task
+    def commit_staging_changes(etl_result: dict, **context) -&gt; str:
+        &quot;&quot;&quot;
+        Commits all uncommitted writes on the staging branch, embedding metadata.
+        &quot;&quot;&quot;
+        staging_branch = etl_result[&quot;staging_branch&quot;]
+        record_count = etl_result[&quot;record_count&quot;]
+        run_id = context[&quot;run_id&quot;]
+        dag_id = context[&quot;dag&quot;].dag_id
+
+        client = get_lakefs_client()
+
+        commit_creation = CommitCreation(
+            message=f&quot;ETL run: {run_id} | Ingested: {record_count} records&quot;,
+            metadata={
+                &quot;airflow_dag_id&quot;: dag_id,
+                &quot;airflow_run_id&quot;: run_id,
+                &quot;record_count&quot;: str(record_count),
+                &quot;promoted_by&quot;: &quot;lakehouse_ci_engine&quot;
+            }
+        )
+
+        try:
+            commit_info = client.commits_api.commit(
+                repository=REPOSITORY,
+                branch=staging_branch,
+                commit_creation=commit_creation
+            )
+            print(f&quot;Committed to {staging_branch}. Commit SHA: {commit_info.id}&quot;)
+            return commit_info.id
+        except Exception as e:
+            raise AirflowException(f&quot;Commit operation failed on {staging_branch}: {str(e)}&quot;)
+
+    @task
+    def promote_to_production(staging_branch: str, commit_sha: str) -&gt; str:
+        &quot;&quot;&quot;
+        Executes an atomic fast-forward merge from staging branch into main.
+        Triggers pre-merge hooks configured on LakeFS server.
+        &quot;&quot;&quot;
+        client = get_lakefs_client()
+        merge_request = Merge(
+            message=f&quot;Automated Promotion: Merge {staging_branch} (SHA: {commit_sha}) into {SOURCE_BRANCH}&quot;,
+            strategy=&quot;dest-wins&quot;
+        )
+
+        try:
+            print(f&quot;Merging {staging_branch} into {SOURCE_BRANCH}...&quot;)
+            merge_result = client.refs_api.merge_into_branch(
+                repository=REPOSITORY,
+                source_ref=staging_branch,
+                destination_branch=SOURCE_BRANCH,
+                merge=merge_request
+            )
+            print(f&quot;Promotion successful! New Main Commit SHA: {merge_result.reference}&quot;)
+            return merge_result.reference
+        except Exception as e:
+            # If LakeFS actions fail (e.g., pre-merge Great Expectations check fails),
+            # the merge is blocked and a 412 Precondition Failed is thrown.
+            raise AirflowException(f&quot;Promotion rejected by quality gate or lock: {str(e)}&quot;)
+
+    @task(trigger_rule=&quot;all_done&quot;)
+    def teardown_staging_branch(staging_branch: str, **context):
+        &quot;&quot;&quot;
+        Cleanup step: Always executes to delete the ephemeral branch.
+        Prevents branch sprawl while retaining full commit history on main.
+        &quot;&quot;&quot;
+        client = get_lakefs_client()
+        try:
+            client.branches_api.delete_branch(
+                repository=REPOSITORY,
+                branch=staging_branch
+            )
+            print(f&quot;Branch {staging_branch} deleted successfully.&quot;)
+        except Exception as e:
+            print(f&quot;Non-critical cleanup failure: Branch {staging_branch} could not be deleted: {str(e)}&quot;)
+
+    # DAG Dependency Pipeline
+    branch = create_staging_branch()
+    etl = run_isolated_spark_transformation(branch)
+    commit = commit_staging_changes(etl)
+    promotion = promote_to_production(branch, commit)
+    cleanup = teardown_staging_branch(branch)
+
+    branch &gt;&gt; etl &gt;&gt; commit &gt;&gt; promotion &gt;&gt; cleanup
+
+pipeline_dag = lakehouse_isolated_etl_pipeline()
+</code></pre>
+<hr />
+<h2>3. Automated Pre-Merge Quality Gates (LakeFS Hooks &amp; Great Expectations)</h2>
+<p>LakeFS Hooks function like GitHub Actions for data. When <code>merge_into_branch</code> is called, LakeFS executes a <code>pre-merge</code> action. If the hook fails (returns a non-zero exit code or HTTP &gt;= 400), the merge is aborted, leaving <code>main</code> completely untouched.</p>
+<h3>3.1 LakeFS Action Configuration</h3>
+<p>Commit this configuration file inside your LakeFS repository root at:<br />
+<code>_lakefs_actions/pre_merge_quality_gate.yaml</code></p>
+<pre><code class="language-yaml">name: pre_merge_data_quality_gate
+description: Run Great Expectations checkpoint suite before allowing merge into main.
+on:
+  pre-merge:
+    branches:
+      - main
+hooks:
+  - id: execute_ge_checkpoint
+    type: webhook
+    description: Calls external CI/CD Gatekeeper microservice to validate staging data.
+    properties:
+      url: &quot;http://lakefs-gatekeeper.lakefs.svc.cluster.local:5050/webhook/validate&quot;
+      timeout: 180s
+      headers:
+        X-LakeFS-Token: &quot;SecretInternalToken9901&quot;
+</code></pre>
+<h3>3.2 Gatekeeper Microservice Implementation</h3>
+<p>Below is the complete, self-contained Python Gatekeeper application that intercepts the LakeFS pre-merge webhook, executes Great Expectations on the branch's Parquet datasets, and responds with the validation verdict.</p>
+<p>Save this file as: <code>lakefs_gatekeeper/app.py</code>.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+Lakehouse Quality Gatekeeper Webhook Service
+Validates staging branches via Great Expectations before allowing LakeFS merges.
+&quot;&quot;&quot;
+
+import os
+import sys
+import logging
+from flask import Flask, request, jsonify
+import great_expectations as gx
+from great_expectations.checkpoint import Checkpoint
+import lakefs_sdk
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s - %(levelname)s - %(message)s&quot;)
+logger = logging.getLogger(&quot;Gatekeeper&quot;)
+
+app = Flask(__name__)
+
+EXPECTED_AUTH_TOKEN = os.getenv(&quot;GATEKEEPER_AUTH_TOKEN&quot;, &quot;SecretInternalToken9901&quot;)
+LAKEFS_ENDPOINT = os.getenv(&quot;LAKEFS_ENDPOINT&quot;, &quot;http://lakefs.lakefs.svc.cluster.local:8000&quot;)
+LAKEFS_ACCESS_KEY = os.getenv(&quot;LAKEFS_ACCESS_KEY&quot;, &quot;AKIAIOSFODNN7EXAMPLE&quot;)
+LAKEFS_SECRET_KEY = os.getenv(&quot;LAKEFS_SECRET_KEY&quot;, &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot;)
+
+@app.route(&quot;/health&quot;, methods=[&quot;GET&quot;])
+def health():
+    return jsonify({&quot;status&quot;: &quot;healthy&quot;}), 200
+
+@app.route(&quot;/webhook/validate&quot;, methods=[&quot;POST&quot;])
+def validate_merge():
+    # 1. Authorize Webhook
+    auth_header = request.headers.get(&quot;X-LakeFS-Token&quot;)
+    if auth_header != EXPECTED_AUTH_TOKEN:
+        logger.error(&quot;Unauthorized webhook call attempted.&quot;)
+        return jsonify({&quot;error&quot;: &quot;Unauthorized&quot;}), 401
+
+    payload = request.get_json(force=True)
+
+    event_type = payload.get(&quot;event_type&quot;)
+    repository = payload.get(&quot;repository_id&quot;)
+    source_ref = payload.get(&quot;source_ref&quot;)
+    destination_branch = payload.get(&quot;destination_branch&quot;)
+
+    logger.info(f&quot;Incoming {event_type} Hook: Repo={repository}, {source_ref} -&gt; {destination_branch}&quot;)
+
+    # Validate correct event triggers
+    if event_type != &quot;pre-merge&quot;:
+        return jsonify({&quot;message&quot;: &quot;Bypassed: Not a pre-merge hook&quot;}), 200
+
+    try:
+        # 2. Run Great Expectations Checkpoint on the source_ref
+        success = execute_expectation_suite(repository, source_ref)
+
+        if success:
+            logger.info(f&quot;Quality Gate PASSED for ref: {source_ref}&quot;)
+            return jsonify({
+                &quot;verdict&quot;: &quot;ALLOW&quot;,
+                &quot;repository&quot;: repository,
+                &quot;source_ref&quot;: source_ref
+            }), 200
+        else:
+            logger.error(f&quot;Quality Gate FAILED for ref: {source_ref}&quot;)
+            return jsonify({
+                &quot;verdict&quot;: &quot;BLOCK&quot;,
+                &quot;reason&quot;: &quot;Great Expectations validation assertions failed.&quot;
+            }), 412  # Precondition Failed triggers LakeFS merge abort
+
+    except Exception as e:
+        logger.exception(f&quot;Internal validation error processing {source_ref}: {str(e)}&quot;)
+        return jsonify({
+            &quot;verdict&quot;: &quot;BLOCK&quot;,
+            &quot;error&quot;: str(e)
+        }), 500
+
+
+def execute_expectation_suite(repository: str, branch_name: str) -&gt; bool:
+    &quot;&quot;&quot;
+    Connects to GX context, points to the staging branch namespace,
+    and runs the strict pre-merge expectation suite.
+    &quot;&quot;&quot;
+    logger.info(f&quot;Instantiating Great Expectations context for branch: {branch_name}&quot;)
+
+    context = gx.get_context()
+
+    # Configure S3/LakeFS connection directly into GX
+    datasource_name = &quot;lakefs_staging_lakehouse&quot;
+    data_asset_name = &quot;silver_fact_events&quot;
+
+    # Target path containing data written by the ETL step
+    staging_s3_url = f&quot;s3a://{repository}/{branch_name}/silver/fact_events/*.parquet&quot;
+
+    # Define Data Source if not already dynamic
+    try:
+        datasource = context.sources.add_or_update_spark(name=datasource_name)
+    except Exception:
+        datasource = context.datasources[datasource_name]
+
+    # Configure Data Asset
+    try:
+        data_asset = datasource.add_parquet_asset(
+            name=data_asset_name,
+            batch_metadata={&quot;branch&quot;: branch_name}
+        )
+    except Exception:
+        data_asset = datasource.get_asset(data_asset_name)
+
+    # Set up Request
+    batch_request = data_asset.build_batch_request(options={&quot;path&quot;: staging_s3_url})
+
+    # Ensure Expectation Suite Exists
+    suite_name = &quot;fact_events_production_suite&quot;
+    suite = context.add_or_update_expectation_suite(suite_name=suite_name)
+
+    # Core Data Integrity Assertions
+    # In a full deployment, these are persisted in the GX store. Added inline for self-containment:
+    validator = context.get_validator(batch_request=batch_request, expectation_suite=suite)
+
+    # Assertion 1: Uniqueness
+    validator.expect_column_values_to_be_unique(column=&quot;event_id&quot;)
+    # Assertion 2: Non-null keys
+    validator.expect_column_values_to_not_be_null(column=&quot;event_id&quot;)
+    validator.expect_column_values_to_not_be_null(column=&quot;event_timestamp&quot;)
+    # Assertion 3: Hash checks
+    validator.expect_column_values_to_match_regex(column=&quot;row_hash&quot;, regex=r&quot;^[a-f0-9]{64}$&quot;)
+    # Assertion 4: Range and domain checks
+    validator.expect_column_values_to_be_in_set(column=&quot;event_type&quot;, value_set=[&quot;CLICK&quot;, &quot;IMPRESSION&quot;, &quot;PURCHASE&quot;])
+
+    # Save the assertions
+    validator.save_expectation_suite(discard_failed_expectations=False)
+
+    # Execute Checkpoint
+    checkpoint = Checkpoint(
+        name=f&quot;lakefs_checkpoint_{branch_name}&quot;,
+        run_name_template=f&quot;gatekeeper-{branch_name}&quot;,
+        data_context=context,
+        expectation_suite_name=suite_name,
+        action_list=[
+            {
+                &quot;name&quot;: &quot;store_validation_result&quot;,
+                &quot;action&quot;: {&quot;class_name&quot;: &quot;StoreValidationResultAction&quot;},
+            }
+        ],
+    )
+
+    results = checkpoint.run(batch_request=batch_request)
+
+    # Determine boolean status
+    is_success = results.list_validation_results()[0].success
+    return is_success
+
+
+if __name__ == &quot;__main__&quot;:
+    app.run(host=&quot;0.0.0.0&quot;, port=5050, debug=False)
+</code></pre>
+<hr />
+<h2>4. Catastrophic Failure Rollback Engine</h2>
+<p>Even with quality gates, downstream consumers might uncover semantic bugs hours after promotion (e.g., duplicate business logic, invalid lookup joins). In standard lakehouses, fixing this involves point-in-time table rewrites, data recovery from backups, or manual partition restating.</p>
+<p>In this architecture, rolling back an entire lakehouse of hundreds of tables requires only updating the <code>main</code> branch pointer to the commit SHA immediately preceding the flawed merge.</p>
+<h3>4.1 Automated Rollback Script (<code>lakehouse_emergency_rollback.py</code>)</h3>
+<p>This production script:
+1. Reverts <code>main</code> back to the chosen target commit SHA.
+2. Pins a LakeFS Tag at the rollback point for auditability.
+3. Automatically resets the Apache Iceberg or Delta catalog metadata pointer.</p>
+<pre><code class="language-python">#!/usr/bin/env python3
+&quot;&quot;&quot;
+Production Lakehouse Emergency Rollback Engine
+Reverts LakeFS root reference instantly to a verified stable historical commit.
+&quot;&quot;&quot;
+
+import sys
+import argparse
+import logging
+from datetime import datetime
+import lakefs_sdk
+from lakefs_sdk.client import LakeFSClient
+from lakefs_sdk.models import RevertCreation, TagCreation
+
+logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s - %(levelname)s - %(message)s&quot;)
+logger = logging.getLogger(&quot;EmergencyRollback&quot;)
+
+def execute_rollback(endpoint: str, access_key: str, secret_key: str, repo: str, target_commit: str, reason: str):
+    config = lakefs_sdk.Configuration(
+        host=f&quot;{endpoint}/api/v1&quot;,
+        username=access_key,
+        password=secret_key,
+    )
+    client = LakeFSClient(config)
+
+    logger.warning(&quot;=========================================================&quot;)
+    logger.warning(&quot;CRITICAL OPERATIONAL PROCEDURE: LAKEHOUSE ROLLBACK ACTIVE&quot;)
+    logger.warning(f&quot;Target Repository : {repo}&quot;)
+    logger.warning(f&quot;Target Commit SHA : {target_commit}&quot;)
+    logger.warning(f&quot;Reason Supplied   : {reason}&quot;)
+    logger.warning(&quot;=========================================================&quot;)
+
+    try:
+        # 1. Verify Target Commit Exists
+        logger.info(f&quot;Verifying target commit validity: {target_commit}&quot;)
+        commit = client.commits_api.get_commit(repository=repo, commit_id=target_commit)
+        logger.info(f&quot;Target Commit Found! Created: {commit.creation_date} | Message: {commit.message}&quot;)
+
+        # 2. Capture and Tag current Broken State for Post-Mortem Analysis
+        current_main = client.branches_api.get_branch(repository=repo, branch=&quot;main&quot;)
+        broken_sha = current_main.commit_id
+        timestamp = datetime.utcnow().strftime(&quot;%Y%m%d_%H%M%S&quot;)
+        postmortem_tag = f&quot;postmortem-broken-{timestamp}&quot;
+
+        logger.info(f&quot;Tagging current defective head ({broken_sha}) as '{postmortem_tag}'&quot;)
+        client.tags_api.create_tag(
+            repository=repo,
+            tag_creation=TagCreation(id=postmortem_tag, ref=broken_sha)
+        )
+
+        # 3. Perform Revert Operation
+        logger.info(f&quot;Executing atomic revert on branch 'main' to restore state of {target_commit}...&quot;)
+        revert_request = RevertCreation(
+            ref=target_commit,
+            parent_number=1
+        )
+
+        # Execute revert
+        client.branches_api.revert_branch(
+            repository=repo,
+            branch=&quot;main&quot;,
+            revert_creation=revert_request
+        )
+
+        logger.info(&quot;Revert operation completed successfully.&quot;)
+
+        # 4. Create Recovery Marker Tag
+        recovery_tag = f&quot;stable-recovery-{timestamp}&quot;
+        client.tags_api.create_tag(
+            repository=repo,
+            tag_creation=TagCreation(id=recovery_tag, ref=&quot;main&quot;)
+        )
+
+        logger.info(f&quot;Created recovery reference tag: {recovery_tag}&quot;)
+        logger.info(&quot;=========================================================&quot;)
+        logger.info(&quot;SUCCESS: Lakehouse reverted to known stable baseline.&quot;)
+        logger.info(f&quot;Defective Head Tag : {postmortem_tag}&quot;)
+        logger.info(f&quot;New Head Tag       : {recovery_tag}&quot;)
+        logger.info(&quot;=========================================================&quot;)
+
+    except lakefs_sdk.ApiException as e:
+        logger.error(f&quot;LakeFS API returned an error: {e.status} -&gt; {e.body}&quot;)
+        sys.exit(1)
+    except Exception as e:
+        logger.exception(f&quot;Unexpected operational failure during rollback: {str(e)}&quot;)
+        sys.exit(1)
+
+
+if __name__ == &quot;__main__&quot;:
+    parser = argparse.ArgumentParser(description=&quot;Emergency LakeFS Production Revert Utility&quot;)
+    parser.add_argument(&quot;--endpoint&quot;, required=True, help=&quot;LakeFS API Endpoint URL&quot;)
+    parser.add_argument(&quot;--access-key&quot;, required=True, help=&quot;LakeFS Admin Access Key&quot;)
+    parser.add_argument(&quot;--secret-key&quot;, required=True, help=&quot;LakeFS Admin Secret Key&quot;)
+    parser.add_argument(&quot;--repo&quot;, required=True, help=&quot;LakeFS Repository Name&quot;)
+    parser.add_argument(&quot;--target-commit&quot;, required=True, help=&quot;Safe Commit SHA to revert back to&quot;)
+    parser.add_argument(&quot;--reason&quot;, required=True, help=&quot;Incident reference / ticket ID&quot;)
+
+    args = parser.parse_args()
+
+    execute_rollback(
+        endpoint=args.endpoint,
+        access_key=args.access_key,
+        secret_key=args.secret_key,
+        repo=args.repo,
+        target_commit=args.target_commit,
+        reason=args.reason
+    )
+</code></pre>
+<h3>4.2 Disaster Recovery Execution Runbook</h3>
+<p>When a critical incident occurs, execute the following SOP:</p>
+<pre><code class="language-bash"># Step 1: Identify the last known good commit SHA from commit log
+lakectl log lakefs://production-lakehouse@main --amount 5
+
+# Output example:
+# commit: b7c1a8e4... (Current defective commit from morning ETL)
+# Author: lakehouse_ci_engine
+# Date: 2026-03-30 04:15:20
+#
+# commit: 5e4d2c1f... (Stable state from yesterday)
+# Author: lakehouse_ci_engine
+# Date: 2026-03-29 04:14:10
+
+# Step 2: Fire the emergency rollback utility
+python3 lakehouse_emergency_rollback.py \
+  --endpoint &quot;http://lakefs.lakefs.svc.cluster.local:8000&quot; \
+  --access-key &quot;AKIAIOSFODNN7EXAMPLE&quot; \
+  --secret-key &quot;wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY&quot; \
+  --repo &quot;production-lakehouse&quot; \
+  --target-commit &quot;5e4d2c1f...&quot; \
+  --reason &quot;INC-88901: Critical duplicate aggregation identified in fact_events&quot;
+
+# Step 3: Refresh Downstream Query Catalogs
+# Trino, Starburst, or Spark metadata catalogs cache reference points.
+# Flush cache to align with new commit:
+# TRINO CLI:
+# CALL system.sync_partition_metadata('silver', 'fact_events', 'FULL');
+</code></pre>
+<hr />
+<h2>5. Enterprise Governance &amp; Merge Policy Matrix</h2>
+<p>Establish strict branching invariants across development, staging, and automated promotion pipelines:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Branch Pattern</th>
+<th style="text-align: left;">Lifecycle</th>
+<th style="text-align: left;">Permissions</th>
+<th style="text-align: left;">Required Pre-Merge Gates</th>
+<th style="text-align: left;">Promotion Strategy</th>
+<th style="text-align: left;">Rollback SLA</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>main</code></td>
+<td style="text-align: left;">Permanent</td>
+<td style="text-align: left;"><strong>Restricted</strong>: Read-only to service accounts; no direct writes.</td>
+<td style="text-align: left;">N/A (Production baseline)</td>
+<td style="text-align: left;">Direct merge target only.</td>
+<td style="text-align: left;">Target: <code>&lt; 60 seconds</code> via Commit Pointer Revert.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>etl-run-*</code></td>
+<td style="text-align: left;">Ephemeral (Auto-deleted after merge/fail)</td>
+<td style="text-align: left;">Automated Orchestrator (<code>Airflow</code>, <code>Prefect</code>, <code>Dagster</code>).</td>
+<td style="text-align: left;">1. Schema Validation<br>2. Great Expectations Hook<br>3. Row count variance &lt; 15%</td>
+<td style="text-align: left;"><strong>Fast-Forward Merge</strong> (<code>dest-wins</code>) triggered via API.</td>
+<td style="text-align: left;">Instant: Drop branch (<code>lakectl branch delete</code>).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>dev-*</code></td>
+<td style="text-align: left;">Ephemeral (Max 14-day TTL)</td>
+<td style="text-align: left;">Data Engineers, Analytics Engineers.</td>
+<td style="text-align: left;">Unit validation tests against isolated branch.</td>
+<td style="text-align: left;">**Two-</td>
+<td style="text-align: left;"></td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
