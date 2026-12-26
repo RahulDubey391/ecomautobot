@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production Crawl4AI & Agentic Web Extraction Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 4: Master Checklists, Audit Rubrics &amp; Reference Swipe File</h1>
+<p>This module serves as the production operational manual for the <strong>Production Crawl4AI &amp; Agentic Web Extraction Engine</strong>. It provides ready-to-deploy audit rubrics, defense-evasion diagnostic matrices, memory leak mitigation routines, and hardened configuration files for enterprise-scale headless browser pipelines.</p>
+<hr />
+<h2>1. Compliance &amp; Legal/Robots.txt Audit Rubric</h2>
+<p>Automated web data ingestion requires a deterministic legal and operational boundary. Operating an engine at scale without strict adherence to programmatic access boundaries exposes infrastructure to automated IP blacklisting, civil claims, or API access revocations.</p>
+<h3>1.1 Ingestion Governance Rubric</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Tier</th>
+<th style="text-align: left;">Target Classification</th>
+<th style="text-align: left;">robots.txt Directives</th>
+<th style="text-align: left;">Authentication Boundary</th>
+<th style="text-align: left;">Recommended Crawl Posture</th>
+<th style="text-align: left;">Failure / Block Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Tier 1</strong></td>
+<td style="text-align: left;">Public open data (blogs, government data, public catalogs)</td>
+<td style="text-align: left;">Disallow: none; Crawl-delay honored</td>
+<td style="text-align: left;">None (strictly anonymous)</td>
+<td style="text-align: left;">High concurrency (10–25 workers), cached HTTP sessions.</td>
+<td style="text-align: left;">Log 429, backoff exponentially, throttle domain.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 2</strong></td>
+<td style="text-align: left;">Dynamic e-commerce, aggregators, job boards</td>
+<td style="text-align: left;">Disallow selective paths; aggressive Crawl-delay</td>
+<td style="text-align: left;">Session tokens / Anonymous cookies</td>
+<td style="text-align: left;">Low-to-moderate concurrency (2–5 workers), strict browser stealth.</td>
+<td style="text-align: left;">Circuit-break on 403/503; rotate egress IP subnet.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Tier 3</strong></td>
+<td style="text-align: left;">Gated platforms, social graphs, authenticated portals</td>
+<td style="text-align: left;">Explicit Disallow on authenticated subtrees</td>
+<td style="text-align: left;">Bearer Tokens / OAuth / Enterprise cookies</td>
+<td style="text-align: left;">Serial execution (1 worker), session pinning, long-interval jitter.</td>
+<td style="text-align: left;">Abort execution; trigger immediate alerting. Never auto-rotate creds.</td>
+</tr>
+</tbody>
+</table>
+<h3>1.2 Automated Compliance Validator (Python 3.11+)</h3>
+<p>The following script implements an explicit, production-grade robots.txt audit check utilizing <code>urllib.robotparser</code> wrapped in asynchronous HTTP handling. It verifies explicit path allowance, extracts declared <code>Crawl-delay</code>, and identifies non-standard agent restrictions prior to dispatching Crawl4AI jobs.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+compliance_validator.py
+Automated robots.txt compliance checker and rate-limit parser.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Optional
+import urllib.robotparser
+from urllib.parse import urlparse
+import httpx
+
+
+@dataclass(frozen=True)
+class CrawlGovernanceDecision:
+    target_url: str
+    allowed: bool
+    crawl_delay: float
+    sitemaps: list[str]
+    applied_user_agent: str
+    rejection_reason: Optional[str] = None
+
+
+class DomainComplianceAuditor:
+    def __init__(self, fallback_crawl_delay: float = 1.0):
+        self.fallback_crawl_delay = fallback_crawl_delay
+        self._parsers: dict[str, urllib.robotparser.RobotFileParser] = {}
+
+    async def fetch_and_parse(
+        self, target_url: str, user_agent: str = &quot;ProductionDataEngine/1.0&quot;
+    ) -&gt; CrawlGovernanceDecision:
+        parsed = urlparse(target_url)
+        base_url = f&quot;{parsed.scheme}://{parsed.netloc}&quot;
+        robots_url = f&quot;{base_url}/robots.txt&quot;
+
+        if base_url not in self._parsers:
+            parser = urllib.robotparser.RobotFileParser()
+            try:
+                async with httpx.AsyncClient(
+                    timeout=10.0, follow_redirects=True
+                ) as client:
+                    resp = await client.get(
+                        robots_url,
+                        headers={&quot;User-Agent&quot;: user_agent}
+                    )
+                    if resp.status_code == 200:
+                        parser.parse(resp.text.splitlines())
+                    elif resp.status_code in (401, 403):
+                        return CrawlGovernanceDecision(
+                            target_url=target_url,
+                            allowed=False,
+                            crawl_delay=0.0,
+                            sitemaps=[],
+                            applied_user_agent=user_agent,
+                            rejection_reason=f&quot;Robots.txt returned HTTP {resp.status_code} (Prohibited Access)&quot;,
+                        )
+                    else:
+                        parser.allow_all = True
+            except Exception as exc:
+                # Network failure defaults to conservative allow with safe delay
+                parser.allow_all = True
+            self._parsers[base_url] = parser
+
+        parser = self._parsers[base_url]
+
+        # Evaluate rules for custom UA, fallback to wildcard
+        allowed = parser.can_fetch(user_agent, target_url)
+        if not allowed and user_agent != &quot;*&quot;:
+            allowed = parser.can_fetch(&quot;*&quot;, target_url)
+
+        # Determine delay
+        delay = parser.crawl_delay(user_agent)
+        if delay is None:
+            delay = parser.crawl_delay(&quot;*&quot;)
+        final_delay = float(delay) if delay is not None else self.fallback_crawl_delay
+
+        sitemaps = parser.site_maps() or []
+
+        return CrawlGovernanceDecision(
+            target_url=target_url,
+            allowed=allowed,
+            crawl_delay=final_delay,
+            sitemaps=sitemaps,
+            applied_user_agent=user_agent,
+            rejection_reason=None if allowed else &quot;Path explicitly matched Disallow directive&quot;,
+        )
+
+
+# Direct usage validation
+if __name__ == &quot;__main__&quot;:
+    async def main():
+        auditor = DomainComplianceAuditor(fallback_crawl_delay=2.5)
+        decision = await auditor.fetch_and_parse(
+            &quot;https://news.ycombinator.com/item?id=1&quot;,
+            user_agent=&quot;ProductionDataEngine/1.0&quot;
+        )
+        print(f&quot;URL: {decision.target_url}&quot;)
+        print(f&quot;Allowed: {decision.allowed}&quot;)
+        print(f&quot;Delay: {decision.crawl_delay}s&quot;)
+        print(f&quot;Rejection Reason: {decision.rejection_reason}&quot;)
+
+    asyncio.run(main())
+</code></pre>
+<hr />
+<h2>2. Bot Detection &amp; WAF Mitigation Guide</h2>
+<p>Advanced bot defense engines (Cloudflare Turnstile/Bot Management, DataDome, PerimeterX/HUMAN) do not rely solely on simple IP checks. They calculate a multi-vector heuristic across the network layer, TLS signature, TCP/IP stack, and browser execution context.</p>
+<h3>2.1 Detection Vector &amp; Triage Matrix</h3>
+<pre><code>       [ Client Request ]
+               │
+      (Layer 4 / Network)  ──&gt;  [ IP Rep / ASN / Subnet Check ]
+               │
+      (Layer 5 / Session)  ──&gt;  [ TLS Fingerprint (JA3 / JA4) &amp; HTTP/2 Frames ]
+               │
+      (Layer 7 / Application)──&gt; [ Header Entropy / Casing / Order ]
+               │
+      (Client Runtime / JS)──&gt;  [ DOM / WebGL / Canvas / CDP Leaks / Pointer Events ]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Layer</th>
+<th style="text-align: left;">Vector</th>
+<th style="text-align: left;">Specific Indicator</th>
+<th style="text-align: left;">Remediation Architecture</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>L4</strong></td>
+<td style="text-align: left;">IP Classification</td>
+<td style="text-align: left;">Data center ASN (AWS, GCP, DigitalOcean, Hetzner)</td>
+<td style="text-align: left;">Route requests through elite static residential or mobile proxy pools with session-stickiness.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L5</strong></td>
+<td style="text-align: left;">TLS Fingerprint</td>
+<td style="text-align: left;">Standard Python <code>requests</code> or <code>urllib</code> JA3 hash (ciphers, extensions, elliptic curves mismatch)</td>
+<td style="text-align: left;">Enforce Playwright-driven Chromium TLS or utilize a patched libcurl engine (e.g., <code>curl_cffi</code>) matching browser hashes.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L5</strong></td>
+<td style="text-align: left;">HTTP/2 Framing</td>
+<td style="text-align: left;">Misconfigured <code>SETTINGS</code> frame stream priorities, missing header pseudo-order (<code>:method</code>, <code>:authority</code>, <code>:scheme</code>, <code>:path</code>)</td>
+<td style="text-align: left;">Utilize native browser protocol stacks via Crawl4AI rather than raw HTTP clients whenever strict WAF is present.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>L7</strong></td>
+<td style="text-align: left;">Header Consistency</td>
+<td style="text-align: left;"><code>Sec-Fetch-*</code> headers missing; <code>User-Agent</code> mismatching the <code>Client-Hints</code> (<code>sec-ch-ua</code>); non-canonical header casing</td>
+<td style="text-align: left;">Enforce Playwright dynamic headers synchronized with the platform architecture (e.g., Apple M-Series UA requires matching arm64 platform strings).</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>DOM</strong></td>
+<td style="text-align: left;">Automation Flags</td>
+<td style="text-align: left;"><code>window.navigator.webdriver = true</code>; mutated dynamic getter descriptors; headless Chrome PDF plugins absence</td>
+<td style="text-align: left;">Deploy Crawl4AI's hardened <code>StealthConfig</code>, delete leaked CDP interfaces, and spoof hardware concurrency &amp; WebGL contexts.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Behavior</strong></td>
+<td style="text-align: left;">Input Dynamics</td>
+<td style="text-align: left;">Immediate deterministic clicks; zero mouse trajectory curvature; microsecond intervals between page load and extraction</td>
+<td style="text-align: left;">Inject cubic bezier mouse movements, randomized scroll cadences, and realistic micro-pause jitter before interaction.</td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 Hardened Crawl4AI Playwright Configuration Profile</h3>
+<p>This configuration file instantiates a hardened Crawl4AI browser context that strips runtime CDP markers, aligns viewport geometry, enables WebGL rendering, and injects evasive patches.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+hardened_crawl_profile.py
+Production-grade stealth engine setup using Crawl4AI.
+&quot;&quot;&quot;
+
+from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
+
+
+def get_hardened_browser_config(
+    proxy_server: str | None = None,
+    headless: bool = True
+) -&gt; BrowserConfig:
+    &quot;&quot;&quot;
+    Constructs a hardened browser configuration designed to neutralize
+    advanced fingerprinting flags and bot management systems.
+    &quot;&quot;&quot;
+    extra_args = [
+        &quot;--disable-blink-features=AutomationControlled&quot;,
+        &quot;--disable-features=IsolateOrigins,site-per-process&quot;,
+        &quot;--disable-site-isolation-trials&quot;,
+        &quot;--no-sandbox&quot;,
+        &quot;--disable-setuid-sandbox&quot;,
+        &quot;--disable-infobars&quot;,
+        &quot;--ignore-certificate-errors&quot;,
+        &quot;--window-size=1920,1080&quot;,
+        &quot;--start-maximized&quot;,
+    ]
+
+    return BrowserConfig(
+        browser_type=&quot;chromium&quot;,
+        headless=headless,
+        use_managed_browser=True,
+        use_stealth_js=True,
+        extra_args=extra_args,
+        proxy=proxy_server,
+        viewport_width=1920,
+        viewport_height=1080,
+        ignore_https_errors=True,
+        java_script_enabled=True,
+        light_mode=False,
+    )
+
+
+def get_hardened_run_config(
+    css_selector: str | None = None,
+    session_id: str | None = None
+) -&gt; CrawlerRunConfig:
+    &quot;&quot;&quot;
+    Constructs per-run rules ensuring realistic dynamic interaction,
+    timing jitter, and evasive DOM configuration.
+    &quot;&quot;&quot;
+    # JavaScript snippet to delete remaining traces of automation
+    js_evasion_snippet = &quot;&quot;&quot;
+    (() =&gt; {
+        // Overwrite the 'webdriver' property to prevent detection
+        Object.defineProperty(navigator, 'webdriver', {
+            get: () =&gt; undefined
+        });
+
+        // Mock Chrome app object
+        window.chrome = {
+            app: {
+                isInstalled: false,
+                InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+                RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' }
+            },
+            runtime: {
+                OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
+                PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+                PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+                PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+                RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' }
+            }
+        };
+
+        // Fix plugins length
+        Object.defineProperty(navigator, 'plugins', {
+            get: () =&gt; [1, 2, 3, 4, 5]
+        });
+
+        // Fix languages
+        Object.defineProperty(navigator, 'languages', {
+            get: () =&gt; ['en-US', 'en']
+        });
+    })();
+    &quot;&quot;&quot;
+
+    return CrawlerRunConfig(
+        cache_mode=CacheMode.BYPASS,
+        css_selector=css_selector,
+        session_id=session_id,
+        js_code=js_evasion_snippet,
+        wait_for=&quot;body&quot;,
+        page_timeout=45000,
+        delay_before_return_html=2.5,
+        scan_full_page=True,
+        scroll_delay=0.3,
+        simulate_user=True,
+        magic=True,  # Activates Crawl4AI's internal anti-detection features
+        remove_overlay_elements=True,
+    )
+</code></pre>
+<h3>2.3 Resilient Execution &amp; Exponential Backoff Implementation</h3>
+<pre><code class="language-python">&quot;&quot;&quot;
+resilient_executor.py
+Fault-tolerant extraction wrapper providing deterministic backoff,
+IP rotation, and state-machine-driven retries.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from typing import Callable, Coroutine, TypeVar, Any
+from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CrawlResult
+
+logger = logging.getLogger(&quot;CrawlerEngine.Resilience&quot;)
+T = TypeVar(&quot;T&quot;)
+
+
+class WAFDetectedException(Exception):
+    &quot;&quot;&quot;Raised when page content or status code matches known WAF block signatures.&quot;&quot;&quot;
+    pass
+
+
+class ExtractionResilienceEngine:
+    def __init__(
+        self,
+        max_retries: int = 4,
+        base_backoff_seconds: float = 3.0,
+        jitter_factor: float = 1.5,
+    ):
+        self.max_retries = max_retries
+        self.base_backoff_seconds = base_backoff_seconds
+        self.jitter_factor = jitter_factor
+
+    def _inspect_for_waf(self, result: CrawlResult) -&gt; None:
+        &quot;&quot;&quot;Evaluates status codes, headers, and DOM content for WAF challenges.&quot;&quot;&quot;
+        if result.status_code in (403, 503, 429):
+            raise WAFDetectedException(f&quot;Explicit HTTP error code: {result.status_code}&quot;)
+
+        waf_fingerprints = [
+            &quot;Attention Required! | Cloudflare&quot;,
+            &quot;cf-browser-verification&quot;,
+            &quot;challenge-running&quot;,
+            &quot;ray ID:&quot;,
+            &quot;DataDome Captcha&quot;,
+            &quot;ShieldSquare Captcha&quot;,
+            &quot;Access Denied - Security Check&quot;,
+            &quot;Please verify you are a human&quot;,
+        ]
+
+        raw_html = result.html or &quot;&quot;
+        for sig in waf_fingerprints:
+            if sig.lower() in raw_html.lower():
+                raise WAFDetectedException(f&quot;Identified known bot-mitigation signature: '{sig}'&quot;)
+
+    async def execute_crawl(
+        self,
+        crawler: AsyncWebCrawler,
+        url: str,
+        run_config: CrawlerRunConfig,
+        on_waf_detected: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    ) -&gt; CrawlResult:
+        attempt = 0
+        current_delay = self.base_backoff_seconds
+
+        while attempt &lt; self.max_retries:
+            attempt += 1
+            try:
+                logger.info(f&quot;Dispatching crawl to {url} (Attempt {attempt}/{self.max_retries})&quot;)
+                result: CrawlResult = await crawler.arun(url=url, config=run_config)
+
+                if not result.success:
+                    raise RuntimeError(f&quot;Crawl failed natively: {result.error_message}&quot;)
+
+                self._inspect_for_waf(result)
+                return result
+
+            except (WAFDetectedException, RuntimeError) as exc:
+                logger.warning(f&quot;Mitigation triggered on attempt {attempt}: {str(exc)}&quot;)
+                if attempt &gt;= self.max_retries:
+                    logger.error(f&quot;Maximum retry exhaustion for URL: {url}&quot;)
+                    raise
+
+                if on_waf_detected:
+                    logger.info(&quot;Executing assigned WAF mitigation callback (e.g. rotating egress session)...&quot;)
+                    await on_waf_detected()
+
+                # Calculate full-jitter exponential backoff
+                jittered_delay = current_delay + random.uniform(0, self.jitter_factor * current_delay)
+                logger.info(f&quot;Sleeping for {jittered_delay:.2f}s before next attempt...&quot;)
+                await asyncio.sleep(jittered_delay)
+                current_delay *= 2.0
+
+        raise RuntimeError(&quot;Unexpected failure to complete crawl cycles.&quot;)
+</code></pre>
+<hr />
+<h2>3. Memory Leak Prevention &amp; High-Concurrency Daemon Checklist</h2>
+<p>Long-running Node/Playwright-driven scrapers running inside Linux containers are vulnerable to memory leaks. This checklist addresses process-level starvation, zombie browser contexts, devtools memory bloat, and <code>/dev/shm</code> exhaustion.</p>
+<pre><code>┌────────────────────────────────────────────────────────────────────────┐
+│                   Worker Daemon Process Lifecycle                       │
+└────────────────────────────────────┬───────────────────────────────────┘
+                                     │
+                        [ Process Health Monitor ]
+                                     │
+           ┌─────────────────────────┴─────────────────────────┐
+           ▼                                                   ▼
+[ Memory Threshold &gt; 1.8GB ]                         [ Run Count &gt;= 100 ]
+           │                                                   │
+           ├─────────────────────────┬─────────────────────────┤
+           ▼                         ▼                         ▼
+   Drain Active Jobs        Force-Kill Chrome Contexts    Reclaim Worker Heap
+           │                         │                         │
+           └─────────────────────────┼─────────────────────────┘
+                                     │
+                          [ Clean Process Spawn ]
+</code></pre>
+<h3>3.1 Pre-Flight Architectural Hardening</h3>
+<ul>
+<li>[ ] <strong>Configure Shared Memory Allocation (<code>/dev/shm</code>)</strong>:</li>
+<li>Headless Chromium relies heavily on <code>/dev/shm</code> for UI rendering primitives, canvas storage, and shared pixel maps.</li>
+<li>The default Docker shared memory size is <strong>64MB</strong>, which causes instant crashes (<code>SIGSEGV</code> or <code>Target Closed</code>) under concurrent load.</li>
+<li>Set <code>--shm-size=2gb</code> or <code>--shm-size=4gb</code> in your Docker runtime, or mount <code>tmpfs</code> directly:
+    <code>yaml
+    shm_size: '2gb'</code></li>
+<li>[ ] <strong>Suppress Core CDP Domain Event Buffers</strong>:</li>
+<li>Avoid leaving unbounded CDP event listeners (<code>Network.requestWillBeSent</code>, <code>Runtime.consoleAPICalled</code>) active on reused browser instances without explicit flushing.</li>
+<li>Disable console log, video recording, and continuous tracing in extraction workers unless actively debugging.</li>
+<li>[ ] <strong>Process Sandboxing Flags</strong>:</li>
+<li>Always deploy containers with the unprivileged user and pass <code>--no-sandbox</code> accompanied by <code>--disable-setuid-sandbox</code> only when operating in an isolated, trusted container perimeter.</li>
+</ul>
+<h3>3.2 In-Flight Execution Checklist</h3>
+<ul>
+<li>[ ] <strong>Explicit Context Destruction</strong>:</li>
+<li>Never instantiate anonymous contexts inside loose iteration loops without a <code>try...finally</code> teardown block.</li>
+<li>Explicitly execute <code>await context.close()</code> and <code>await page.close()</code> to drop execution contexts, JS frames, and canvas allocations.</li>
+<li>[ ] <strong>Prevent DOM Cache Swelling</strong>:</li>
+<li>Long running single-page app (SPA) sessions that continually load content without refreshing will cause Chrome's internal memory allocation to grow continuously.</li>
+<li>Inject an explicit navigation refresh or re-instantiate context after every $N$ page cycles (e.g., reset context after 50 continuous URLs).</li>
+<li>[ ] <strong>Track Node/Python Child Process Spawns</strong>:</li>
+<li>Verify that every spawned Chromium subprocess terminates when Python releases the instance. Use OS signals (<code>SIGTERM</code>, followed by <code>SIGKILL</code>) to handle abnormal terminations.</li>
+</ul>
+<h3>3.3 Post-Run Auditing &amp; Garbage Collection Checklist</h3>
+<ul>
+<li>[ ] <strong>Explicit Garbage Collection Invocations</strong>:</li>
+<li>Call Python's <code>gc.collect()</code> at defined checkpoints to prevent cycle-based memory retention in complex object graphs containing nested DOM elements or Pydantic representations.</li>
+<li>[ ] <strong>Heap Inspection</strong>:</li>
+<li>Monitor memory via <code>psutil</code>. If resident set size (RSS) drifts past 85% of allocated physical RAM, pause queue consumption, cleanly terminate existing browser instances, and trigger a graceful worker restart.</li>
+</ul>
+<h3>3.4 Worker Lifecycle Manager Script</h3>
+<p>This daemon orchestrates browser context life-cycles, kills dangling browser processes, and bounds worker memory usage.</p>
+<pre><code class="language-python">&quot;&quot;&quot;
+worker_lifecycle_manager.py
+Self-healing worker harness with memory boundaries and explicit context recycling.
+&quot;&quot;&quot;
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import os
+import psutil
+from typing import AsyncGenerator
+from crawl4ai import AsyncWebCrawler
+from hardened_crawl_profile import get_hardened_browser_config
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(&quot;WorkerLifecycle&quot;)
+
+
+class SelfHealingCrawlerDaemon:
+    def __init__(
+        self,
+        max_tasks_per_browser: int = 50,
+        max_worker_memory_mb: float = 1800.0,
+        watchdog_interval_seconds: float = 15.0,
+    ):
+        self.max_tasks_per_browser = max_tasks_per_browser
+        self.max_worker_memory_mb = max_worker_memory_mb
+        self.watchdog_interval_seconds = watchdog_interval_seconds
+        self.process = psutil.Process(os.getpid())
+
+    def _get_cluster_memory_rss_mb(self) -&gt; float:
+        &quot;&quot;&quot;Calculates total memory of current process and all child browser subprocesses.&quot;&quot;&quot;
+        total_rss = self.process.memory_info().rss
+        for child in self.process.children(recursive=True):
+            try:
+                total_rss += child.memory_info().rss
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return total_rss / (1024 * 1024)
+
+    def _kill_zombie_browsers(self) -&gt; None:
+        &quot;&quot;&quot;Identifies and terminates detached Chromium instances spawned by our PID.&quot;&quot;&quot;
+        children = self.process.children(recursive=True)
+        for child in children:
+            try:
+                name = child.name().lower()
+                if &quot;chrome&quot; in name or &quot;chromium&quot; in name:
+                    logger.warning(f&quot;Reaping lingering browser subprocess PID: {child.pid}&quot;)
+                    child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+    async def get_managed_crawler(self) -&gt; AsyncGenerator[AsyncWebCrawler, None]:
+        &quot;&quot;&quot;
+        Yields an AsyncWebCrawler, systematically tearing it down and
+        recycling memory after task saturation or memory boundary crossings.
+        &quot;&quot;&quot;
+        task_count = 0
+        browser_config = get_hardened_browser_config()
+
+        while True:
+            logger.info(&quot;Initializing new isolated AsyncWebCrawler instance...&quot;)
+            crawler = AsyncWebCrawler(config=browser_config)
+            await crawler.start()
+
+            try:
+                while task_count &lt; self.max_tasks_per_browser:
+                    current_mem = self._get_cluster_memory_rss_mb()
+                    logger.info(f&quot;System memory usage: {current_mem:.2f} MB / Ceiling: {self.max_worker_memory_mb} MB&quot;)
+
+                    if current_mem &gt; self.max_worker_memory_mb:
+                        logger.warning(&quot;Memory threshold exceeded. Triggering preemptive context recycling...&quot;)
+                        break
+
+                    yield crawler
+                    task_count += 1
+
+            finally:
+                logger.info(f&quot;Closing crawler after {task_count} tasks executed...&quot;)
+                await crawler.close()
+                self._kill_zombie_browsers()
+                gc.collect()
+                task_count = 0
+
+            await asyncio.sleep(0.5)
+
+
+# Execution demo
+if __name__ == &quot;__main__&quot;:
+    async def run_worker():
+        daemon = SelfHealingCrawlerDaemon(max_tasks_per_browser=5, max_worker_memory_mb=1024.0)
+        urls = [
+            &quot;https://news.ycombinator.com&quot;,
+            &quot;https://news.ycombinator.com/news?p=2&quot;,
+            &quot;https://news.ycombinator.com/news?p=3&quot;,
+            &quot;https://news.ycombinator.com/news?p=4&quot;,
+            &quot;https://news.ycombinator.com/news?p=5&quot;,
+            &quot;https://news.ycombinator.com/news?p=6&quot;,
+        ]
+
+        generator = daemon.get_managed_crawler()
+        for target in urls:
+            crawler = await anext(generator)
+            logger.info(f&quot;Processing URL: {target}&quot;)
+            res = await crawler.arun(url=target)
+            logger.info(f&quot;Extracted payload length: {len(res.markdown.raw_markdown)} characters.&quot;)
+
+    asyncio.run(run_worker())
+</code></pre>
+<hr />
+<h2>4. Reference Configuration Swipe File</h2>
+<p>Copy-paste these configuration templates directly into production services.</p>
+<h3>4.1 Master Extraction Engine Configuration (<code>crawl4ai_config.yaml</code>)</h3>
+<pre><code class="language-yaml">version: &quot;1.0&quot;
+engine:
+  runtime: &quot;playwright&quot;
+  browser: &quot;chromium&quot;
+  headless: true
+  managed_mode: true
+  concurrency_limit: 8
+  viewport:
+    width: 1920
+    height: 1080
+    device_scale_factor: 1.0
+
+networking:
+  timeout_seconds: 45
+  ignore_https_errors: true
+  proxy_rotation:
+    enabled: true
+    server_list:
+      - &quot;http://gate.smartproxy.io:7000&quot;
+      - &quot;http://gate.smartproxy.io:7001&quot;
+    auth:
+      username: &quot;user-corp_data_pool-zone-resi&quot;
+      password: &quot;MasterProductionPassword123!&quot;
+
+dom_handling:
+  wait_for_selector: &quot;body&quot;
+  delay_before_return_html: 2.0
+  scan_full_page: true
+  scroll_cadence:
+    delay_between_scrolls_seconds: 0.35
+    step_pixel_distance: 650
+  remove_overlays: true
+  js_stealth_flags:
+    - &quot;--disable-blink-features=AutomationControlled&quot;
+    - &quot;--disable-dev-shm-usage&quot;
+    - &quot;--no-sandbox&quot;
+
+markdown_generation:
+  mode: &quot;fit_markdown&quot;
+  strip_links: false
+  strip_images: false
+  prune_navigation: true
+  prune_footer: true
+</code></pre>
+<h3>4.2 System Prompt &amp; Pydantic Extraction Engine</h3>
+<p>This production-grade module parses raw, unstructured web markdown into a strictly verified Pydantic schema using schema-guided LLM generation.</p>
+<p>```python
+"""
+structured_extraction_engine.py
+Zero-leakage, schema-guided LLM structured data extraction.
+"""</p>
+<p>from <strong>future</strong> import annotations</p>
+<p>import json
+from typing import List, Optional
+from pydantic import BaseModel, Field, HttpUrl
+from openai import AsyncOpenAI</p>
+<h1>-------------------------------------------------------------------------</h1>
+<h1>Extraction Schema Definitions</h1>
+<h1>-------------------------------------------------------------------------</h1>
+<p>class ProductSpecification(BaseModel):
+    key: str = Field(description="Normalized attribute name, e.g., 'Weight', 'Display Resolution'")
+    value: str = Field(description="Direct attribute value extracted from source text")</p>
+<p>class ProductPricing(BaseModel):
+    current_price: float = Field(description="Active, discounted price as numerical float")
+    original_price: Optional[float] = Field(None, description="MSRP or strikethrough price if explicitly present")
+    currency: str = Field(description="ISO 4217 currency code like USD, EUR, GBP")
+    in_stock: bool = Field(description="True if inventory is marked available; False otherwise")</p>
+<p>class ScrapedProductRecord(BaseModel):
+    product_name: str = Field(description="The primary product title without marketing prefixes")
+    sku: Optional[str] = Field(None, description="SKU identifier, model ID, or part number")
+    pricing: ProductPricing = Field(description="Parsed monetary information")
+    specifications: List[ProductSpecification] = Field(default_factory=list, description="Array of specs")
+    summary: str = Field(description="2-3 sentence objective overview of the item based only on page context")</p>
+<h1>-------------------------------------------------------------------------</h1>
+<h1>Production Extraction Pipeline</h1>
+<h1>-------------------------------------------------------------------------</h1>
+<p>EXTRACTION_SYSTEM_PROMPT = """
+You are an expert, schema-guided structured extraction engine.
+Your sole job is to translate noisy markdown generated from browser engines into a strictly conformant JSON payload adhering to the requested schema.</p>
+<p>Operational Instructions:
+1. Extract values strictly present in the Markdown input context. Do NOT hallucinate, infer, or extrapolate missing values.
+2. If an optional field is missing, output null. Never generate placeholders like 'N/A', 'None', or 'Unknown'.
+3. Convert currency strings (e.g. '$1,299.99') to clean floating point values (1299.99).
+4. Strictly return your response inside an RFC 8259 compliant JSON document matching the target specification. No prose conversational wrapping.
+"""</p>
+<p>class ProductionLLMExtractor:
+    def <strong>init</strong>(self, api_key: str, model_name: str = "gpt-4o-mini"):
+        self.client = AsyncOpenAI(api_key=api_key)
+        self.model_name = model_name</p>
+<pre><code>async def extract_product_data(self, page_markdown: str) -&gt; ScrapedProductRecord:
+    """
+    Executes structured JSON schema-guided extraction against supplied Markdown.
+    """
+    response = await self.client.beta.chat.completions.parse(
+        model=self.model_name,
+        messages=[
+            {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Target Input Markdown:\n---\n{page_markdown}\n---"}
+        ],
+        response_format=ScrapedProductRecord,
+        temperature=0.0,
+    )
+    parsed_record: ScrapedProductRecord = response.choices[0].message.parsed
+    return parsed_record
+</code></pre>
+<h1>-------------------------------------------------------------------------</h1>
+<h1>Verification Runner</h1>
+<h1>-------------------------------------------------------------------------</h1>
+<p>if <strong>name</strong> == "<strong>main</strong>":
+    import asyncio</p>
+<pre><code>sample_markdown = """
+# Apple MacBook Pro 16-inch (M3 Max)
+SKU: AP-MBP16-M3M-001
+Regular Price: $3,499.00
+Sale Price: $3,199.00 (In Stock)
+
+Specifications:
+- Chip: Apple M3 Max (16-core CPU, 40-core GPU)
+- Memory: 48GB Unified RAM
+- Storage: 1TB NVMe SSD
+- Weight: 4.8 lbs (2.16 kg)
+
+The MacBook Pro 16-inch with M3 Max delivers extreme performance for intensive engineering workflows.
+Includes a Liquid
+</code></pre>
+</body>
+</html>
