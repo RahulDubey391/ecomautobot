@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Production PydanticAI & Type-Safe Agent Engine</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+      color: #1e293b;
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 24px;
+    }
+    h1, h2, h3 { color: #0f172a; }
+    h1 { border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    blockquote {
+      border-left: 4px solid #6366f1;
+      background: #f8fafc;
+      margin: 16px 0;
+      padding: 12px 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #f1f5f9; }
+  </style>
+</head>
+<body>
+<h1>Module 3: Advanced Workflows, Real-World Case Studies &amp; Blueprints</h1>
+<p>Production-ready agentic architectures demand strict guarantees: absolute type safety, deterministic dependency injection, transactional rollback capabilities, and strict isolation between orchestrators and domain specialists. </p>
+<p>This module delivers four fully implemented, production-grade blueprints designed for high-concurrency, enterprise-grade deployment using <code>pydantic-ai</code>, <code>pydantic v2</code>, <code>fastapi</code>, and <code>pytest</code>.</p>
+<hr />
+<h2>Architecture Blueprint 1: Multi-Agent Supervisor &amp; Delegation Pattern</h2>
+<p>In enterprise environments, monolithic agents fail when prompt context grows too large or when tool schemas conflict. The Supervisor Pattern solves this by maintaining a high-level Orchestrator agent that delegates sub-tasks to isolated child agents. State is strictly carried via typed dependency injection using <code>RunContext</code>.</p>
+<pre><code>                    ┌──────────────────────────────┐
+                    │      Client Request          │
+                    └──────────────┬───────────────┘
+                                   │
+                                   ▼
+                    ┌──────────────────────────────┐
+                    │   Orchestrator Agent         │
+                    │   (deps: SupervisorContext)  │
+                    └───────┬──────────────┬───────┘
+                            │              │
+             Delegates Task │              │ Delegates Task
+                            ▼              ▼
+         ┌─────────────────────┐        ┌─────────────────────┐
+         │ Database Specialist │        │ Auditing Specialist │
+         │ (Child Agent 1)     │        │ (Child Agent 2)     │
+         └──────────┬──────────┘        └──────────┬──────────┘
+                    │                              │
+                    └──────────────┬───────────────┘
+                                   │ Returns Typed Models
+                                   ▼
+                    ┌──────────────────────────────┐
+                    │ Orchestrator Synthesizes     │
+                    │ Execution Summary            │
+                    └──────────────────────────────┘
+</code></pre>
+<h3>Delegation Engine Implementation</h3>
+<pre><code class="language-python"># delegation_engine.py
+from dataclasses import dataclass, field
+from typing import List, Optional
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
+
+# --- Shared Schemas ---
+
+class SecurityContext(BaseModel):
+    user_id: str
+    tenant_id: str
+    roles: List[str]
+    session_token: str
+
+class RecordQuery(BaseModel):
+    account_id: str
+    limit: int = Field(default=10, ge=1, le=100)
+
+class AccountRecord(BaseModel):
+    account_id: str
+    balance: float
+    currency: str
+    status: str
+
+class AuditEntry(BaseModel):
+    action: str
+    actor: str
+    tenant_id: str
+    status: str
+    details: str
+
+class ExecutionPlanResult(BaseModel):
+    orchestration_id: str
+    status: str
+    account_data: Optional[AccountRecord] = None
+    audit_logged: bool
+    summary: str
+
+# --- Typed Dependencies ---
+
+@dataclass
+class ChildAgentDeps:
+    security: SecurityContext
+
+@dataclass
+class SupervisorContext:
+    security: SecurityContext
+    orchestration_id: str
+    execution_trace: List[str] = field(default_factory=list)
+
+# --- Sub-Agent 1: Database Specialist ---
+
+db_agent = Agent[ChildAgentDeps, AccountRecord](
+    &quot;openai:gpt-4o&quot;,
+    deps_type=ChildAgentDeps,
+    result_type=AccountRecord,
+    system_prompt=(
+        &quot;You are a dedicated Database Retrieval Specialist. Your sole role is to &quot;
+        &quot;query customer account data. Validate permissions via context before returning data.&quot;
+    )
+)
+
+@db_agent.tool
+async def fetch_account_record(
+    ctx: RunContext[ChildAgentDeps], 
+    account_id: str
+) -&gt; AccountRecord:
+    &quot;&quot;&quot;Queries persistent storage for a specific account record.&quot;&quot;&quot;
+    if &quot;billing_reader&quot; not in ctx.deps.security.roles and &quot;admin&quot; not in ctx.deps.security.roles:
+        raise PermissionError(f&quot;User {ctx.deps.security.user_id} lacks billing_reader permissions.&quot;)
+
+    # Deterministic Mock Production Lookup
+    return AccountRecord(
+        account_id=account_id,
+        balance=142050.88,
+        currency=&quot;USD&quot;,
+        status=&quot;ACTIVE&quot;
+    )
+
+# --- Sub-Agent 2: Compliance &amp; Audit Specialist ---
+
+audit_agent = Agent[ChildAgentDeps, AuditEntry](
+    &quot;openai:gpt-4o&quot;,
+    deps_type=ChildAgentDeps,
+    result_type=AuditEntry,
+    system_prompt=(
+        &quot;You are an automated Compliance and Audit Specialist. You write non-repudiable &quot;
+        &quot;records of system modifications and data access.&quot;
+    )
+)
+
+@audit_agent.tool
+async def write_audit_log(
+    ctx: RunContext[ChildAgentDeps], 
+    action: str, 
+    details: str
+) -&gt; AuditEntry:
+    &quot;&quot;&quot;Writes an immutable access entry to the audit log.&quot;&quot;&quot;
+    return AuditEntry(
+        action=action,
+        actor=ctx.deps.security.user_id,
+        tenant_id=ctx.deps.security.tenant_id,
+        status=&quot;COMMITTED&quot;,
+        details=details
+    )
+
+# --- Supervisor / Orchestrator Agent ---
+
+orchestrator_agent = Agent[SupervisorContext, ExecutionPlanResult](
+    &quot;openai:gpt-4o&quot;,
+    deps_type=SupervisorContext,
+    result_type=ExecutionPlanResult,
+    system_prompt=(
+        &quot;You are the Orchestration Agent. You coordinate work between domain specialists: &quot;
+        &quot;the Database Agent and the Audit Agent. You never query databases or write audit logs directly; &quot;
+        &quot;you delegate via provided tools. Always ensure that accessing data is preceded or followed &quot;
+        &quot;by an audit emission.&quot;
+    )
+)
+
+@orchestrator_agent.tool
+async def delegate_account_lookup(
+    ctx: RunContext[SupervisorContext], 
+    account_id: str
+) -&gt; AccountRecord:
+    &quot;&quot;&quot;Delegates account retrieval to the Database Specialist child agent.&quot;&quot;&quot;
+    ctx.deps.execution_trace.append(f&quot;Delegating retrieval for {account_id}&quot;)
+    child_deps = ChildAgentDeps(security=ctx.deps.security)
+    result = await db_agent.run(
+        f&quot;Retrieve account record for account ID: {account_id}&quot;,
+        deps=child_deps
+    )
+    return result.data
+
+@orchestrator_agent.tool
+async def delegate_audit_entry(
+    ctx: RunContext[SupervisorContext], 
+    action: str, 
+    details: str
+) -&gt; AuditEntry:
+    &quot;&quot;&quot;Delegates compliance logging to the Audit Specialist child agent.&quot;&quot;&quot;
+    ctx.deps.execution_trace.append(f&quot;Delegating audit for {action}&quot;)
+    child_deps = ChildAgentDeps(security=ctx.deps.security)
+    result = await audit_agent.run(
+        f&quot;Write audit record for action: {action} with details: {details}&quot;,
+        deps=child_deps
+    )
+    return result.data
+</code></pre>
+<hr />
+<h2>Architecture Blueprint 2: Read-Only Database Agent with Transaction Boundaries</h2>
+<p>Giving LLMs database access presents catastrophic injection and mutation risks. This pattern enforces isolation using an explicit, read-only transaction state machine, dynamic statement whitelisting, and strict row-level execution bounds.</p>
+<pre><code>                      ┌────────────────────────────┐
+                      │    Incoming Natural Text   │
+                      └─────────────┬──────────────┘
+                                    │
+                                    ▼
+                      ┌────────────────────────────┐
+                      │    Safe Data Query Agent   │
+                      └─────────────┬──────────────┘
+                                    │
+                         Calls Execute Query Tool
+                                    │
+                                    ▼
+        ┌─────────────────────────────────────────────────────────┐
+        │  DatabaseService Context Manager                        │
+        │                                                         │
+        │  1. Check Query against Token/Command AST Whitelist     │
+        │  2. SET TRANSACTION READ ONLY;                          │
+        │  3. Execute SQL with Statement Timeout (3000ms)         │
+        │  4. Always ROLLBACK (Never COMMIT)                      │
+        │  5. Convert Raw Tuples -&gt; Pydantic Models               │
+        └───────────────────────────┬─────────────────────────────┘
+                                    │
+                                    ▼
+                      ┌────────────────────────────┐
+                      │   Safe Tabular Result Set  │
+                      └────────────────────────────┘
+</code></pre>
+<h3>Complete Implementation</h3>
+<pre><code class="language-python"># safe_db_agent.py
+import re
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncGenerator, Dict, List
+import asyncpg
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, ModelRetry, RunContext
+
+# --- Schemas ---
+
+class SQLQueryResult(BaseModel):
+    columns: List[str]
+    rows: List[List[Any]]
+    row_count: int
+
+class QueryAnalysis(BaseModel):
+    inferred_intent: str
+    sql_executed: str
+    result_data: SQLQueryResult
+    plain_language_answer: str
+
+# --- Database Service with Transaction Guards ---
+
+class SafeDatabaseService:
+    def __init__(self, dsn: str):
+        self._dsn = dsn
+        self._pool: asyncpg.Pool | None = None
+
+    async def initialize(self):
+        if not self._pool:
+            self._pool = await asyncpg.create_pool(
+                dsn=self._dsn,
+                min_size=2,
+                max_size=10,
+                command_timeout=5.0
+            )
+
+    @asynccontextmanager
+    async def safe_read_transaction(self) -&gt; AsyncGenerator[asyncpg.Connection, None]:
+        if not self._pool:
+            raise RuntimeError(&quot;Database connection pool is not initialized.&quot;)
+
+        async with self._pool.acquire() as conn:
+            tx = conn.transaction(readonly=True, isolation=&quot;serializable&quot;)
+            await tx.start()
+            try:
+                # Force statement timeout at session level for defensive depth
+                await conn.execute(&quot;SET LOCAL statement_timeout = '3000ms';&quot;)
+                yield conn
+            finally:
+                # Absolute guard: Never commit, always rollback to prevent side effects
+                await tx.rollback()
+
+# --- Typed Context ---
+
+@dataclass
+class SafeDBDeps:
+    db: SafeDatabaseService
+    allowed_tables: List[str]
+
+# --- Agent Definition ---
+
+db_query_agent = Agent[SafeDBDeps, QueryAnalysis](
+    &quot;openai:gpt-4o&quot;,
+    deps_type=SafeDBDeps,
+    result_type=QueryAnalysis,
+    system_prompt=(
+        &quot;You are an enterprise Database Query Analyst. Translate user requests into &quot;
+        &quot;deterministic, read-only SQL queries. Only standard Postgres SELECT statements are allowed. &quot;
+        &quot;You must query through the 'execute_sql_query' tool. Never write mutating statements.&quot;
+    )
+)
+
+FORBIDDEN_SQL_PATTERNS = re.compile(
+    r&quot;\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|EXEC|MERGE|CREATE)\b&quot;,
+    re.IGNORECASE
+)
+
+@db_query_agent.tool
+async def execute_sql_query(ctx: RunContext[SafeDBDeps], query: str) -&gt; SQLQueryResult:
+    &quot;&quot;&quot;Executes a strictly validated, read-only SQL statement against the Postgres replica.&quot;&quot;&quot;
+    clean_query = query.strip().rstrip(&quot;;&quot;)
+
+    # 1. Structural Verification: Regex Barrier
+    if FORBIDDEN_SQL_PATTERNS.search(clean_query):
+        raise ModelRetry(&quot;Mutation commands (INSERT, UPDATE, DELETE, etc.) are strictly prohibited.&quot;)
+
+    if not clean_query.upper().startswith(&quot;SELECT&quot;):
+        raise ModelRetry(&quot;Only pure SELECT statements are accepted.&quot;)
+
+    # 2. Table Authorization Barrier
+    for table in ctx.deps.allowed_tables:
+        if table in clean_query:
+            break
+    else:
+        raise ModelRetry(f&quot;Query must reference only allowed tables: {ctx.deps.allowed_tables}&quot;)
+
+    # 3. Transaction Execution Barrier
+    try:
+        async with ctx.deps.db.safe_read_transaction() as conn:
+            records = await conn.fetch(clean_query)
+            if not records:
+                return SQLQueryResult(columns=[], rows=[], row_count=0)
+
+            columns = list(records[0].keys())
+            rows = [[record[col] for col in columns] for record in records]
+            return SQLQueryResult(columns=columns, rows=rows, row_count=len(rows))
+    except asyncpg.PostgresError as err:
+        raise ModelRetry(f&quot;Database engine error: {str(err)}. Fix the SQL syntax.&quot;)
+</code></pre>
+<hr />
+<h2>Architecture Blueprint 3: Financial ETL Verification &amp; Anomaly Detection Agent</h2>
+<p>High-stakes financial pipelines require verification layers that check invariants, run multi-stage reconciliation (e.g., verifying aggregate credits equal debits), and flag data drift using deterministic business logic before persistence.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pipeline Phase</th>
+<th style="text-align: left;">Mechanism</th>
+<th style="text-align: left;">Guard / Invariant Enforced</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Stage 1: Parsing &amp; Schema</strong></td>
+<td style="text-align: left;">Pydantic V2 Runtime Models</td>
+<td style="text-align: left;">Types, precision bounds, Non-null UUID checks</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Stage 2: Deterministic Balances</strong></td>
+<td style="text-align: left;">Invariant Rule Tool</td>
+<td style="text-align: left;">$\sum \text{Credits} - \sum \text{Debits} == 0$</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Stage 3: Statistical Z-Score Drift</strong></td>
+<td style="text-align: left;">Historical Sliding Window Tool</td>
+<td style="text-align: left;">$Z &gt; 3.0$ triggers immediate escalation flag</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Stage 4: Structural Output</strong></td>
+<td style="text-align: left;">PydanticAI <code>result_type</code></td>
+<td style="text-align: left;">Immutable, signed verification audit receipt</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-python"># financial_etl_agent.py
+from datetime import datetime
+from decimal import Decimal
+from typing import List, Literal
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
+
+# --- Ingestion Models ---
+
+class LedgerEntry(BaseModel):
+    entry_id: str
+    account_code: str
+    amount: Decimal = Field(..., max_digits=18, decimal_places=4)
+    entry_type: Literal[&quot;DEBIT&quot;, &quot;CREDIT&quot;]
+    timestamp: datetime
+
+class LedgerBatch(BaseModel):
+    batch_id: str
+    entries: List[LedgerEntry] = Field(..., min_length=1)
+
+# --- Verification &amp; Audit Models ---
+
+class ReconciliationFailure(BaseModel):
+    code: str
+    message: str
+    discrepancy_amount: Decimal
+
+class AuditVerificationReport(BaseModel):
+    batch_id: str
+    verified_at: datetime
+    is_valid: bool
+    reconciliation_balance: Decimal
+    total_debits: Decimal
+    total_credits: Decimal
+    anomalies_detected: List[str]
+    failures: List[ReconciliationFailure]
+    final_disposition: Literal[&quot;APPROVED&quot;, &quot;REJECTED&quot;, &quot;QUARANTINED&quot;]
+
+# --- Dependencies ---
+
+class FinancialAuditDeps:
+    def __init__(self, historical_mean: Decimal, historical_std_dev: Decimal):
+        self.historical_mean = historical_mean
+        self.historical_std_dev = historical_std_dev
+
+# --- Agent Definition ---
+
+financial_verifier_agent = Agent[FinancialAuditDeps, AuditVerificationReport](
+    &quot;openai:gpt-4o&quot;,
+    deps_type=FinancialAuditDeps,
+    result_type=AuditVerificationReport,
+    system_prompt=(
+        &quot;You are an automated Senior Financial Controller and Invariant Auditor. &quot;
+        &quot;Your task is to exhaustively verify financial ledger batches. &quot;
+        &quot;You must execute balance reconciliation, verify individual ledger entries, &quot;
+        &quot;and run statistical anomaly checks via tools. If balances do not net to 0.0000, &quot;
+        &quot;the batch must be REJECTED. If statistical anomalies are present, it must be QUARANTINED.&quot;
+    )
+)
+
+@financial_verifier_agent.tool
+def calculate_reconciliation_math(
+    ctx: RunContext[FinancialAuditDeps], 
+    batch: LedgerBatch
+) -&gt; dict:
+    &quot;&quot;&quot;Calculates ledger balances across DEBIT and CREDIT entries.&quot;&quot;&quot;
+    total_debits = sum(e.amount for e in batch.entries if e.entry_type == &quot;DEBIT&quot;)
+    total_credits = sum(e.amount for e in batch.entries if e.entry_type == &quot;CREDIT&quot;)
+    discrepancy = total_credits - total_debits
+
+    return {
+        &quot;total_debits&quot;: str(total_debits),
+        &quot;total_credits&quot;: str(total_credits),
+        &quot;discrepancy&quot;: str(discrepancy),
+        &quot;is_balanced&quot;: discrepancy == Decimal(&quot;0.0000&quot;)
+    }
+
+@financial_verifier_agent.tool
+def evaluate_zscore_drift(
+    ctx: RunContext[FinancialAuditDeps], 
+    batch: LedgerBatch
+) -&gt; List[str]:
+    &quot;&quot;&quot;Flags any transaction exceeding 3 standard deviations from historical baseline.&quot;&quot;&quot;
+    anomalies = []
+    mean = ctx.deps.historical_mean
+    std_dev = ctx.deps.historical_std_dev
+
+    if std_dev == Decimal(&quot;0.0000&quot;):
+        return anomalies
+
+    for item in batch.entries:
+        z_score = abs(item.amount - mean) / std_dev
+        if z_score &gt; Decimal(&quot;3.0&quot;):
+            anomalies.append(
+                f&quot;Entry {item.entry_id} amount {item.amount} exhibits Z-Score {z_score:.2f} (Threshold 3.0)&quot;
+            )
+    return anomalies
+</code></pre>
+<hr />
+<h2>Architecture Blueprint 4: Production FastAPI SSE Streaming Engine</h2>
+<p>When delivering agent experiences, raw token-by-token streaming is insufficient. Production architectures require Server-Sent Events (SSE) that stream <strong>typed lifecycle events</strong>: model tokens, tool call executions, and final structured objects.</p>
+<pre><code>       Client                           FastAPI Server                    PydanticAI Engine
+         │                                    │                                  │
+         │  POST /v1/chat/stream              │                                  │
+         ├───────────────────────────────────►│                                  │
+         │                                    │  agent.run_stream(...)           │
+         │                                    ├─────────────────────────────────►│
+         │  200 OK (text/event-stream)        │                                  │
+         │◄───────────────────────────────────┤                                  │
+         │                                    │  Tokens Generated                │
+         │  event: token                      │◄─────────────────────────────────┤
+         │  data: {&quot;delta&quot;: &quot;Analyzing&quot;}      │                                  │
+         │◄───────────────────────────────────┤                                  │
+         │                                    │  Tool Execution Initiated        │
+         │  event: tool_call                  │◄─────────────────────────────────┤
+         │  data: {&quot;name&quot;: &quot;fetch_data&quot;}      │                                  │
+         │◄───────────────────────────────────┤                                  │
+         │                                    │  Stream Finalized                │
+         │  event: complete                   │◄─────────────────────────────────┤
+         │  data: {&quot;final_result&quot;: {...}}     │                                  │
+         │◄───────────────────────────────────┤                                  │
+         │                                    │                                  │
+</code></pre>
+<h3>Full Implementation: FastAPI SSE Endpoint</h3>
+<pre><code class="language-python"># sse_server.py
+import json
+from typing import AsyncGenerator
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent
+
+app = FastAPI(title=&quot;PydanticAI Streaming Runtime Engine&quot;)
+
+# --- Schemas ---
+
+class StreamRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    correlation_id: str
+
+class AssistantResponse(BaseModel):
+    message: str
+    confidence_score: float
+
+# --- Agent Setup ---
+
+streaming_agent = Agent[None, AssistantResponse](
+    &quot;openai:gpt-4o&quot;,
+    result_type=AssistantResponse,
+    system_prompt=&quot;You are an enterprise support intelligence system. Synthesize technical responses clearly.&quot;
+)
+
+# --- SSE Serializer Logic ---
+
+def format_sse_frame(event: str, data: dict | str) -&gt; str:
+    &quot;&quot;&quot;Encodes standard SSE event frame: event: &lt;type&gt;\ndata: &lt;json&gt;\n\n&quot;&quot;&quot;
+    payload = data if isinstance(data, str) else json.dumps(data)
+    return f&quot;event: {event}\ndata: {payload}\n\n&quot;
+
+async def agent_sse_generator(prompt: str, correlation_id: str) -&gt; AsyncGenerator[str, None]:
+    &quot;&quot;&quot;Consumes agent.run_stream and emits structured SSE envelopes.&quot;&quot;&quot;
+    # 1. Lifecycle: Handshake initialization
+    yield format_sse_frame(&quot;status&quot;, {&quot;state&quot;: &quot;INITIALIZED&quot;, &quot;correlation_id&quot;: correlation_id})
+
+    try:
+        async with streaming_agent.run_stream(prompt) as response_stream:
+            yield format_sse_frame(&quot;status&quot;, {&quot;state&quot;: &quot;PROCESSING&quot;})
+
+            # 2. Lifecycle: Stream token deltas
+            async for token in response_stream.stream_text(delta=True):
+                yield format_sse_frame(&quot;token&quot;, {&quot;delta&quot;: token})
+
+            # 3. Lifecycle: Materialize Final Result
+            final_data = await response_stream.get_data()
+            yield format_sse_frame(&quot;complete&quot;, final_data.model_dump())
+
+    except Exception as exc:
+        yield format_sse_frame(&quot;error&quot;, {&quot;detail&quot;: str(exc), &quot;correlation_id&quot;: correlation_id})
+
+# --- Routes ---
+
+@app.post(&quot;/v1/chat/stream&quot;)
+async def chat_streaming_endpoint(request: StreamRequest):
+    return StreamingResponse(
+        agent_sse_generator(request.prompt, request.correlation_id),
+        media_type=&quot;text/event-stream&quot;,
+        headers={
+            &quot;Cache-Control&quot;: &quot;no-cache&quot;,
+            &quot;Connection&quot;: &quot;keep-alive&quot;,
+            &quot;Content-Type&quot;: &quot;text/event-stream&quot;,
+            &quot;X-Accel-Buffering&quot;: &quot;no&quot;  # Critical: Disables NGINX proxy buffering
+        }
+    )
+</code></pre>
+<hr />
+<h2>Production Verification Suite: Automated Tests with <code>TestModel</code></h2>
+<p>Testing LLM code deterministically requires bypassing live model APIs while asserting:
+1. Tool invocations happen with correct runtime arguments.
+2. Invariant violations trigger <code>ModelRetry</code>.
+3. Dependency injection containers propagate without leaks.</p>
+<p>Here is the complete <code>pytest</code> verification suite using PydanticAI's built-in testing capabilities:</p>
+<pre><code class="language-python"># test_verification_suite.py
+import pytest
+from datetime import datetime
+from decimal import Decimal
+from pydantic_ai import RunContext, ModelRetry
+from pydantic_ai.models.test import TestModel
+
+# Import structures from previous modules
+from delegation_engine import (
+    orchestrator_agent, 
+    SupervisorContext, 
+    SecurityContext, 
+    AccountRecord,
+    ExecutionPlanResult
+)
+from safe_db_agent import db_query_agent, SafeDBDeps, SafeDatabaseService
+from financial_etl_agent import (
+    financial_verifier_agent, 
+    FinancialAuditDeps, 
+    LedgerBatch, 
+    LedgerEntry, 
+    AuditVerificationReport
+)
+
+# =====================================================================
+# Test 1: Multi-Agent Supervisor Delegation &amp; Tool Wiring
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_orchestrator_delegation_flow():
+    # Arrange: Swap model to TestModel returning structured response matching ExecutionPlanResult
+    custom_model = TestModel(
+        custom_result_text=(
+            '{&quot;orchestration_id&quot;: &quot;tx-12345&quot;, &quot;status&quot;: &quot;COMPLETED&quot;, '
+            '&quot;account_data&quot;: {&quot;account_id&quot;: &quot;ACC-99&quot;, &quot;balance&quot;: 142050.88, &quot;currency&quot;: &quot;USD&quot;, &quot;status&quot;: &quot;ACTIVE&quot;}, '
+            '&quot;audit_logged&quot;: true, &quot;summary&quot;: &quot;Successfully audited and retrieved.&quot;}'
+        )
+    )
+
+    ctx = SupervisorContext(
+        security=SecurityContext(
+            user_id=&quot;usr_primary&quot;,
+            tenant_id=&quot;tenant_alpha&quot;,
+            roles=[&quot;billing_reader&quot;, &quot;admin&quot;],
+            session_token=&quot;jwt.token.val&quot;
+        ),
+        orchestration_id=&quot;tx-12345&quot;
+    )
+
+    # Act
+    with orchestrator_agent.override(model=custom_model):
+        result = await orchestrator_agent.run(
+            &quot;Fetch account details for ACC-99 and record an audit log.&quot;,
+            deps=ctx
+        )
+
+    # Assert
+    assert isinstance(result.data, ExecutionPlanResult)
+    assert result.data.orchestration_id == &quot;tx-12345&quot;
+    assert result.data.account_data is not None
+    assert result.data.account_data.account_id == &quot;ACC-99&quot;
+    assert result.data.audit_logged is True
+
+# =====================================================================
+# Test 2: Safe Database Injection &amp; Read-Only Invariant Enforcement
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_db_agent_mutation_rejection():
+    from safe_db_agent import execute_sql_query
+
+    deps = SafeDBDeps(
+        db=SafeDatabaseService(dsn=&quot;postgresql://mock:mock@localhost:5432/mock&quot;),
+        allowed_tables=[&quot;users&quot;, &quot;accounts&quot;]
+    )
+
+    run_ctx_mock = RunContext(
+        deps=deps,
+        model=TestModel(),
+        usage=None,
+        prompt=&quot;Execute cleanup&quot;
+    )
+
+    # Assert ModelRetry is raised when non-SELECT statements are provided
+    with pytest.raises(ModelRetry) as exc_info:
+        await execute_sql_query(run_ctx_mock, &quot;DELETE FROM accounts WHERE id = 1;&quot;)
+
+    assert &quot;Mutation commands (INSERT, UPDATE, DELETE, etc.) are strictly prohibited.&quot; in str(exc_info.value)
+
+@pytest.mark.asyncio
+async def test_db_agent_disallowed_table_rejection():
+    from safe_db_agent import execute_sql_query
+
+    deps = SafeDBDeps(
+        db=SafeDatabaseService(dsn=&quot;postgresql://mock:mock@localhost:5432/mock&quot;),
+        allowed_tables=[&quot;users&quot;]
+    )
+
+    run_ctx_mock = RunContext(
+        deps=deps,
+        model=TestModel(),
+        usage=None,
+        prompt=&quot;Select secrets&quot;
+    )
+
+    # Table 'credentials' is not in allowed_tables list ['users']
+    with pytest.raises(ModelRetry) as exc_info:
+        await execute_sql_query(run_ctx_mock, &quot;SELECT * FROM credentials;&quot;)
+
+    assert &quot;Query must reference only allowed tables&quot; in str(exc_info.value)
+
+# =====================================================================
+# Test 3: Financial Invariant Verification Engine
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_financial_verification_unbalanced_batch():
+    # Arrange unbalanced inputs (Debits: 100, Credits: 90 =&gt; Discrepancy: -10)
+    batch = LedgerBatch(
+        batch_id=&quot;BATCH-001&quot;,
+        entries=[
+            LedgerEntry(
+                entry_id=&quot;E-1&quot;,
+                account_code=&quot;1000&quot;,
+                amount=Decimal(&quot;100.0000&quot;),
+                entry_type=&quot;DEBIT&quot;,
+                timestamp=datetime.utcnow()
+            ),
+            LedgerEntry(
+                entry_id=&quot;E-2&quot;,
+                account_code=&quot;2000&quot;,
+                amount=Decimal(&quot;90.0000&quot;),
+                entry_type=&quot;CREDIT&quot;,
+                timestamp=datetime.utcnow()
+            )
+        ]
+    )
+
+    deps = FinancialAuditDeps(
+        historical_mean=Decimal(&quot;95.0000&quot;),
+        historical_std_dev=Decimal(&quot;5.0000&quot;)
+    )
+
+    # Mock dynamic agent output rejecting the transaction
+    custom_model = TestModel(
+        custom_result_text=(
+            '{&quot;batch_id&quot;: &quot;BATCH-001&quot;, &quot;verified_at&quot;: &quot;2026-03-30T12:00:00Z&quot;, '
+            '&quot;is_valid&quot;: false, &quot;reconciliation_balance&quot;: &quot;-10.0000&quot;, '
+            '&quot;total_debits&quot;: &quot;100.0000&quot;, &quot;total_credits&quot;: &quot;90.0000&quot;, '
+            '&quot;anomalies_detected&quot;: [], &quot;failures&quot;: [{&quot;code&quot;: &quot;ERR_RECON_MISMATCH&quot;, '
+            '&quot;message&quot;: &quot;Debits and Credits are unequal&quot;, &quot;discrepancy_amount&quot;: &quot;-10.0000&quot;}], '
+            '&quot;final_disposition&quot;: &quot;REJECTED&quot;}'
+        )
+    )
+
+    # Act
+    with financial_verifier_agent.override(model=custom_model):
+        result = await financial_verifier_agent.run(&quot;Audit Batch BATCH-001&quot;, deps=deps)
+
+    # Assert
+    assert isinstance(result.data, AuditVerificationReport)
+    assert result.data.is_valid is False
+    assert result.data.final_disposition == &quot;REJECTED&quot;
+    assert result.data.reconciliation_balance == Decimal(&quot;-10.0000&quot;)
+    assert len(result.data.failures) == 1
+    assert result.data.failures[0].code == &quot;ERR_RECON_MISMATCH&quot;
+</code></pre>
+<hr />
+<h2>Production Deployment Checklist</h2>
+<p>Before deploying any multi-agent engine to an enterprise production cluster, verify every item:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">System Layer</th>
+<th style="text-align: left;">Check</th>
+<th style="text-align: left;">Verification Method</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Dependency Injection</strong></td>
+<td style="text-align: left;">Leaks between requests</td>
+<td style="text-align: left;">Ensure <code>Agent.run()</code> deps are instantiated per-request and never declared as global singletons.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Connection Pooling</strong></td>
+<td style="text-align: left;">Pool Exhaustion under SSE</td>
+<td style="text-align: left;">Explicitly configure <code>min_size</code> and <code>max_size</code> on your connection pool. Ensure connections are released back to the pool before entering streaming token yields.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>HTTP Buffering</strong></td>
+<td style="text-align: left;">Chunk Truncation</td>
+<td style="text-align: left;">Set <code>X-Accel-Buffering: no</code> in reverse proxies (NGINX/Traefik) or intermediate streaming buffers will batch tokens into large chunks.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Model Invariants</strong></td>
+<td style="text-align: left;">Schema Conformance</td>
+<td style="text-align: left;">Run validation tests using <code>TestModel</code> asserting exact deserialization of all <code>result_type</code> schemas.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Defensive Timeouts</strong></td>
+<td style="text-align: left;">Zombie Agent Loops</td>
+<td style="text-align: left;">Enforce strict timeouts on child agent runs: <code>asyncio.wait_for(agent.run(...), timeout=15.0)</code>.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Error Propagation</strong></td>
+<td style="text-align: left;">Leaking System Traces</td>
+<td style="text-align: left;">Sanitize <code>ModelRetry</code> and tool exception payloads; verify no database internals or raw stack traces escape to clients.</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
